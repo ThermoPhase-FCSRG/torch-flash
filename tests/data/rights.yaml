@@ -156,6 +156,10 @@ artifacts:
       CSV for redistribution.
     rendered_plot_source: >-
       https://www.elsevier.com/en-au/about/policies-and-standards/copyright/permissions
+  teqp_0.23.2_gerg2008.csv:
+    status: generated
+    basis: Project-generated teqp 0.23.2 GERG2008resid values at specified temperature, molar density and composition.
+    source: scripts/benchmark_gerg_teqp.py
   teqp_0.23.2_h2_co_vle.csv:
     status: generated
     basis: Project-generated teqp 0.23.2 numerical output.

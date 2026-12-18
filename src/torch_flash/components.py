@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache, lru_cache
 from importlib.resources import files
 from pathlib import Path
@@ -88,6 +88,9 @@ class Component:
     aliases: tuple[str, ...] = ()
     critical_density: float | None = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "aliases", tuple(self.aliases))
+
 
 @dataclass(frozen=True)
 class ComponentDatabase:
@@ -121,6 +124,7 @@ class ComponentDatabase:
     units: Mapping[str, str]
     references: tuple[Mapping[str, str], ...] = ()
     source: str = "<api>"
+    _by_name: Mapping[str, Component] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.identifier or not self.revision:
@@ -132,19 +136,20 @@ class ComponentDatabase:
                 raise ParameterDatabaseError(
                     f"component database unit for {property_name!r} must be {expected!r}"
                 )
-        identifiers: set[str] = set()
+        object.__setattr__(self, "components", tuple(self.components))
+        by_name: dict[str, Component] = {}
         for record in self.components:
             if _normalize_name(record.name) != record.name:
                 raise ParameterDatabaseError(
                     f"component name {record.name!r} must be canonical lowercase snake case"
                 )
             current = (record.name, *(_normalize_name(alias) for alias in record.aliases))
-            duplicate = next((name for name in current if name in identifiers), None)
+            duplicate = next((name for name in current if name in by_name), None)
             if duplicate is not None:
                 raise ParameterDatabaseError(
                     f"component database contains duplicate name or alias {duplicate!r}"
                 )
-            identifiers.update(current)
+            by_name.update(dict.fromkeys(current, record))
             positive = (
                 record.critical_temperature,
                 record.critical_pressure,
@@ -169,6 +174,7 @@ class ComponentDatabase:
                 raise ParameterDatabaseError(
                     f"component {record.name!r} acentric factor must be finite or null"
                 )
+        object.__setattr__(self, "_by_name", MappingProxyType(by_name))
         object.__setattr__(self, "units", MappingProxyType(dict(self.units)))
         object.__setattr__(
             self,
@@ -206,14 +212,8 @@ class ComponentDatabase:
         KeyError
             If no component or alias matches.
         """
-        normalized = _normalize_name(name)
-        aliases: dict[str, Component] = {}
-        for record in self.components:
-            aliases[_normalize_name(record.name)] = record
-            for alias in record.aliases:
-                aliases[_normalize_name(alias)] = record
         try:
-            return aliases[normalized]
+            return self._by_name[_normalize_name(name)]
         except KeyError as exc:
             available = ", ".join(sorted(self.names))
             raise KeyError(f"unknown component {name!r}; available: {available}") from exc

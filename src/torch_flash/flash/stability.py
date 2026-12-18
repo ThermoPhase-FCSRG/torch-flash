@@ -9,6 +9,7 @@ doi:10.1016/0378-3812(82)85001-2.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Literal, cast
 
 import torch
@@ -19,6 +20,12 @@ from torch_flash.initialization import wilson_k_values
 from torch_flash.properties.state import StateModel
 from torch_flash.solvers import minimize_dense_trust_region
 from torch_flash.types import ChemicalState, PhaseKind, StabilityResult
+
+from ._implicit import _attach_roots, _tracked
+from ._multifluid import binary_model, binary_stability
+from ._scalar_cubic import scalar_equilibrium
+
+_DEFAULT_TOLERANCE = 1.0e-9
 
 
 def _independent_softmax(coordinates: Tensor) -> Tensor:
@@ -31,7 +38,7 @@ def _independent_softmax(coordinates: Tensor) -> Tensor:
 
 
 def _newton_minimize(
-    objective: object,
+    objective: Callable[[Tensor], Tensor],
     initial: Tensor,
     *,
     tolerance: float,
@@ -39,23 +46,26 @@ def _newton_minimize(
 ) -> tuple[Tensor, Tensor, int, bool]:
     coordinates = initial.clone()
     converged = False
-    value = objective(coordinates)  # type: ignore[operator]
+    value = objective(coordinates)
+    gradient_at = torch.func.grad(objective)
+    identity = torch.eye(coordinates.numel(), dtype=coordinates.dtype, device=coordinates.device)
     for _iteration in range(1, max_iterations + 1):
-        gradient = torch.func.grad(objective)(coordinates)  # type: ignore[arg-type]
-        if float(gradient.abs().max()) <= tolerance:
+        # Reuse the derivative graph for both the stopping test and Newton
+        # step. Each pullback of a basis vector yields one Hessian row.
+        gradient, pullback = torch.func.vjp(gradient_at, coordinates)[:2]
+        if bool(gradient.abs().max() <= tolerance):
             converged = True
             break
-        hessian = torch.func.hessian(objective)(coordinates)  # type: ignore[arg-type]
-        eye = torch.eye(coordinates.numel(), dtype=coordinates.dtype, device=coordinates.device)
+        if coordinates.numel() == 1:
+            hessian = pullback(identity[0])[0].unsqueeze(0)
+        else:
+            hessian = torch.vmap(pullback)(identity)[0]
         regularization = 1.0e-9
         try:
-            direction = torch.linalg.solve(hessian + regularization * eye, -gradient)
+            direction = torch.linalg.solve(hessian + regularization * identity, -gradient)
         except torch.linalg.LinAlgError:
             direction = -gradient
-        if (
-            not bool(torch.isfinite(direction).all())
-            or float(torch.dot(direction, gradient)) >= 0.0
-        ):
+        if not bool(torch.isfinite(direction).all()) or bool(torch.dot(direction, gradient) >= 0.0):
             direction = -gradient
         # A trust-region bound is important near pure-component trial states,
         # where the log-composition Hessian may be extremely ill-conditioned.
@@ -65,10 +75,9 @@ def _newton_minimize(
         step = 1.0
         for _ in range(20):
             candidate = torch.clamp(coordinates + step * direction, -80.0, 80.0)
-            candidate_value = objective(candidate)  # type: ignore[operator]
-            if bool(torch.isfinite(candidate_value)) and float(candidate_value) < float(
-                value + 1.0e-4 * step * torch.dot(gradient, direction)
-            ):
+            candidate_value = objective(candidate)
+            sufficient_decrease = value + 1.0e-4 * step * torch.dot(gradient, direction)
+            if bool(torch.isfinite(candidate_value) & (candidate_value < sufficient_decrease)):
                 coordinates = candidate
                 value = candidate_value
                 accepted = True
@@ -77,8 +86,121 @@ def _newton_minimize(
         if not accepted:
             finite_gradient = torch.nan_to_num(gradient, nan=0.0, posinf=1.0, neginf=-1.0)
             coordinates = torch.clamp(coordinates - 0.05 * finite_gradient, -80.0, 80.0)
-            value = objective(coordinates)  # type: ignore[operator]
+            value = objective(coordinates)
     return coordinates, value, _iteration, converged
+
+
+def _default_trials(model: StateModel, state: ChemicalState) -> tuple[Tensor, ...]:
+    """Start from the feed, Wilson estimates when available and component-rich trials."""
+    z = state.composition
+    candidates: list[Tensor] = [z]
+    if all(
+        hasattr(model, attribute)
+        for attribute in (
+            "critical_temperature",
+            "critical_pressure",
+            "acentric_factor",
+            "molar_mass",
+            "names",
+        )
+    ):
+        components = cast(ComponentSet, model)
+        k = wilson_k_values(components, state.temperature, state.pressure)
+        candidates.extend((z * k, z / k))
+    eye = torch.eye(z.numel(), dtype=z.dtype, device=z.device)
+    candidates.extend(0.95 * eye[i] + 0.05 * z for i in range(z.numel()))
+    return tuple(candidates)
+
+
+def _reduced_potentials(
+    model: StateModel,
+    state: ChemicalState,
+    composition: Tensor,
+    phase: PhaseKind,
+) -> Tensor:
+    """Return the composition-dependent part of each chemical potential divided by RT."""
+    log_phi = model.log_fugacity_coefficients(state.temperature, state.pressure, composition, phase)
+    # Michelsen (1982), Part I, Eq. (11), h_i for the reference composition z.
+    return torch.log(torch.clamp_min(composition, torch.finfo(composition.dtype).tiny)) + log_phi
+
+
+def _trial_tpd(model: StateModel, state: ChemicalState, trial: Tensor, reference: Tensor) -> Tensor:
+    """Evaluate the normalized tangent-plane distance at a trial mole-fraction vector."""
+    potentials = _reduced_potentials(model, state, trial, "stable")
+    # Michelsen (1982), Part I, Eq. (11), g(y) = F(y) / (RT).
+    return torch.sum(trial * (potentials - reference))
+
+
+def _trial_proves_instability(model: StateModel, state: ChemicalState) -> bool:
+    """Test a sufficient condition for splitting without estimating a minimum."""
+    feed = state.composition
+    # The sign margin is smaller than float32 roundoff.
+    if feed.dtype != torch.float64 or not bool((feed > 0.0).all()):
+        return False
+    reference = _reduced_potentials(model, state, feed, "stable")
+    # Michelsen (1982), Part I, Eqs. (5), (11). One negative g(y) suffices.
+    # Exclude the feed itself, where g(z) = 0. Retain the full minimization
+    # near zero and for feeds containing absent components.
+    for trial in _default_trials(model, state)[1:]:
+        normalized = trial / trial.sum()
+        if not bool((normalized > 0.0).all()):
+            continue
+        difference = _reduced_potentials(model, state, normalized, "stable") - reference
+        distance = torch.dot(normalized, difference)
+        if not bool(torch.isfinite(distance)):
+            continue
+        if bool(distance < -10.0 * _DEFAULT_TOLERANCE):
+            return True
+        # Eq. (13) gives a second trial by one successive substitution.
+        # Test Eq. (11) again at the new composition. A nonnegative result
+        # at either trial never suffices to establish stability.
+        updated = torch.softmax(torch.log(normalized) - difference, dim=-1)
+        distance = _trial_tpd(model, state, updated, reference)
+        if bool(torch.isfinite(distance) & (distance < -10.0 * _DEFAULT_TOLERANCE)):
+            return True
+    return False
+
+
+def is_stable_tp(model: StateModel, state: ChemicalState) -> bool:
+    """Test a single feed for stability at fixed temperature and pressure.
+
+    Parameters
+    ----------
+    model
+        Equation of state providing log fugacity coefficients.
+    state
+        Temperature in K, pressure in Pa and one mole-fraction vector.
+
+    Returns
+    -------
+    bool
+        False when a trial has normalized tangent-plane distance below
+        -1e-8. True when the default multistart search finds no such trial.
+
+    Raises
+    ------
+    RuntimeError
+        If the stability search does not converge.
+    ValueError
+        If supplied a batched composition.
+
+    Notes
+    -----
+    A negative trial proves instability by Michelsen (1982), The isothermal
+    flash problem, Part I, Eqs. (5) and (11), doi:10.1016/0378-3812(82)85001-2.
+    Both cubic and general models can stop at this witness. A nonnegative
+    local minimum cannot certify global stability. For a differentiable
+    minimum and trial composition use :func:`tangent_plane_stability`.
+    """
+    decision = scalar_equilibrium(model, state, "decision", _DEFAULT_TOLERANCE, 40)
+    if isinstance(decision, bool):
+        return decision
+    if state.composition.ndim == 1 and _trial_proves_instability(model, state):
+        return False
+    result = tangent_plane_stability(model, state)
+    if not result.converged:
+        raise RuntimeError("TP stability search did not converge")
+    return result.stable
 
 
 def tangent_plane_stability(
@@ -87,7 +209,7 @@ def tangent_plane_stability(
     *,
     reference_phase: PhaseKind = "stable",
     initial_compositions: tuple[Tensor, ...] | None = None,
-    tolerance: float = 1.0e-9,
+    tolerance: float = _DEFAULT_TOLERANCE,
     max_iterations: int = 40,
     minimizer: Literal["line-search-newton", "trust-region"] = "line-search-newton",
 ) -> StabilityResult:
@@ -120,8 +242,10 @@ def tangent_plane_stability(
     max_iterations
         Maximum Newton/globalization iterations for each starting point.
     minimizer
-        Local TPD minimizer. ``"line-search-newton"`` preserves the default
-        damped Newton path. ``"trust-region"`` uses the exact dense
+        Local TPD minimizer. The default ``"line-search-newton"`` uses a
+        safeguarded secant approximation to the Newton step for eligible
+        binary cubic and multiparameter states and the dense Hessian in the general solver.
+        ``"trust-region"`` uses the exact dense
         More-Sorensen restricted step of Petitfrere and Nichita (2014),
         sections 3.1-3.4, doi:10.1016/j.fluid.2013.08.039.
 
@@ -138,6 +262,17 @@ def tangent_plane_stability(
 
     Notes
     -----
+    With default starts and stable roots, PR76, PR78 and SRK on CPU
+    in float64 can use a scalar search for quadratic mixing, including
+    temperature-dependent interactions, predictive groups, quadratic
+    covolume and additive volume translations. For three or more components
+    it combines normalized substitution
+    and constrained Newton steps, then checks the curvature of the selected
+    minimum. The converged interior minimum is differentiated implicitly.
+    See Michelsen (1982), Part I, Eqs. (11)-(13) and (19),
+    doi:10.1016/0378-3812(82)85001-2. A change of minimum or phase root
+    can make the derivative discontinuous.
+
     ``StabilityResult.converged`` describes the local minimization associated
     with the reported minimum. Callers should not interpret a non-converged
     nonnegative TPD as conclusive evidence of stability.
@@ -147,29 +282,25 @@ def tangent_plane_stability(
     if minimizer not in ("line-search-newton", "trust-region"):
         raise ValueError("unknown tangent-plane local minimizer")
     z = state.composition
-    log_phi_z = model.log_fugacity_coefficients(
-        state.temperature, state.pressure, z, reference_phase
-    )
-    d = torch.log(torch.clamp_min(z, torch.finfo(z.dtype).tiny)) + log_phi_z
-
-    if initial_compositions is None:
-        candidates: list[Tensor] = [z]
-        if all(
-            hasattr(model, attribute)
-            for attribute in (
-                "critical_temperature",
-                "critical_pressure",
-                "acentric_factor",
-                "molar_mass",
-                "names",
+    if (
+        initial_compositions is None
+        and reference_phase == "stable"
+        and minimizer == "line-search-newton"
+    ):
+        result = scalar_equilibrium(model, state, "stability", tolerance, max_iterations)
+        if isinstance(result, StabilityResult):
+            return result
+        multifluid = binary_model(model, state)
+        if multifluid is not None:
+            initial_compositions = _default_trials(model, state)
+            minimum = binary_stability(
+                multifluid, state, initial_compositions, tolerance, max_iterations
             )
-        ):
-            components = cast(ComponentSet, model)
-            k = wilson_k_values(components, state.temperature, state.pressure)
-            candidates.extend((z * k, z / k))
-        eye = torch.eye(z.numel(), dtype=z.dtype, device=z.device)
-        candidates.extend(0.95 * eye[i] + 0.05 * z for i in range(z.numel()))
-        initial_compositions = tuple(candidates)
+            if minimum is not None:
+                return minimum
+    reference = _reduced_potentials(model, state, z, reference_phase)
+    if initial_compositions is None:
+        initial_compositions = _default_trials(model, state)
 
     best_value = torch.tensor(torch.inf, dtype=z.dtype, device=z.device)
     best_composition = z
@@ -191,8 +322,11 @@ def tangent_plane_stability(
                     w,
                     "stable",
                 )
+                # Michelsen (1982), Part I, Eq. (14), g*(Y).
                 return (
-                    1.0 - total + torch.sum(formal_moles * (torch.log(formal_moles) + log_phi - d))
+                    1.0
+                    - total
+                    + torch.sum(formal_moles * (torch.log(formal_moles) + log_phi - reference))
                 )
 
             coordinates = trial
@@ -230,14 +364,7 @@ def tangent_plane_stability(
             coordinates = torch.log(trial[:-1]) - torch.log(trial[-1])
 
             def composition_objective(q: Tensor) -> Tensor:
-                w = _independent_softmax(q)
-                # Stable-root trial evaluation catches both vapor- and liquid-like minima.
-                log_phi = model.log_fugacity_coefficients(
-                    state.temperature, state.pressure, w, "stable"
-                )
-                return torch.sum(
-                    w * (torch.log(torch.clamp_min(w, torch.finfo(w.dtype).tiny)) + log_phi - d)
-                )
+                return _trial_tpd(model, state, _independent_softmax(q), reference)
 
             q, value, iterations, converged = _newton_minimize(
                 composition_objective,
@@ -251,6 +378,32 @@ def tangent_plane_stability(
             best_composition = composition
             best_iterations = iterations
             best_converged = converged
+
+    if (
+        best_converged
+        and _tracked(best_value, best_composition)
+        and bool((best_composition > 1e-14).all())
+    ):
+        # Michelsen (1982), Part I, Eqs. (11)-(13). The independent
+        # potential differences vanish at an interior stationary point.
+        def stationary(ratios: Tensor) -> Tensor:
+            trial_x = _independent_softmax(ratios)
+            diff = _reduced_potentials(model, state, trial_x, "stable") - reference
+            return diff[:-1] - diff[-1]
+
+        ratios = best_composition[:-1].log() - best_composition[-1].log()
+        # A small coordinate gradient can mask a large potential mismatch
+        # close to a simplex face. Preserve the iteration derivative there.
+        mismatch = stationary(ratios).abs().max()
+        if bool(mismatch <= 10.0 * tolerance):
+            ratios = _attach_roots(stationary, ratios, mismatch <= 10.0 * tolerance)
+            corrected = _independent_softmax(ratios)
+            best_composition = best_composition.detach() + (corrected - corrected.detach())
+            objective = _trial_tpd(model, state, best_composition, reference)
+            if minimizer == "trust-region":
+                # At stationarity g* = 1 - exp(-TPD), Michelsen Part I, Eq. (14).
+                objective = -torch.expm1(-objective)
+            best_value = best_value.detach() + (objective - objective.detach())
 
     stability_tolerance = 10.0 * tolerance
     return StabilityResult(

@@ -25,7 +25,7 @@ from .multiphase import (
     multiphase_trust_region_flash,
     solve_generalized_rachford_rice,
 )
-from .stability import tangent_plane_stability
+from .stability import is_stable_tp, tangent_plane_stability
 from .two_phase import two_phase_flash, two_phase_trust_region_flash
 
 __all__ = [
@@ -44,6 +44,7 @@ __all__ = [
     "flash_grid",
     "flash_grid_oracle",
     "identify_grid_phases",
+    "is_stable_tp",
     "multiphase_flash",
     "multiphase_trust_region_flash",
     "polish_grid_equilibrium_with_trust_region",

@@ -99,6 +99,7 @@ PYTHONPATH = "$PIXI_PROJECT_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 PYTHONPATH = "%PIXI_PROJECT_ROOT%\\src;%PYTHONPATH%"
 
 [tasks]
+build-native = { cmd = "python setup.py build_ext --build-lib ../src --force", cwd = "native" }
 lint = "ruff check ."
 format = "ruff format ."
 format-check = "ruff format --check ."

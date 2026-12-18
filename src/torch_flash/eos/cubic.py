@@ -11,7 +11,7 @@ doi:10.1016/j.fluid.2022.113697.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -188,6 +188,15 @@ def cubic_real_roots(c2: Tensor, c1: Tensor, c0: Tensor) -> Tensor:
     )
     sqrt_disc = torch.sqrt(safe_discriminant)
     one = _cbrt(-q / 2.0 + sqrt_disc) + _cbrt(-q / 2.0 - sqrt_disc) - c2 / 3.0
+    # Cancellation in Cardano's sum can perturb the sole small liquid
+    # root. One Newton correction on the original polynomial recovers
+    # pressure closure. Keep the division finite on inactive branches
+    # and avoid correcting a numerically multiple root.
+    slope = (3.0 * one + 2.0 * c2) * one + c1
+    simple = (discriminant > 0.0) & (slope.abs() > torch.finfo(one.dtype).eps ** 0.5)
+    residual = ((one + c2) * one + c1) * one + c0
+    safe_slope = torch.where(simple, slope, 1.0)
+    one = torch.where(simple, one - residual / safe_slope, one)
 
     # ``tiny**1.5`` underflows in the inactive three-root branch. Machine
     # epsilon is still negligible on the scale of cubic coefficients and keeps
@@ -385,6 +394,7 @@ class CubicEOS(nn.Module):
         """
         if not torch.compiler.is_compiling() and bool((temperature <= 0.0).any()):
             raise InvalidStateError("temperature must be positive")
+        # Peng and Robinson (1976), Eq. (17). The selected model supplies kappa.
         reduced = temperature[..., None] / self.critical_temperature
         alpha = (1.0 + self._kappa() * (1.0 - torch.sqrt(reduced))).square()
         a = (
@@ -414,9 +424,9 @@ class CubicEOS(nn.Module):
             Mixture attraction ``a`` in Pa m6/mol2 and covolume ``b`` in
             m3/mol, with the broadcast batch shape.
         """
-        x = normalize_composition(composition)
+        # Public mixing rules already validate and normalize the feed.
         pure_a, pure_b = self.pure_parameters(temperature)
-        result: tuple[Tensor, Tensor] = self.mixing(temperature, x, pure_a, pure_b)
+        result: tuple[Tensor, Tensor] = self.mixing(temperature, composition, pure_a, pure_b)
         return result
 
     def dimensionless_parameters(
@@ -531,21 +541,17 @@ class CubicEOS(nn.Module):
         InvalidStateError
             If no root exceeds the mixture covolume.
         """
-        roots = self.z_factors(temperature, pressure, composition)
         a, b = self.dimensionless_parameters(temperature, pressure, composition)
-        return self._select_z_from_dimensionless(a, b, phase, roots=roots)
+        return self._select_z_from_dimensionless(a, b, phase)
 
     def _select_z_from_dimensionless(
         self,
         a: Tensor,
         b: Tensor,
         phase: PhaseKind,
-        *,
-        roots: Tensor | None = None,
     ) -> Tensor:
         """Select a physical cubic root from precomputed ``A`` and ``B``."""
-        if roots is None:
-            roots = self._z_factors_from_dimensionless(a, b)
+        roots = self._z_factors_from_dimensionless(a, b)
         valid = roots > b[..., None] * (1.0 + 32.0 * torch.finfo(roots.dtype).eps)
         if phase == "liquid":
             selected = torch.where(valid, roots, torch.inf).amin(dim=-1)
@@ -554,7 +560,10 @@ class CubicEOS(nn.Module):
         elif phase == "stable":
             gibbs = self._residual_gibbs_rt_from_z(roots, a[..., None], b[..., None])
             gibbs = torch.where(valid, gibbs, torch.inf)
-            selected = torch.gather(roots, -1, gibbs.argmin(dim=-1, keepdim=True)).squeeze(-1)
+            index = gibbs.argmin(dim=-1, keepdim=True)
+            selected = torch.gather(roots, -1, index).squeeze(-1)
+            # argmin returns index zero even when every root is inadmissible.
+            selected = torch.where(valid.any(dim=-1), selected, torch.nan)
         else:
             raise ValueError(f"unknown phase root {phase!r}")
         if not torch.compiler.is_compiling() and not bool(torch.isfinite(selected).all()):
@@ -615,11 +624,26 @@ class CubicEOS(nn.Module):
         x = normalize_composition(composition)
         shift = torch.sum(x * self.component_volume_translation(temperature), dim=-1)
         volume = molar_volume - shift
-        am, bm = self.mixture_parameters(temperature, x)
+        if (
+            type(self.mixing) is QuadraticMixing
+            or type(self.mixing) is TemperatureDependentQuadraticMixing
+        ):
+            pure_a, pure_b = self.pure_parameters(temperature)
+            rows = self.mixing._attraction_rows(temperature, x, pure_a)
+            am = torch.sum(x * rows, dim=-1)
+            bm, _ = self.mixing._covolume_terms(x, pure_b)
+        else:
+            am, bm = self.mixture_parameters(temperature, x)
         d1 = self.constants.delta1
         d2 = self.constants.delta2
-        if bool((volume <= bm).any()):
+        if torch.compiler.is_compiling() and volume.device.type == "cpu":
+            # Keep the domain check in the CPU graph, including grad_and_value.
+            torch._assert_async(
+                (volume > bm).all(), "molar volume must exceed the mixture covolume"
+            )
+        elif bool((volume <= bm).any()):
             raise InvalidStateError("molar volume must exceed the mixture covolume")
+        # Peng and Robinson (1976), Eq. (4), factored for general cubic shapes.
         return R * temperature / (volume - bm) - am / ((volume + d1 * bm) * (volume + d2 * bm))
 
     def residual_helmholtz_rt(self, temperature: Tensor, volume: Tensor, moles: Tensor) -> Tensor:
@@ -677,45 +701,84 @@ class CubicEOS(nn.Module):
         rules use an autodifferentiated residual Helmholtz energy, preserving
         the exact composition dependence of the selected rule.
         """
+        return self._root_and_log_phi(
+            temperature, pressure, normalize_composition(composition), phase
+        )[1]
+
+    def _phase_values(
+        self, temperature: Tensor, pressure: Tensor, composition: Tensor, phase: PhaseKind
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Evaluate Z, translated molar volume and log phi from one cubic solve."""
         x = normalize_composition(composition)
+        z, log_phi = self._root_and_log_phi(temperature, pressure, x, phase)
+        shift = torch.sum(x * self.component_volume_translation(temperature), dim=-1)
+        return z, z * R * temperature / pressure + shift, log_phi
+
+    def _fixed_tp_log_phi(
+        self, temperature: Tensor, pressure: Tensor
+    ) -> Callable[[Tensor, PhaseKind], Tensor]:
+        """Keep differentiable terms local to one fixed-T,P solve."""
         pure_a, pure_b = self.pure_parameters(temperature)
-        quadratic_mixing = isinstance(
-            self.mixing,
-            QuadraticMixing | TemperatureDependentQuadraticMixing | PPR78Mixing,
-        )
-        if isinstance(self.mixing, PPR78Mixing):
-            aij = self.mixing.cross_a(temperature, pure_a, pure_b)
-            am = torch.einsum("...i,...ij,...j->...", x, aij, x)
-            bm = torch.sum(x * pure_b, dim=-1)
-            partial_b = pure_b + torch.zeros_like(x)
-        elif isinstance(self.mixing, TemperatureDependentQuadraticMixing):
-            aij = self.mixing.cross_a(temperature, pure_a)
-            am = torch.einsum("...i,...ij,...j->...", x, aij, x)
-            if self.mixing._linear_covolume:
-                bm = torch.sum(x * pure_b, dim=-1)
-                partial_b = pure_b + torch.zeros_like(x)
-            else:
-                bij = self.mixing.cross_b(pure_b)
-                bm = torch.einsum("...i,...ij,...j->...", x, bij, x)
-                partial_b = 2.0 * torch.einsum("...j,...ij->...i", x, bij) - bm[..., None]
-        elif isinstance(self.mixing, QuadraticMixing):
-            aij = self.mixing.cross_a(pure_a)
-            am = torch.einsum("...i,...ij,...j->...", x, aij, x)
-            if self.mixing._linear_covolume:
-                bm = torch.sum(x * pure_b, dim=-1)
-                partial_b = pure_b + torch.zeros_like(x)
-            else:
-                bij = self.mixing.cross_b(pure_b)
-                bm = torch.einsum("...i,...ij,...j->...", x, bij, x)
-                partial_b = 2.0 * torch.einsum("...j,...ij->...i", x, bij) - bm[..., None]
+        # Constant kij uses factored row sums, avoiding a dense matrix per state.
+        cross_a = None
+        if type(self.mixing) is PPR78Mixing:
+            cross_a = self.mixing.cross_a(temperature, pure_a, pure_b)
+        elif type(self.mixing) is TemperatureDependentQuadraticMixing:
+            cross_a = self.mixing.cross_a(temperature, pure_a)
+        translation = self.component_volume_translation(temperature)
+        fixed = (pure_a, pure_b, translation, cross_a)
+
+        def log_phi(composition: Tensor, phase: PhaseKind) -> Tensor:
+            return self._root_and_log_phi(
+                temperature,
+                pressure,
+                normalize_composition(composition),
+                phase,
+                fixed=fixed,
+            )[1]
+
+        return log_phi
+
+    def _root_and_log_phi(
+        self,
+        temperature: Tensor,
+        pressure: Tensor,
+        x: Tensor,
+        phase: PhaseKind,
+        *,
+        fixed: tuple[Tensor, Tensor, Tensor, Tensor | None] | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Share the selected root and contractions for normalized mole fractions."""
+        if fixed is None:
+            pure_a, pure_b = self.pure_parameters(temperature)
+            translation = self.component_volume_translation(temperature)
+            cross_a = None
         else:
+            pure_a, pure_b, translation, cross_a = fixed
+        if isinstance(self.mixing, PPR78Mixing):
+            if cross_a is None:
+                cross_a = self.mixing.cross_a(temperature, pure_a, pure_b)
+            attraction_rows = torch.einsum("...ij,...j->...i", cross_a, x)
+            bm = torch.sum(x * pure_b, dim=-1)
+            partial_b = pure_b
+        elif isinstance(self.mixing, QuadraticMixing | TemperatureDependentQuadraticMixing):
+            if cross_a is None:
+                attraction_rows = self.mixing._attraction_rows(temperature, x, pure_a)
+            else:
+                attraction_rows = torch.einsum("...ij,...j->...i", cross_a, x)
+            bm, partial_b = self.mixing._covolume_terms(x, pure_b)
+        else:
+            attraction_rows = None
             am, bm = self.mixing(temperature, x, pure_a, pure_b)
+        if attraction_rows is not None:
+            # Peng and Robinson (1976), Eq. (20). Reuse the row sums in Eq. (19).
+            am = torch.sum(x * attraction_rows, dim=-1)
         a, b = self._dimensionless_from_mixture(temperature, pressure, am, bm)
         z = self._select_z_from_dimensionless(a, b, phase)
-        if quadratic_mixing:
-            sum_aij = torch.einsum("...j,...ij->...i", x, aij)
+        if attraction_rows is not None:
+            # Eq. (19), generalized to the model's shape and partial covolumes.
             partial_b_over_b = partial_b / bm[..., None]
-            composition_term = 2.0 * sum_aij / am[..., None] - partial_b_over_b
+            composition_term = 2.0 * attraction_rows / am[..., None] - partial_b_over_b
             d1 = self.constants.delta1
             d2 = self.constants.delta2
             log_ratio = torch.log((z + d1 * b) / (z + d2 * b))
@@ -728,11 +791,8 @@ class CubicEOS(nn.Module):
             # ln(phi_i) = ln(phi_i,0) + P*c_i/(R*T).  A common sign error is
             # avoided here by defining ``volume_translation`` as the quantity
             # *added* to the parent-EoS volume in ``molar_volume``.
-            return unshifted_log_phi + (pressure / (R * temperature))[
-                ..., None
-            ] * self.component_volume_translation(temperature)
+            return z, unshifted_log_phi + (pressure / (R * temperature))[..., None] * translation
 
-        translation = self.component_volume_translation(temperature)
         volume = z * R * temperature / pressure + torch.sum(x * translation, dim=-1)
 
         def at_fixed_volume(moles: Tensor) -> Tensor:
@@ -742,9 +802,11 @@ class CubicEOS(nn.Module):
             # scalar output and therefore cannot consume the unsummed batch.
             return self.residual_helmholtz_rt(temperature, volume, moles).sum()
 
-        residual_mu_rt: Tensor = torch.func.grad(at_fixed_volume)(x)
+        # Give each state an independent mole vector before differentiation.
+        moles_by_state = x.expand(*volume.shape, x.shape[-1])
+        residual_mu_rt: Tensor = torch.func.grad(at_fixed_volume)(moles_by_state)
         physical_z = pressure * volume / (R * temperature)
-        return residual_mu_rt - torch.log(physical_z)[..., None]
+        return z, residual_mu_rt - torch.log(physical_z)[..., None]
 
 
 def _resolve_mixing(

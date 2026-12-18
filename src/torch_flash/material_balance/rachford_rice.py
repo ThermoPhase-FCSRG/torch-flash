@@ -12,6 +12,8 @@ doi:10.1016/0378-3812(92)85069-K.
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import torch
 from numpy.typing import NDArray
@@ -20,19 +22,116 @@ from torch import Tensor
 from torch_flash.types import RachfordRiceResult, normalize_composition
 
 
-def _validate_inputs(composition: Tensor, k_values: Tensor) -> tuple[Tensor, Tensor]:
+def _validate_inputs(
+    composition: Tensor, k_values: Tensor
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     z = normalize_composition(composition)
     if z.shape != k_values.shape:
         raise ValueError("composition and K values must have the same shape")
     if not torch.is_floating_point(k_values):
         k_values = k_values.to(z.dtype)
-    if not torch.isfinite(k_values).all() or bool((k_values <= 0.0).any()):
+    if not bool((torch.isfinite(k_values) & (k_values > 0.0)).all()):
         raise ValueError("K values must be finite and strictly positive")
     kmin = k_values.amin(dim=-1)
     kmax = k_values.amax(dim=-1)
     if bool(((kmin >= 1.0) | (kmax <= 1.0)).any()):
         raise ValueError("a finite Rachford-Rice root requires Kmin < 1 < Kmax")
-    return z, k_values
+    return z, k_values, kmin, kmax
+
+
+def _iterate(
+    z: Tensor,
+    km1: Tensor,
+    kmin: Tensor,
+    kmax: Tensor,
+    tol: float,
+    max_iterations: int,
+    *,
+    frozen: Tensor | None = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, int]:
+    """Return the last evaluated fraction, its terms and the stopping diagnostics."""
+    lower = 1.0 / (1.0 - kmax)
+    upper = 1.0 / (1.0 - kmin)
+    vapor = 0.5 * (lower + upper)
+    if z.shape[-1] == 2:
+        # Rachford and Rice (1952), Eq. (6), after clearing both denominators:
+        # V = z1/(1 - K2) + z2/(1 - K1), with z1 + z2 = 1.
+        # A trace component can round the estimate onto a pole. Keep the
+        # midpoint in that case so Newton still starts inside the bracket.
+        binary_fraction = -(z.flip(-1) / km1).sum(dim=-1)
+        interior = (binary_fraction > lower) & (binary_fraction < upper)
+        vapor = torch.where(interior, binary_fraction, vapor)
+
+    def evaluate(fraction: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        # Rachford and Rice (1952), Eq. (6), with V denoted by fraction.
+        denominator = 1.0 + fraction[..., None] * km1
+        terms = km1 / denominator
+        residual = torch.sum(z * terms, dim=-1)
+        finished = residual.abs() <= tol
+        if frozen is not None:
+            finished = finished | frozen
+        return denominator, terms, residual, finished
+
+    denominator, terms, residual, converged = evaluate(vapor)
+    for _iterations in range(1, max_iterations + 1):
+        if bool(converged.all()):
+            break
+
+        derivative = -torch.sum(z * terms.square(), dim=-1)
+        if frozen is not None:
+            # A singular row may already be done while its neighbors iterate.
+            # Avoid 0/0 in the unused Newton step and its derivative.
+            derivative = derivative.masked_fill(converged, -1.0)
+        lower = torch.where(residual > 0.0, vapor, lower)
+        upper = torch.where(residual < 0.0, vapor, upper)
+        newton = vapor - residual / derivative
+        midpoint = 0.5 * (lower + upper)
+        admissible = torch.isfinite(newton) & (newton > lower) & (newton < upper)
+        candidate = torch.where(admissible, newton, midpoint)
+        vapor = torch.where(converged, vapor, candidate)
+
+        # Recheck the returned fraction even after the final allowed update.
+        denominator, terms, residual, converged = evaluate(vapor)
+
+    return vapor, denominator, terms, residual, converged, _iterations
+
+
+def _sensitivities(z: Tensor, km1: Tensor, vapor: Tensor) -> tuple[Tensor, Tensor]:
+    """Differentiate a simple root with respect to normalized feed and K."""
+    # Rachford and Rice (1952), Eq. (6). Write F = sum(z_i t_i),
+    # t_i = (K_i - 1)/D_i. Then -F_V = sum(z_i t_i²), F_zi = t_i
+    # and F_Ki = z_i/D_i². At a root, dV = -dF|V / F_V.
+    denominator = 1.0 + vapor[..., None] * km1
+    terms = km1 / denominator
+    slope = (z * terms.square()).sum(dim=-1, keepdim=True)
+    return terms / slope, (z / denominator.square()) / slope
+
+
+class _ImplicitVapor(torch.autograd.Function):
+    """Attach derivatives to the converged fraction outside the Newton search."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(z: Tensor, km1: Tensor, vapor: Tensor) -> Tensor:
+        return vapor.clone()
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Tensor, ...], output: Tensor) -> None:
+        # Saving the output retains the root dependence for second derivatives.
+        z, km1, _ = inputs
+        ctx.save_for_backward(z, km1, output)
+        ctx.save_for_forward(z, km1, output)
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor, Tensor, None]:
+        dz, dk = _sensitivities(*ctx.saved_tensors)
+        return grad[..., None] * dz, grad[..., None] * dk, None
+
+    @staticmethod
+    def jvp(ctx: Any, feed: Tensor, ratios: Tensor, unused: Tensor) -> Tensor:
+        dz, dk = _sensitivities(*ctx.saved_tensors)
+        return (dz * feed + dk * ratios).sum(dim=-1)
 
 
 def rachford_rice(
@@ -67,46 +166,59 @@ def rachford_rice(
     Raises
     ------
     ValueError
-        If shapes differ, K values are nonpositive or nonfinite, or any state
-        lacks a finite root between the nearest denominator singularities.
+        If the iteration budget is nonpositive, shapes differ, K values are
+        nonpositive or nonfinite, or a state lacks a finite root between
+        the nearest denominator singularities.
 
     Notes
     -----
-    Leading dimensions are treated as independent batches. Computation remains
-    on the input device and is differentiable through the executed iterations.
-    Fractions outside ``[0, 1]`` represent a negative flash; the solver does
-    not classify phase stability.
+    For binary feeds, clearing the denominators in Rachford and Rice
+    (1952), Eq. (6), doi:10.2118/952327-G, gives a linear equation in
+    the vapor fraction. Its solution initializes the same safeguarded
+    iteration and must meet the same residual tolerance as a larger feed.
+
+    Leading dimensions are independent states on the input device. For
+    three or more components, simple converged roots use implicit derivatives
+    of Eq. (6). Unresolved or singular rows retain derivatives of the executed
+    iterations. Fractions outside ``[0, 1]`` represent a negative flash.
+    Phase stability is a separate calculation.
     """
-    z, k = _validate_inputs(composition, k_values)
+    if max_iterations <= 0:
+        raise ValueError("max_iterations must be positive")
+    z, k, kmin, kmax = _validate_inputs(composition, k_values)
     eps = torch.finfo(z.dtype).eps
     tol = 8.0 * eps if tolerance is None else tolerance
     km1 = k - 1.0
-    lower = 1.0 / (1.0 - k.amax(dim=-1))
-    upper = 1.0 / (1.0 - k.amin(dim=-1))
-    vapor = 0.5 * (lower + upper)
-    converged = torch.zeros_like(vapor, dtype=torch.bool)
-    residual = torch.full_like(vapor, torch.inf)
-    iterations = 0
-
-    for _iterations in range(1, max_iterations + 1):
+    # The binary solution is already explicit. Reverse and forward AD both
+    # need the converged-root rule for larger feeds, even at an exact midpoint.
+    implicit = z.shape[-1] > 2 and (
+        (torch.is_grad_enabled() and (z.requires_grad or km1.requires_grad))
+        or torch.autograd.forward_ad.unpack_dual(z).tangent is not None
+        or torch.autograd.forward_ad.unpack_dual(km1).tangent is not None
+    )
+    if implicit:
+        vapor, _, terms, _, converged, _iterations = _iterate(
+            z.detach(), km1.detach(), kmin.detach(), kmax.detach(), tol, max_iterations
+        )
+        slope = (z.detach() * terms.square()).sum(dim=-1)
+        simple = converged & torch.isfinite(slope) & (slope > 0)
+        if bool(simple.all()):
+            vapor = _ImplicitVapor.apply(z, km1, vapor)
+        else:
+            # Replay the actual updates of singular or unresolved rows while
+            # freezing simple roots. Keep the original shape and strides since
+            # compacting a strided batch can change the summation order.
+            traced, *_ = _iterate(z, km1, kmin, kmax, tol, max_iterations, frozen=simple)
+            if bool(simple.any()):
+                roots = _ImplicitVapor.apply(z[simple], km1[simple], vapor[simple])
+                traced = traced.index_put((simple,), roots)
+            vapor = traced
         denominator = 1.0 + vapor[..., None] * km1
-        terms = km1 / denominator
-        residual = torch.sum(z * terms, dim=-1)
-        derivative = -torch.sum(z * terms.square(), dim=-1)
-        converged = residual.abs() <= tol
-        if bool(converged.all()):
-            break
-
-        lower = torch.where(residual > 0.0, vapor, lower)
-        upper = torch.where(residual < 0.0, vapor, upper)
-        newton = vapor - residual / derivative
-        midpoint = 0.5 * (lower + upper)
-        admissible = torch.isfinite(newton) & (newton > lower) & (newton < upper)
-        candidate = torch.where(admissible, newton, midpoint)
-        vapor = torch.where(converged, vapor, candidate)
-
-    iterations = _iterations
-    denominator = 1.0 + vapor[..., None] * km1
+        residual = torch.sum(z * (km1 / denominator), dim=-1)
+    else:
+        vapor, denominator, _, residual, converged, _iterations = _iterate(
+            z, km1, kmin, kmax, tol, max_iterations
+        )
     liquid_composition = z / denominator
     vapor_composition = k * liquid_composition
     liquid = 1.0 - vapor
@@ -115,7 +227,7 @@ def rachford_rice(
         liquid,
         liquid_composition,
         vapor_composition,
-        iterations,
+        _iterations,
         converged,
         residual,
     )

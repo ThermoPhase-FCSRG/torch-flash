@@ -34,6 +34,7 @@ from torch_flash.eos import (
     gerg2008,
     gerg2008_hydrogen_2021,
 )
+from torch_flash.exceptions import ConvergenceError
 
 DATA = Path(__file__).parent / "data"
 DTYPE = torch.float64
@@ -1224,11 +1225,11 @@ def test_hydrogen_gerg_batched_stable_roots_match_scalar_and_reject_discontinuit
         temperature,
         pressure,
         composition,
-        "stable",
+        "liquid",
     )
     scalar = torch.stack(
         [
-            model.molar_volume(current_temperature, current_pressure, current_x, "stable")
+            model.molar_volume(current_temperature, current_pressure, current_x, "liquid")
             for current_temperature, current_pressure, current_x in zip(
                 temperature,
                 pressure,
@@ -1240,15 +1241,32 @@ def test_hydrogen_gerg_batched_stable_roots_match_scalar_and_reject_discontinuit
     torch.testing.assert_close(batched, scalar, rtol=2.0e-11, atol=1.0e-15)
     pressure_residual = (model.pressure(temperature, batched, composition) - pressure) / pressure
     assert pressure_residual.abs().max() < 1.0e-8
-    # At the cold state a pressure discontinuity changes sign near
-    # 10.9 kmol/m3; it is not a root. The admissible stable root is the
-    # lower-Gibbs liquid root near 33.6 kmol/m3.
+    # Keep the dense crossing and its original tolerance as an explicit
+    # liquid-root regression. The sign change near 10.9 kmol/m³ is a pole.
     torch.testing.assert_close(
         batched[0].reciprocal(),
         torch.tensor(33_596.7603953449, dtype=DTYPE),
         rtol=2.0e-11,
         atol=2.0e-7,
     )
+    cv = model.molar_heat_capacity_cv(temperature, batched.reciprocal(), composition)
+    torch.testing.assert_close(cv[0], cv.new_tensor(-53.93547088757711), rtol=2e-11, atol=1e-10)
+    assert bool((cv[1:] > 0).all())
+    # No crossing at 60 K satisfies both local stability inequalities.
+    with pytest.raises(ConvergenceError, match="locally admissible"):
+        model.molar_volume(temperature[0], pressure[0], composition[0], "stable")
+    with pytest.raises(ConvergenceError, match="locally admissible"):
+        model.molar_volume(temperature, pressure, composition, "stable")
+    stable = model.molar_volume(temperature[1:], pressure[1:], composition[1:], "stable")
+    reference = torch.stack(
+        [model.molar_volume(temperature[i], pressure[i], composition[i], "stable") for i in (1, 2)]
+    )
+    torch.testing.assert_close(stable, reference, rtol=2e-11, atol=1e-15)
+    torch.testing.assert_close(stable, batched[1:], rtol=2e-11, atol=1e-15)
+    residual = (model.pressure(temperature[1:], stable, composition[1:]) - pressure[1:]) / pressure[
+        1:
+    ]
+    assert residual.abs().max() < 1e-8
 
 
 @pytest.mark.parametrize("constructor", [gerg2008, gerg2008_hydrogen_2021])

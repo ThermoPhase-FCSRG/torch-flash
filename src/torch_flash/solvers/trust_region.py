@@ -123,6 +123,12 @@ def _dense_trust_region_step(
             )
         base_norm = torch.linalg.vector_norm(base_coordinates)
         if bool(base_norm.detach() <= radius.detach()):
+            # A positive semidefinite model with zero slope along its null
+            # space has an interior minimum-norm solution. Extending that
+            # step to the sphere would arbitrarily change phase fractions
+            # at an invariant without improving the quadratic model.
+            if bool(minimum_eigenvalue.detach().abs() <= spectral_tolerance.detach()):
+                return cast(Tensor, eigenvectors @ base_coordinates)
             remaining = torch.sqrt(torch.clamp_min(radius.square() - base_norm.square(), 0.0))
             minimum_index = int(torch.nonzero(minimum_mask)[0])
             base_coordinates[minimum_index] = remaining

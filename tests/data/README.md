@@ -34,8 +34,8 @@ redistribution status is unresolved live only under
 as excluded from package distributions. Keeping data out of a package does
 not by itself grant permission to publish it in a public Git repository.
 
-The machine-readable [`rights.yaml`](rights.yaml) ledger covers all 41
-declared CSV artifacts: 5 have a verified open basis, 12 are project-generated
+The machine-readable [`rights.yaml`](rights.yaml) ledger covers all 42
+declared CSV artifacts. Of these, 5 have a verified open basis, 13 are project-generated
 software outputs, and 24 are marked `not-cleared`. The audit scans recursively,
 fails if a CSV is added without an explicit rights decision, and enforces that
 locally present `not-cleared` files are confined to the ignored subdirectory.
@@ -360,6 +360,12 @@ The source authors do not endorse `torch-flash`.
   [Hou et al.](https://doi.org/10.1016/j.supflu.2012.11.011);
   [teqp 0.23.2](https://github.com/usnistgov/teqp/tree/v0.23.2);
   [ThermoPack 2.2.3](https://pypi.org/project/thermopack/2.2.3/).
+- `teqp_0.23.2_gerg2008.csv` contains 50 independently generated
+  GERG-2008 states at prescribed temperature, molar density and composition.
+  It covers 2, 3, 5, 8 and 21 components. The file records residual Helmholtz
+  energy, pressure, derivatives and log fugacity coefficients. Regenerate it
+  with `scripts/benchmark_gerg_teqp.py --write-bank` in the benchmarks
+  environment using teqp 0.23.2.
 - `teqp_pr_binary.csv` contains four homogeneous states generated with
   [teqp 0.23.2](https://github.com/usnistgov/teqp/tree/v0.23.2)
   `canonical_PR`. The teqp calculation received the exact critical

@@ -15,15 +15,20 @@ import torch
 from torch import Tensor
 
 from torch_flash.components import ComponentSet
-from torch_flash.exceptions import ConvergenceWarning
+from torch_flash.eos.multiparameter import MultiparameterEOS
+from torch_flash.exceptions import ConvergenceError, ConvergenceWarning
 from torch_flash.initialization import wilson_k_values
 from torch_flash.material_balance import rachford_rice
 from torch_flash.properties import identify_flash_phases, phase_properties
 from torch_flash.properties.state import StateModel
 from torch_flash.solvers import minimize_dense_trust_region
-from torch_flash.types import ChemicalState, FlashResult, PhaseKind
+from torch_flash.types import ChemicalState, FlashResult, PhaseKind, RachfordRiceResult
 
-from .stability import tangent_plane_stability
+from ._binary_split import binary_split
+from ._implicit import _attach_roots, _tracked
+from ._multifluid import binary_model, phase_evaluator
+from ._scalar_cubic import scalar_equilibrium
+from .stability import _trial_proves_instability, tangent_plane_stability
 
 
 def _model_components(model: StateModel) -> ComponentSet:
@@ -37,6 +42,95 @@ def _model_components(model: StateModel) -> ComponentSet:
     if not all(hasattr(model, item) for item in required):
         raise ValueError("initial K values are required for a model without critical constants")
     return cast(ComponentSet, model)
+
+
+def _log_fugacity_residual(
+    model: StateModel,
+    state: ChemicalState,
+    log_k: Tensor,
+    split: RachfordRiceResult,
+    phase_roots: tuple[PhaseKind, PhaseKind] = ("liquid", "vapor"),
+) -> Tensor:
+    """Evaluate the equilibrium residual at a given scalar or batched material balance."""
+    log_phi_liquid = model.log_fugacity_coefficients(
+        state.temperature, state.pressure, split.liquid_composition, phase_roots[0]
+    )
+    log_phi_vapor = model.log_fugacity_coefficients(
+        state.temperature, state.pressure, split.vapor_composition, phase_roots[1]
+    )
+    # Michelsen (1982), Part II, Eq. (5), in logarithmic form.
+    return log_k - (log_phi_liquid - log_phi_vapor)
+
+
+def _multifluid_split(
+    model: MultiparameterEOS, state: ChemicalState, wilson: Tensor, tolerance: float
+) -> FlashResult | None:
+    """Solve a binary tie line on the same liquid and vapor branches as the tensor flash."""
+    t, p, z = state.temperature, state.pressure, state.composition
+    track = any(
+        v.requires_grad or torch.autograd.forward_ad.unpack_dual(v).tangent is not None
+        for v in (t, p, z, *model.parameters())
+    )
+    # Search in scalar coordinates. Only the converged equations enter AD.
+    search_state = ChemicalState(t.detach(), p.detach(), z.detach()) if track else state
+    phase = phase_evaluator(model, search_state)
+    try:
+        # Limit the work spent on an uncertain branch before tensor fallback.
+        x, y, iterations = binary_split(
+            phase,
+            float(z[0].detach()),
+            float(wilson[0].detach()),
+            float(wilson[1].detach()),
+            tolerance,
+            14,
+        )
+        ends = z.new_tensor([x, y])
+        if track:
+
+            def conditions(current: Tensor) -> tuple[Tensor, Tensor]:
+                liquid, vapor = torch.stack((current, 1 - current), dim=1).unbind()
+                left = liquid.log() + model.log_fugacity_coefficients(t, p, liquid, "liquid")
+                right = vapor.log() + model.log_fugacity_coefficients(t, p, vapor, "vapor")
+                # Michelsen (1982), Part II, Eq. (5), in logarithmic form.
+                residual = left - right
+                return residual, residual
+
+            # At a simple root the fixed-Jacobian update has zero derivative
+            # in the two endpoints. Reuse the same matrix for both corrections.
+            matrix, value = torch.func.jacrev(conditions, has_aux=True)(ends)
+            matrix = matrix.detach()
+            ends = ends - torch.linalg.solve(matrix, value)
+            ends = ends - torch.linalg.solve(matrix, conditions(ends)[0])
+
+        if not bool(
+            ((ends > 1e-10) & (ends < 1 - 1e-10)).all() & ((ends[1] - ends[0]).abs() > 1e-6)
+        ):
+            return None
+        # Rachford and Rice (1952), Eq. (6), reduced to the binary lever rule.
+        beta = (z[0] - ends[0]) / (ends[1] - ends[0])
+        if not bool((beta > 0) & (beta < 1)):
+            return None
+        fractions = torch.stack((1 - beta, beta))
+        liquid_x, vapor_y = torch.stack((ends, 1 - ends), dim=1).unbind()
+        liquid = phase_properties(model, ChemicalState(t, p, liquid_x), "liquid", caloric=False)
+        vapor = phase_properties(model, ChemicalState(t, p, vapor_y), "vapor", caloric=False)
+    except (ArithmeticError, ConvergenceError, ValueError, torch.linalg.LinAlgError):
+        return None
+    mismatch = (liquid.log_fugacities - vapor.log_fugacities).abs().max()
+    balance = (fractions[0] * liquid.composition + beta * vapor.composition - z).abs().max()
+    if not bool(
+        (mismatch <= tolerance) & (balance <= 1e-13) & (liquid.molar_volume < vapor.molar_volume)
+    ):
+        return None
+    return FlashResult(
+        fractions,
+        identify_flash_phases((liquid, vapor)),
+        True,
+        iterations,
+        mismatch,
+        True,
+        {"solver": "binary-multifluid", "rachford_rice_iterations": 0},
+    )
 
 
 def two_phase_flash(
@@ -53,8 +147,10 @@ def two_phase_flash(
 
     The solver optionally applies Michelsen tangent-plane stability analysis,
     solves the material balance with the safeguarded Rachford--Rice solver,
-    and enforces equality of component fugacities using successive
-    substitution followed by autodiff-assembled Newton steps.
+    and enforces equality of component fugacities. The general solver uses
+    successive substitution followed by autodiff-assembled Newton steps.
+    Binary cubic and multiparameter solvers solve the two fugacity equations
+    directly in the phase mole fractions and apply the lever rule.
 
     Parameters
     ----------
@@ -68,9 +164,13 @@ def two_phase_flash(
         Positive initial vapor-to-liquid equilibrium ratios with shape
         ``(ncomponents,)``. Wilson estimates are used when omitted, which
         requires critical constants and acentric factors on ``model``.
+        Explicit ratios select the general solver.
     check_stability
-        Run tangent-plane stability analysis before attempting a split. A
-        stable feed returns a one-phase result.
+        Test tangent-plane stability before attempting a split. A finite
+        trial distance below -1e-8 establishes instability by Michelsen
+        (1982), Part I, Eq. (11), doi:10.1016/0378-3812(82)85001-2.
+        Otherwise the solver runs the full multistart minimization.
+        A stable feed returns a one-phase result.
     tolerance
         Convergence threshold for the maximum absolute log-fugacity residual.
     max_iterations
@@ -102,6 +202,31 @@ def two_phase_flash(
 
     Notes
     -----
+    The scalar cubic specialization applies to PR76, PR78 and SRK on CPU
+    in float64 with quadratic attraction and covolume, Wilson
+    initialization and the default iteration budget. It uses binary secant
+    steps or multicomponent extrapolated substitution
+    for Michelsen (1982), Part II, Eq. (5), doi:10.1016/0378-3812(82)85002-4.
+    On a converged, separated branch the implicit derivatives solve the
+    linearized equilibrium equations. The phase count is discrete.
+    Unresolved roots or splits fall back to the general solver.
+    The solver diagnostic combines the size class and model name, e.g.
+    ``"binary-srk"`` or ``"multicomponent-pr78"``. Stability testing refers
+    to the feed. The multicomponent specialization also checks local
+    stability of the split. A minimum projected TPD eigenvalue at or
+    below 1e-10 sets ``stable=False`` even for a converged solution.
+    Positive curvature cannot exclude a lower minimum far from either phase.
+    For three or more components the CPU search uses the prebuilt
+    torch-flash-cubic extension when available, otherwise NumPy.
+    Set TORCH_FLASH_NUMBA to 0 for NumPy or 1 for the optional Numba
+    search before the first solve. All three share implicit derivatives.
+
+    For binary multiparameter models on CPU in float64 with Wilson
+    initialization and the default iteration budget, the solver first tries
+    up to 14 secant iterations on the liquid and vapor branches. It reports
+    ``"binary-multifluid"`` on success. Two Newton corrections recover
+    derivatives through second order on a smooth, separated branch.
+
     The reported equilibrium residual is
     ``max_i |log(K_i) - (log(phi_i^L) - log(phi_i^V))|``. A converged
     Rachford--Rice solve is necessary but is not by itself evidence of phase
@@ -110,7 +235,12 @@ def two_phase_flash(
     if state.composition.ndim != 1:
         raise ValueError("two_phase_flash currently accepts one composition vector")
     z = state.composition
-    if check_stability:
+    if initial_k_values is None and max_iterations == 100:
+        mode = "flash" if check_stability else "split"
+        result = scalar_equilibrium(model, state, mode, tolerance, max_iterations)
+        if isinstance(result, FlashResult):
+            return result
+    if check_stability and not _trial_proves_instability(model, state):
         stability = tangent_plane_stability(model, state)
         if stability.stable:
             phase = phase_properties(model, state, "stable")
@@ -128,19 +258,18 @@ def two_phase_flash(
         initial_k_values = wilson_k_values(
             _model_components(model), state.temperature, state.pressure
         )
+        if max_iterations == 100 and (multifluid := binary_model(model, state)) is not None:
+            result = _multifluid_split(multifluid, state, initial_k_values, tolerance)
+            if result is not None:
+                return result
     log_k = torch.log(torch.clamp_min(initial_k_values, 1.0e-30))
     converged = False
     residual_norm = torch.tensor(torch.inf, dtype=z.dtype, device=z.device)
     rr = None
 
     def equilibrium_residual(current_log_k: Tensor) -> Tensor:
-        current_k = torch.exp(current_log_k)
-        split = rachford_rice(z, current_k, tolerance=1.0e-13)
-        x = split.liquid_composition
-        y = split.vapor_composition
-        log_phi_l = model.log_fugacity_coefficients(state.temperature, state.pressure, x, "liquid")
-        log_phi_v = model.log_fugacity_coefficients(state.temperature, state.pressure, y, "vapor")
-        return current_log_k - (log_phi_l - log_phi_v)
+        split = rachford_rice(z, torch.exp(current_log_k), tolerance=1.0e-13)
+        return _log_fugacity_residual(model, state, current_log_k, split)
 
     for iteration in range(1, max_iterations + 1):
         k = torch.exp(log_k)
@@ -150,11 +279,7 @@ def two_phase_flash(
             # Pull non-straddling Wilson estimates toward a neutral split.
             log_k = log_k - torch.sum(z * log_k)
             continue
-        x = rr.liquid_composition
-        y = rr.vapor_composition
-        log_phi_l = model.log_fugacity_coefficients(state.temperature, state.pressure, x, "liquid")
-        log_phi_v = model.log_fugacity_coefficients(state.temperature, state.pressure, y, "vapor")
-        residual = log_k - (log_phi_l - log_phi_v)
+        residual = _log_fugacity_residual(model, state, log_k, rr)
         residual_norm = residual.abs().max()
         if float(residual_norm) <= tolerance:
             converged = True
@@ -190,8 +315,16 @@ def two_phase_flash(
 
     if rr is None:
         raise ValueError("could not construct a two-phase material-balance split")
-    final_k = torch.exp(log_k)
-    rr = rachford_rice(z, final_k, tolerance=1.0e-13)
+    if not converged:
+        # A final untested update may have changed log_k after the last split.
+        rr = rachford_rice(z, torch.exp(log_k), tolerance=1.0e-13)
+        residual_norm = _log_fugacity_residual(model, state, log_k, rr).abs().max()
+    elif _tracked(residual_norm, log_k):
+        # The general solver also handles custom mixing and user-supplied starts.
+        log_k = _attach_roots(equilibrium_residual, log_k, residual_norm <= tolerance)
+        log_k = log_k + 0.0 * initial_k_values
+        rr = rachford_rice(z, torch.exp(log_k), tolerance=1.0e-13)
+        residual_norm = _log_fugacity_residual(model, state, log_k, rr).abs().max()
     liquid_state = ChemicalState(state.temperature, state.pressure, rr.liquid_composition)
     vapor_state = ChemicalState(state.temperature, state.pressure, rr.vapor_composition)
     liquid = phase_properties(model, liquid_state, "liquid", caloric=False)

@@ -14,9 +14,15 @@ from typing import Protocol
 import torch
 from torch import Tensor
 
-from torch_flash.constants import STANDARD_PRESSURE, R
+from torch_flash.constants import STANDARD_PRESSURE
+from torch_flash.eos import CubicEOS
 from torch_flash.exceptions import InvalidStateError
-from torch_flash.properties.state import StateModel
+from torch_flash.properties.state import (
+    StateModel,
+    _caloric_phase_values,
+    _gas_constant,
+    _has_shared_root,
+)
 from torch_flash.types import ChemicalState, PhaseKind, normalize_composition
 
 
@@ -82,17 +88,6 @@ class ThermalProperties:
     residual_entropy: Tensor
 
 
-def _weighted_log_fugacity(
-    model: StateModel,
-    temperature: Tensor,
-    pressure: Tensor,
-    composition: Tensor,
-    phase: PhaseKind,
-) -> Tensor:
-    log_phi = model.log_fugacity_coefficients(temperature, pressure, composition, phase)
-    return torch.sum(composition * log_phi, dim=-1)
-
-
 def _residual_terms(
     model: StateModel,
     temperature: Tensor,
@@ -100,49 +95,20 @@ def _residual_terms(
     composition: Tensor,
     phase: PhaseKind,
 ) -> tuple[Tensor, Tensor]:
-    weighted_log_phi = _weighted_log_fugacity(
-        model,
-        temperature,
-        pressure,
-        composition,
-        phase,
-    )
-    # Temperature is scalar while the weighted fugacity may contain a large
-    # state batch. Forward-mode AD therefore propagates one input tangent and
-    # avoids the output-sized reverse sweeps required by a full Jacobian.
-    derivative = torch.func.jacfwd(
-        lambda current_temperature: _weighted_log_fugacity(
-            model,
-            current_temperature,
-            pressure,
-            composition,
-            phase,
-        )
-    )(temperature)
-    # A thermodynamically consistent translated cubic already carries
-    # P*c_i/(R*T) in ln(phi_i). Its temperature derivative therefore supplies
-    # the P*c_mix enthalpy shift exactly once.
-    residual_enthalpy = -R * temperature.square() * derivative
-    residual_entropy = residual_enthalpy / temperature - R * weighted_log_phi
-    return residual_enthalpy, residual_entropy
+    """Return residual enthalpy and reduced Gibbs energy at a common temperature."""
 
+    def reduced_gibbs(current_temperature: Tensor) -> Tensor:
+        log_phi = model.log_fugacity_coefficients(current_temperature, pressure, composition, phase)
+        return torch.sum(composition * log_phi, dim=-1)
 
-def _enthalpy(
-    model: StateModel,
-    standard_state: CaloricStandardState,
-    temperature: Tensor,
-    pressure: Tensor,
-    composition: Tensor,
-    phase: PhaseKind,
-) -> Tensor:
-    residual_enthalpy, _ = _residual_terms(
-        model,
-        temperature,
-        pressure,
-        composition,
-        phase,
-    )
-    return torch.sum(composition * standard_state.enthalpy(temperature)) + residual_enthalpy
+    # A single forward tangent covers every composition at this temperature.
+    weighted_log_phi, derivative = torch.func.jvp(
+        reduced_gibbs, (temperature,), (torch.ones_like(temperature),)
+    )[:2]
+    # The translated cubic's ln(phi_i) already includes P*c_i/(RT).
+    gas_constant = _gas_constant(model)
+    residual_enthalpy = -gas_constant * temperature.square() * derivative
+    return residual_enthalpy, weighted_log_phi
 
 
 def molar_enthalpy_of_mixing(
@@ -231,25 +197,24 @@ def molar_enthalpy_of_mixing(
         raise ValueError("enthalpy of mixing requires at least two components")
     solve_temperature = temperature.to(dtype=normalized.dtype, device=normalized.device)
     solve_pressure = pressure.to(dtype=normalized.dtype, device=normalized.device)
-    mixture_enthalpy, _ = _residual_terms(
-        model,
-        solve_temperature,
-        solve_pressure,
-        normalized,
-        phase,
-    )
     pure_compositions = torch.eye(
         component_count,
         dtype=normalized.dtype,
         device=normalized.device,
     )
-    pure_enthalpies, _ = _residual_terms(
-        model,
-        solve_temperature,
-        solve_pressure,
-        pure_compositions,
-        phase,
-    )
+
+    def residual_enthalpy(x: Tensor) -> Tensor:
+        return _residual_terms(model, solve_temperature, solve_pressure, x, phase)[0]
+
+    if type(model) is CubicEOS:
+        # One temperature tangent covers both the mixtures and pure references.
+        combined = torch.cat((normalized.reshape(-1, component_count), pure_compositions))
+        enthalpies = residual_enthalpy(combined)
+        mixture_enthalpy = enthalpies[:-component_count].reshape(normalized.shape[:-1])
+        pure_enthalpies = enthalpies[-component_count:]
+    else:
+        mixture_enthalpy = residual_enthalpy(normalized)
+        pure_enthalpies = residual_enthalpy(pure_compositions)
     return mixture_enthalpy - torch.sum(normalized * pure_enthalpies, dim=-1)
 
 
@@ -338,78 +303,56 @@ def thermal_properties(
     temperature = state.temperature
     pressure = state.pressure
     composition = state.composition
-    ideal_enthalpy = standard_state.enthalpy(temperature)
+    gas_constant = _gas_constant(model)
     ideal_entropy = standard_state.entropy(temperature)
-    if ideal_enthalpy.shape != composition.shape or ideal_entropy.shape != composition.shape:
-        raise ValueError("standard-state component count must match the composition")
 
-    residual_enthalpy, residual_entropy = _residual_terms(
-        model,
-        temperature,
-        pressure,
-        composition,
-        phase,
-    )
-    enthalpy = torch.sum(composition * ideal_enthalpy) + residual_enthalpy
+    def responses_at(t: Tensor, p: Tensor) -> tuple[tuple[Tensor, Tensor], tuple[Tensor, ...]]:
+        ideal = standard_state.enthalpy(t)
+        if ideal.shape != composition.shape or ideal_entropy.shape != composition.shape:
+            raise ValueError("standard-state component count must match the composition")
+        # Reverse mode returns a derivative in the input temperature dtype.
+        # Preserve the promoted output dtype of the tangent for mixed precision.
+        if (
+            _has_shared_root(model)
+            and t.dtype == p.dtype == composition.dtype == model.critical_temperature.dtype
+        ):
+            _, volume, log_phi, departure = _caloric_phase_values(model, t, p, composition, phase)
+            reduced_gibbs = torch.sum(composition * log_phi)
+        else:
+            departure, reduced_gibbs = _residual_terms(model, t, p, composition, phase)
+            volume = model.molar_volume(t, p, composition, phase)
+        enthalpy = torch.sum(composition * ideal) + departure
+        return (enthalpy, volume), (enthalpy, volume, departure, reduced_gibbs)
+
+    # Differentiate enthalpy and volume together on the selected density root.
+    # External models may support reverse differentiation without a vmap rule.
+    responses, values = torch.func.jacrev(
+        responses_at,
+        argnums=(0, 1),
+        has_aux=True,
+        chunk_size=None if _has_shared_root(model) else 1,
+    )(temperature, pressure)
+    (cp, dh_dp), (dv_dt, dv_dp) = responses
+    enthalpy, volume, residual_enthalpy, reduced_residual_gibbs = values
+    residual_entropy = residual_enthalpy / temperature - gas_constant * reduced_residual_gibbs
     safe_composition = torch.clamp_min(composition, torch.finfo(composition.dtype).tiny)
     entropy = (
         torch.sum(composition * ideal_entropy)
-        - R * torch.log(pressure / reference_pressure)
-        - R * torch.sum(composition * torch.log(safe_composition))
+        - gas_constant * torch.log(pressure / reference_pressure)
+        - gas_constant * torch.sum(composition * torch.log(safe_composition))
         + residual_entropy
     )
-    volume = model.molar_volume(temperature, pressure, composition, phase)
     internal_energy = enthalpy - pressure * volume
     gibbs = enthalpy - temperature * entropy
     helmholtz = gibbs - pressure * volume
-    reduced_gibbs = gibbs / (R * temperature)
-    reduced_helmholtz = helmholtz / (R * temperature)
-    pressure_volume_over_rt = pressure * volume / (R * temperature)
-    reduced_residual_gibbs = _weighted_log_fugacity(
-        model,
-        temperature,
-        pressure,
-        composition,
-        phase,
-    )
+    reduced_gibbs = gibbs / (gas_constant * temperature)
+    reduced_helmholtz = helmholtz / (gas_constant * temperature)
+    pressure_volume_over_rt = pressure * volume / (gas_constant * temperature)
     reduced_residual_helmholtz = (
         reduced_residual_gibbs - pressure_volume_over_rt + 1.0 + torch.log(pressure_volume_over_rt)
     )
 
-    enthalpy_at_temperature = lambda current_temperature: _enthalpy(  # noqa: E731
-        model,
-        standard_state,
-        current_temperature,
-        pressure,
-        composition,
-        phase,
-    )
-    enthalpy_at_pressure = lambda current_pressure: _enthalpy(  # noqa: E731
-        model,
-        standard_state,
-        temperature,
-        current_pressure,
-        composition,
-        phase,
-    )
-    cp = torch.func.grad(enthalpy_at_temperature)(temperature)
-    dh_dp = torch.func.grad(enthalpy_at_pressure)(pressure)
     joule_thomson = -dh_dp / cp
-
-    volume_at_temperature = lambda current_temperature: model.molar_volume(  # noqa: E731
-        current_temperature,
-        pressure,
-        composition,
-        phase,
-    )
-    volume_at_pressure = lambda current_pressure: model.molar_volume(  # noqa: E731
-        temperature,
-        current_pressure,
-        composition,
-        phase,
-    )
-    dv_dt = torch.func.grad(volume_at_temperature)(temperature)
-    dv_dp = torch.func.grad(volume_at_pressure)(pressure)
     cv = cp + temperature * dv_dt.square() / dv_dp
 
     response_values = torch.stack((cp, cv, dv_dp))
@@ -420,7 +363,7 @@ def thermal_properties(
     ):
         raise InvalidStateError(
             "thermal response functions require positive Cp/Cv and "
-            "negative isothermal compressibility"
+            "positive isothermal compressibility"
         )
 
     mixture_molar_mass = _mixture_molar_mass(model, composition, molar_mass)

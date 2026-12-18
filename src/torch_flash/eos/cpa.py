@@ -876,6 +876,12 @@ class CPAEOS(nn.Module):
         Component residual chemical potentials are obtained by differentiating
         the extensive CPA residual Helmholtz energy at fixed volume.
         """
+        return self._phase_values(temperature, pressure, composition, phase)[2]
+
+    def _phase_values(
+        self, temperature: Tensor, pressure: Tensor, composition: Tensor, phase: PhaseKind
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Use one density root for Z, molar volume and the fixed-volume derivative."""
         x = normalize_composition(composition)
         volume = self.molar_volume(temperature, pressure, x, phase)
 
@@ -884,7 +890,7 @@ class CPAEOS(nn.Module):
 
         residual_mu_rt: Tensor = torch.func.grad(at_fixed_volume)(x)
         z = pressure * volume / (R * temperature)
-        return residual_mu_rt - torch.log(z)
+        return z, volume, residual_mu_rt - torch.log(z)
 
 
 def _cpa_component(record_name: str, record: Mapping[str, object]) -> CPAComponent:
