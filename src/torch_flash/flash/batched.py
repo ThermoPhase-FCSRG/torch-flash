@@ -8,7 +8,6 @@ discovery is required.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from functools import partial
 from typing import cast
 
@@ -16,7 +15,6 @@ import torch
 from torch import Tensor
 
 from torch_flash.components import ComponentSet
-from torch_flash.eos.cubic import CubicEOS
 from torch_flash.initialization import wilson_k_values
 from torch_flash.material_balance import rachford_rice
 from torch_flash.properties.state import StateModel
@@ -28,16 +26,8 @@ from torch_flash.types import (
     RachfordRiceResult,
 )
 
+from ._fugacity import _equilibrium_residual, _fixed_tp_log_phi
 from ._implicit import _attach_roots, _blocks, _tracked
-
-
-def _fixed_tp_log_phi(
-    model: StateModel, temperature: Tensor, pressure: Tensor
-) -> Callable[[Tensor, PhaseKind], Tensor]:
-    """Preserve the public fugacity method for subclasses and instance overrides."""
-    if type(model) is CubicEOS and "log_fugacity_coefficients" not in vars(model):
-        return model._fixed_tp_log_phi(temperature, pressure)
-    return partial(model.log_fugacity_coefficients, temperature, pressure)
 
 
 def _model_components(model: StateModel) -> ComponentSet:
@@ -353,37 +343,24 @@ def batched_two_phase_flash(
         raise ValueError("every batched state requires Kmin < 1 < Kmax")
 
     log_phi = _fixed_tp_log_phi(model, temperature, pressure)
+    equilibrium_residual = partial(_equilibrium_residual, log_phi, composition, phase_roots)
 
-    def equilibrium_residual(
-        current_log_k: Tensor, split: RachfordRiceResult | None = None
-    ) -> Tensor:
-        if split is None:
-            split = rachford_rice(composition, torch.exp(current_log_k), tolerance=1.0e-13)
-        log_phi_liquid = log_phi(split.liquid_composition, phase_roots[0])
-        log_phi_vapor = log_phi(split.vapor_composition, phase_roots[1])
-        # Michelsen (1982), Part II, Eq. (5), in logarithmic form.
-        return current_log_k - (log_phi_liquid - log_phi_vapor)
-
-    def substitute(log_k: Tensor) -> tuple[Tensor, int]:
-        completed_iterations = 0
+    def substitute(log_k: Tensor) -> tuple[Tensor, int, bool]:
         for index in range(substitution_iterations):
             residual = equilibrium_residual(log_k)
             norm = residual.abs().amax(dim=-1)
             active = norm > tolerance
             if not bool(active.any()):
-                completed_iterations = index + 1
-                break
+                return log_k, index + 1, True
             damping = 0.8 if index < 4 else 0.5
             target = log_k - damping * residual
             updated = _admissible_update(log_k, target)
             log_k = torch.where(active[..., None], updated, log_k)
-            completed_iterations = index + 1
-
-        return log_k, completed_iterations
+        return log_k, substitution_iterations, False
 
     initial = log_k
     with torch.no_grad():
-        log_k, completed_iterations = substitute(initial)
+        log_k, completed_iterations, finished = substitute(initial)
     ncomponents = composition.shape[-1]
     eye = torch.eye(
         ncomponents,
@@ -392,6 +369,10 @@ def batched_two_phase_flash(
     )
     for _ in range(newton_iterations):
         completed_iterations += 1
+        # A previous residual evaluation can already establish convergence.
+        # Count this final check without building an unused Jacobian.
+        if finished:
+            break
         with torch.no_grad():
             jacobian, residual = _blocks(equilibrium_residual, log_k.detach())
             norm = residual.abs().amax(dim=-1)
@@ -415,14 +396,18 @@ def batched_two_phase_flash(
             trial = _bounded_log_k(current + factor[..., None] * step.detach())
             straddles = _straddles_unity(trial)
             safe_trial = torch.where(straddles[..., None], trial, current)
-            trial_norm = equilibrium_residual(safe_trial).detach().abs().amax(dim=-1)
-            improved = active & ~accepted & straddles & (trial_norm < norm.detach())
+            with torch.no_grad():
+                trial_norm = equilibrium_residual(safe_trial).abs().amax(dim=-1)
+            improved = active & ~accepted & straddles & (trial_norm < norm)
             next_log_k = torch.where(improved[..., None], trial, next_log_k)
+            # Keep each row's own residual when other rows backtrack.
+            norm = torch.where(improved, trial_norm, norm)
             accepted = accepted | improved
             if bool(accepted.all()):
                 break
             factor = torch.where(accepted, factor, 0.5 * factor)
         log_k = next_log_k
+        finished = bool((norm <= tolerance).all())
 
     def evaluate(log_k: Tensor) -> tuple[Tensor, RachfordRiceResult, Tensor]:
         k_values = torch.exp(log_k)
@@ -433,7 +418,7 @@ def batched_two_phase_flash(
     if _tracked(final_residual, initial, composition):
         resolved = final_residual.abs().amax(dim=-1) <= tolerance
         if not newton_iterations and not bool(resolved.all()):
-            log_k, _ = substitute(initial)
+            log_k, _, _ = substitute(initial)
         else:
             log_k = _attach_roots(equilibrium_residual, log_k, resolved)
             if initial_k_values is not None:

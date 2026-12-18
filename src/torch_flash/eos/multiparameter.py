@@ -25,6 +25,8 @@ from torch_flash.constants import R
 from torch_flash.exceptions import ConvergenceError
 from torch_flash.types import PhaseKind, normalize_composition
 
+from . import _helmholtz_cpu
+
 
 @dataclass(frozen=True)
 class MultiparameterMetadata:
@@ -269,6 +271,55 @@ class _ResidualSeries:
             )
             terms = terms * logarithmic_derivative
         return torch.sum(terms, dim=-1)
+
+
+def _state_partials(
+    evaluate: Callable[[Tensor, Tensor, Tensor], Tensor],
+    temperature: Tensor,
+    molar_density: Tensor,
+    composition: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Differentiate independent states before reducing broadcast dimensions."""
+
+    def total(t: Tensor, rho: Tensor) -> tuple[Tensor, Tensor]:
+        value = evaluate(t, rho, composition)
+        return value.sum(), value
+
+    batch = torch.broadcast_shapes(temperature.shape, molar_density.shape, composition.shape[:-1])
+    (dt, drho), value = torch.func.grad(total, argnums=(0, 1), has_aux=True)(
+        temperature.expand(batch), molar_density.expand(batch)
+    )
+    return value, dt, drho
+
+
+def _independent_hessians(total: Callable[[Tensor], Tensor], points: Tensor) -> Tensor:
+    """Extract the diagonal state blocks without constructing cross-state derivatives."""
+
+    def summed_gradient(q: Tensor) -> Tensor:
+        # Every state depends only on its own row. Summing each gradient
+        # component over the batch leaves one Jacobian row per component.
+        gradient: Tensor = torch.func.grad(total)(q)
+        return gradient.reshape(-1, q.shape[-1]).sum(0)
+
+    blocks: Tensor = torch.func.jacrev(summed_gradient)(points)
+    return blocks.movedim(0, -2)
+
+
+def _state_hessian(
+    evaluate: Callable[[Tensor, Tensor, Tensor], Tensor],
+    temperature: Tensor,
+    molar_density: Tensor,
+    composition: Tensor,
+) -> Tensor:
+    """Differentiate in physical temperature and density at fixed mole fractions."""
+    batch = torch.broadcast_shapes(temperature.shape, molar_density.shape, composition.shape[:-1])
+    points = torch.stack((temperature.expand(batch), molar_density.expand(batch)), dim=-1)
+
+    def total(q: Tensor) -> Tensor:
+        t, rho = q.unbind(-1)
+        return evaluate(t, rho, composition).sum()
+
+    return _independent_hessians(total, points)
 
 
 class MultiparameterEOS(nn.Module):
@@ -818,17 +869,101 @@ class MultiparameterEOS(nn.Module):
         Tensor
             Dimensionless ``alpha^r = a^r/(RT)``.
         """
-        x = normalize_composition(composition)
+        result = _helmholtz_cpu.scalar(self, "alpha", temperature, molar_density, composition)
+        if result is not None:
+            return result
+        return self._alpha_residual_normalized(
+            temperature, molar_density, normalize_composition(composition)
+        )
+
+    def _alpha_residual_normalized(
+        self, temperature: Tensor, molar_density: Tensor, x: Tensor
+    ) -> Tensor:
         reducing_temperature, reducing_density = self._reducing_functions_normalized(x)
         # Kunz and Wagner (2012), Eq. (11). Neumann et al. (2023), Eq. (4).
         tau = reducing_temperature / temperature
         delta = molar_density / reducing_density
         return self._prepare_residual(tau, x, derivative=False)(delta)
 
+    def alpha_residual_and_derivatives(
+        self, temperature: Tensor, molar_density: Tensor, composition: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Evaluate residual Helmholtz energy and first partials at fixed composition.
+
+        Parameters
+        ----------
+        temperature
+            Temperature in K.
+        molar_density
+            Molar density in mol/m³.
+        composition
+            Mole fractions or nonnegative amounts on the last axis.
+
+        Returns
+        -------
+        tuple
+            Dimensionless molar residual Helmholtz energy, its derivative
+            in 1/K at fixed density and its derivative in m³/mol at fixed
+            temperature. All share the broadcast state shape and input
+            precision and device.
+
+        Notes
+        -----
+        The derivatives are with respect to physical variables. Temperature
+        and density are positive. Critical derivatives can be singular.
+        See Kunz and Wagner (2012), Eqs. (10)-(11), doi:10.1021/je300655b,
+        and Neumann et al. (2023), Eqs. (3)-(4), doi:10.1007/s10765-023-03263-6.
+        """
+        result = _helmholtz_cpu.evaluate(
+            self, "alpha_partials", temperature, molar_density, composition
+        )
+        if result is not None:
+            alpha, dt, drho = temperature.new_tensor(result).unbind()
+            return alpha, dt, drho
+        return _state_partials(self.alpha_residual, temperature, molar_density, composition)
+
+    def alpha_residual_hessian(
+        self, temperature: Tensor, molar_density: Tensor, composition: Tensor
+    ) -> Tensor:
+        """Differentiate the reduced molar residual Helmholtz energy twice.
+
+        Parameters
+        ----------
+        temperature, molar_density
+            Positive temperature in K and molar density in mol/m³.
+        composition
+            Nonnegative mole fractions or amounts with a positive sum on
+            the final component axis. Composition is held fixed.
+
+        Returns
+        -------
+        Tensor
+            Hessian of ``alpha^r = a^r/(RT)`` with shape ``(*batch, 2, 2)``.
+            Both matrix axes follow ``(T, rho)``. The TT, mixed and density
+            entries have units K⁻², m³/(mol K) and m⁶/mol², respectively.
+            The leading dimensions broadcast over the input states.
+
+        Notes
+        -----
+        The derivatives use physical coordinates and can be singular at
+        a critical point. For the residual energy and reduced variables,
+        see Kunz and Wagner (2012), Eqs. (10)-(11), doi:10.1021/je300655b,
+        and Neumann et al. (2023), Eqs. (3)-(4), doi:10.1007/s10765-023-03263-6.
+        """
+        result = _helmholtz_cpu.evaluate(
+            self, "alpha_hessian", temperature, molar_density, composition
+        )
+        if result is not None:
+            return temperature.new_tensor(result).reshape(2, 2)
+        return _state_hessian(self.alpha_residual, temperature, molar_density, composition)
+
     def alpha_residual_delta(
         self, temperature: Tensor, molar_density: Tensor, composition: Tensor
     ) -> Tensor:
         """Return the residual Helmholtz derivative with respect to reduced density."""
+        result = _helmholtz_cpu.scalar(self, "delta", temperature, molar_density, composition)
+        if result is not None:
+            return result
         x = normalize_composition(composition)
         reducing_temperature, reducing_density = self._reducing_functions_normalized(x)
         tau = reducing_temperature / temperature
@@ -870,6 +1005,9 @@ class MultiparameterEOS(nn.Module):
         """
         if not self.has_ideal_terms:
             raise RuntimeError("this multiparameter model has no ideal Helmholtz coefficient table")
+        result = _helmholtz_cpu.scalar(self, "ideal", temperature, molar_density, composition)
+        if result is not None:
+            return result
         x = normalize_composition(composition)
         tau = self.critical_temperature / temperature[..., None]
         log_tau = torch.log(tau)
@@ -941,10 +1079,214 @@ class MultiparameterEOS(nn.Module):
         Tensor
             Dimensionless extensive ``A^R/(RT)``.
         """
+        result = _helmholtz_cpu.scalar(self, "extensive", temperature, volume, moles)
+        if result is not None:
+            return result
         total = moles.sum(dim=-1)
         x = moles / total[..., None]
         density = total / volume
         return total * self.alpha_residual(temperature, density, x)
+
+    def residual_helmholtz_density(self, temperature: Tensor, partial_densities: Tensor) -> Tensor:
+        """Evaluate the residual Helmholtz energy density in physical units.
+
+        Parameters
+        ----------
+        temperature
+            Absolute temperature in K.
+        partial_densities
+            Nonnegative molar concentrations in mol/m³ along the last axis,
+            in model order, with a positive sum.
+
+        Returns
+        -------
+        Tensor
+            Residual energy per unit volume in J/m³. Leading dimensions
+            broadcast over states. The gradient in component densities gives
+            the residual chemical potentials in J/mol.
+
+        Raises
+        ------
+        ValueError
+            For a missing or incorrect component axis, or invalid concentrations
+            in ordinary eager execution.
+
+        Notes
+        -----
+        With total density rho and mole fractions x, the energy density is
+        R T rho alpha^r(T, rho, x). See Kunz and Wagner (2012), Eqs. (10)-(11),
+        doi:10.1021/je300655b, and Neumann et al. (2023), Eqs. (3)-(4),
+        doi:10.1007/s10765-023-03263-6. The ideal contribution is excluded.
+        """
+        # The second scalar slot holds the fixed gas constant. No new
+        # unit-volume tensor or multiply node is needed for a scalar state.
+        result = _helmholtz_cpu.scalar(
+            self, "psir", temperature, self.gas_constant, partial_densities
+        )
+        if result is not None:
+            return result
+        if partial_densities.ndim == 0 or partial_densities.shape[-1] != len(self.names):
+            raise ValueError("partial_densities must have one entry per component")
+        density = partial_densities.sum(-1)
+        eager = not torch.compiler.is_compiling()
+        if eager and not _helmholtz_cpu._transformed():
+            valid = (partial_densities >= 0).all(-1) & (density > 0) & torch.isfinite(density)
+            if not bool(valid.all()):
+                raise ValueError("Expected nonnegative densities with a finite positive sum")
+        if type(self) is not MultiparameterEOS or (
+            eager and ("alpha_residual" in vars(self) or "residual_helmholtz_rt" in vars(self))
+        ):
+            reduced = self.residual_helmholtz_rt(
+                temperature, temperature.new_ones(()), partial_densities
+            )
+            return self.gas_constant * temperature * reduced
+        fractions = partial_densities / density[..., None]
+        alpha = self._alpha_residual_normalized(temperature, density, fractions)
+        return self.gas_constant * temperature * (density * alpha)
+
+    def residual_helmholtz_density_hessian(
+        self, temperature: Tensor, partial_densities: Tensor
+    ) -> Tensor:
+        """Return the Hessian of residual Helmholtz energy per volume at fixed T.
+
+        Parameters
+        ----------
+        temperature
+            Positive temperature in K.
+        partial_densities
+            Nonnegative component molar densities in mol/m³, with a positive
+            sum and one entry per component on the final axis.
+
+        Returns
+        -------
+        Tensor
+            Second partials of ``A^r/V`` with respect to component densities,
+            in J m³/mol². The shape is ``(*batch, ncomponents, ncomponents)``
+            with broadcast state dimensions and both matrix axes in model order.
+
+        Raises
+        ------
+        ValueError
+            If the component axis is invalid or an eager input contains
+            negative densities or lacks a finite, positive total density.
+
+        Notes
+        -----
+        At unit volume the amounts equal the partial densities numerically.
+        Both the total density and the composition vary in these derivatives.
+        Only the residual contribution is included. At two simultaneously
+        absent components, the reducing functions can lack a unique limiting
+        Hessian. The zero-pair convention of the reducing functions applies.
+        See Kunz and Wagner (2012), Eqs. (10)-(11), (16)-(17),
+        doi:10.1021/je300655b, and Neumann et al. (2023), Eqs. (3)-(6),
+        doi:10.1007/s10765-023-03263-6.
+        """
+        return self._density_curvature(temperature, partial_densities, None)
+
+    def residual_helmholtz_density_hvp(
+        self, temperature: Tensor, partial_densities: Tensor, direction: Tensor
+    ) -> Tensor:
+        """Apply the residual energy density Hessian to a concentration direction.
+
+        Parameters
+        ----------
+        temperature
+            Positive temperature in K, held fixed in the inner derivatives.
+        partial_densities
+            Nonnegative component molar densities in mol/m³ with positive sum.
+        direction
+            Signed component density changes in mol/m³ per unit step. Both
+            vector arguments have one entry per species on the final axis.
+
+        Returns
+        -------
+        Tensor
+            Directional derivative of the residual chemical potentials, in
+            J/mol per unit step. Leading dimensions broadcast over temperature,
+            partial densities and direction. The final axis follows model order.
+
+        Raises
+        ------
+        ValueError
+            If the vector lengths differ from the species count, or eager
+            inputs contain invalid concentrations or a nonfinite direction.
+
+        Notes
+        -----
+        The product differentiates the gradient of A^r/V with respect to
+        independent component densities. It omits the ideal contribution.
+        The reducing functions use their zero-pair convention for two absent
+        species, where a unique limiting Hessian need not exist. See Kunz
+        and Wagner (2012), Eqs. (10)-(11), (16)-(17), doi:10.1021/je300655b,
+        and Neumann et al. (2023), Eqs. (3)-(6), doi:10.1007/s10765-023-03263-6.
+        """
+        if direction is None:
+            raise ValueError("Expected a concentration direction")
+        return self._density_curvature(temperature, partial_densities, direction)
+
+    def _density_curvature(
+        self, temperature: Tensor, partial_densities: Tensor, direction: Tensor | None
+    ) -> Tensor:
+        count = len(self.names)
+        if partial_densities.ndim == 0 or partial_densities.shape[-1] != count:
+            raise ValueError("partial_densities must have one entry per component")
+        if direction is not None:
+            if direction.ndim == 0 or direction.shape[-1] != count:
+                raise ValueError("direction must have one entry per component")
+            product = _helmholtz_cpu.evaluate(
+                self, "psir_hvp", temperature, direction, partial_densities
+            )
+            if product is not None:
+                return temperature.new_tensor(product)
+        volume = temperature.new_ones(())
+        if direction is None:
+            result = _helmholtz_cpu.evaluate(
+                self, "psir_hessian", temperature, volume, partial_densities
+            )
+            if result is not None:
+                return temperature.new_tensor(result).reshape(count, count)
+        # Check before division. All-negative amounts can normalize to
+        # positive fractions and an empty state has no defined composition.
+        # A mapped tensor has no scalar truth value. The outer caller
+        # validates the domain when using vmap or compiled execution.
+        eager = not torch.compiler.is_compiling()
+        if eager and not _helmholtz_cpu._transformed():
+            density = partial_densities.sum(-1)
+            valid = (partial_densities >= 0).all(-1) & (density > 0) & torch.isfinite(density)
+            if not bool(valid.all()):
+                raise ValueError("Expected nonnegative densities with a finite positive sum")
+        batch = torch.broadcast_shapes(temperature.shape, partial_densities.shape[:-1])
+
+        def total(amounts: Tensor) -> Tensor:
+            # Kunz and Wagner (2012), Eq. (10). Neumann et al. (2023), Eq. (3).
+            # At V = 1 m³ the residual energy density is RT times N alpha^r.
+            # Densities have already been checked. Normalize once, outside
+            # the public composition validator that requires scalar truth.
+            if type(self) is not MultiparameterEOS or (
+                eager and ("alpha_residual" in vars(self) or "residual_helmholtz_rt" in vars(self))
+            ):
+                reduced = self.residual_helmholtz_rt(temperature, volume, amounts)
+            else:
+                density = amounts.sum(-1)
+                fractions = amounts / density[..., None]
+                reduced = density * self._alpha_residual_normalized(temperature, density, fractions)
+            return (self.gas_constant * temperature * reduced).sum()
+
+        if direction is None:
+            return _independent_hessians(total, partial_densities.expand(*batch, count))
+        if (
+            eager
+            and not _helmholtz_cpu._transformed()
+            and not bool(torch.isfinite(direction).all())
+        ):
+            raise ValueError("Expected a finite direction")
+        batch = torch.broadcast_shapes(batch, direction.shape[:-1])
+        # Forward over reverse computes the action without a basis of seeds.
+        # Expanded states may share storage, which make_dual cannot write.
+        points = partial_densities.expand(*batch, count).contiguous()
+        tangent = direction.expand_as(points)
+        action: Tensor = torch.func.jvp(torch.func.grad(total), (points,), (tangent,))[1]
+        return action
 
     def helmholtz_rt(self, temperature: Tensor, volume: Tensor, moles: Tensor) -> Tensor:
         """Evaluate extensive total reduced Helmholtz energy.
@@ -1055,6 +1397,10 @@ class MultiparameterEOS(nn.Module):
         Tensor
             ``C_v`` in J/(mol K).
         """
+        if self.has_ideal_terms:
+            result = _helmholtz_cpu.scalar(self, "cv", temperature, molar_density, composition)
+            if result is not None:
+                return result
         batch = torch.broadcast_shapes(
             temperature.shape, molar_density.shape, composition.shape[:-1]
         )
@@ -1088,14 +1434,13 @@ class MultiparameterEOS(nn.Module):
         self, temperature: Tensor, molar_density: Tensor, composition: Tensor
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Return Cv, Cp and the isothermal pressure derivative with respect to density."""
+        if self.has_ideal_terms:
+            result = _helmholtz_cpu.evaluate(self, "heat", temperature, molar_density, composition)
+            if result is not None:
+                cv, cp, dp_drho = temperature.new_tensor(result).unbind()
+                return cv, cp, dp_drho
         cv = self.molar_heat_capacity_cv(temperature, molar_density, composition)
-
-        def pressure_sum(t: Tensor, density: Tensor) -> Tensor:
-            return self.pressure(t, density.reciprocal(), composition).sum()
-
-        dp_dt, dp_drho = torch.func.grad(pressure_sum, argnums=(0, 1))(
-            temperature.expand_as(cv), molar_density.expand_as(cv)
-        )
+        _, dp_dt, dp_drho = self.pressure_and_derivatives(temperature, molar_density, composition)
         # Neumann et al. (2023), Table 1, Eq. (12), expressed with pressure derivatives.
         cp = cv + temperature * dp_dt.square() / (molar_density.square() * dp_drho)
         return cv, cp, dp_drho
@@ -1195,6 +1540,9 @@ class MultiparameterEOS(nn.Module):
 
     def pressure(self, temperature: Tensor, molar_volume: Tensor, composition: Tensor) -> Tensor:
         """Return pressure from the exact residual-Helmholtz density derivative."""
+        result = _helmholtz_cpu.scalar(self, "pressure", temperature, molar_volume, composition)
+        if result is not None:
+            return result
         x = normalize_composition(composition)
         molar_density = molar_volume.reciprocal()
         reducing_temperature, reducing_density = self._reducing_functions_normalized(x)
@@ -1203,6 +1551,88 @@ class MultiparameterEOS(nn.Module):
         alpha_delta = self._alpha_residual_delta_reduced(delta, tau, x)
         # Kunz and Wagner (2012), Eq. (18). Neumann et al. (2023), Eq. (11).
         return self.gas_constant * temperature * molar_density * (1.0 + delta * alpha_delta)
+
+    def pressure_and_derivatives(
+        self, temperature: Tensor, molar_density: Tensor, composition: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Evaluate pressure and both first partial derivatives at fixed composition.
+
+        Parameters
+        ----------
+        temperature
+            Temperature in K.
+        molar_density
+            Molar density in mol/m³.
+        composition
+            Nonnegative mole fractions or amounts on the last axis.
+
+        Returns
+        -------
+        tuple
+            Pressure in Pa, its temperature derivative in Pa/K at fixed density
+            and its density derivative in Pa m³/mol at fixed temperature.
+            The three tensors share the broadcast state shape, dtype and device.
+
+        Notes
+        -----
+        This is a homogeneous calculation. It neither selects a pressure
+        root nor tests phase stability. At a spinodal the density slope
+        vanishes. Nonanalytic critical terms can have singular derivatives.
+        See Kunz and Wagner (2012), Eq. (18) and Table B2,
+        doi:10.1021/je300655b, and Neumann et al. (2023), Table 1,
+        Eqs. (11)-(12), doi:10.1007/s10765-023-03263-6.
+        """
+        result = _helmholtz_cpu.evaluate(self, "partials", temperature, molar_density, composition)
+        if result is not None:
+            p, dt, drho = temperature.new_tensor(result).unbind()
+            return p, dt, drho
+
+        return _state_partials(
+            lambda t, rho, x: self.pressure(t, rho.reciprocal(), x),
+            temperature,
+            molar_density,
+            composition,
+        )
+
+    def pressure_hessian(
+        self, temperature: Tensor, molar_density: Tensor, composition: Tensor
+    ) -> Tensor:
+        """Differentiate homogeneous pressure twice at fixed composition.
+
+        Parameters
+        ----------
+        temperature, molar_density
+            Positive temperature in K and molar density in mol/m³.
+        composition
+            Nonnegative mole fractions or amounts with a positive sum on
+            the final component axis.
+
+        Returns
+        -------
+        Tensor
+            Pressure Hessian with shape ``(*batch, 2, 2)`` and both matrix
+            axes in ``(T, rho)`` order. The TT, mixed and density entries have
+            units Pa/K², Pa m³/(mol K) and Pa m⁶/mol², respectively.
+            The leading dimensions broadcast over the input states.
+
+        Notes
+        -----
+        The supplied density fixes the homogeneous state. Critical terms
+        can have singular derivatives. The pressure follows Kunz and Wagner
+        (2012), Eq. (18), doi:10.1021/je300655b, and Neumann et al. (2023),
+        Table 1, Eq. (11), doi:10.1007/s10765-023-03263-6.
+        """
+        result = _helmholtz_cpu.evaluate(
+            self, "pressure_hessian", temperature, molar_density, composition
+        )
+        if result is not None:
+            return temperature.new_tensor(result).reshape(2, 2)
+        return _state_hessian(
+            lambda t, rho, x: self.pressure(t, rho.reciprocal(), x),
+            temperature,
+            molar_density,
+            composition,
+        )
 
     def _density_residual(
         self, temperature: Tensor, pressure: Tensor, x: Tensor
@@ -1229,6 +1659,11 @@ class MultiparameterEOS(nn.Module):
 
         def residual(current: Tensor) -> Tensor:
             density = torch.exp(-current).reciprocal()
+            if temperature.ndim == 0 and x.ndim == 1:
+                result = _helmholtz_cpu.evaluate(self, "isotherm", temperature, density, x)
+                if result is not None:
+                    relative: Tensor = (result - pressure) / pressure
+                    return relative
             delta = density / reducing_density
             alpha_delta = evaluate(delta)
             return (rt * density * (1.0 + delta * alpha_delta) - pressure) / pressure
@@ -1330,6 +1765,12 @@ class MultiparameterEOS(nn.Module):
     ) -> Tensor:
         """Check local mechanical and thermal stability at fixed composition."""
         density = torch.exp(-log_density).reciprocal()
+        if self.has_ideal_terms and temperature.ndim == 0 and composition.ndim == 1:
+            valid: Tensor | None = _helmholtz_cpu.evaluate(
+                self, "screen", temperature, density, composition
+            )
+            if valid is not None:
+                return valid
         native = (
             type(self) is MultiparameterEOS
             and "pressure" not in vars(self)
@@ -1745,6 +2186,50 @@ class MultiparameterEOS(nn.Module):
         volume = self.molar_volume(temperature, pressure, composition, phase)
         return pressure * volume / (self.gas_constant * temperature)
 
+    def log_fugacity_coefficients_at_density(
+        self, temperature: Tensor, molar_density: Tensor, composition: Tensor
+    ) -> Tensor:
+        """Evaluate log fugacity coefficients without pressure inversion.
+
+        Parameters
+        ----------
+        temperature
+            Temperature in K.
+        molar_density
+            Molar density in mol/m³.
+        composition
+            Mole fractions or nonnegative amounts on the final axis.
+
+        Returns
+        -------
+        Tensor
+            Dimensionless log fugacity coefficients with one component axis
+            following the broadcast state dimensions on the caller's device.
+
+        Notes
+        -----
+        The specified positive density fixes the homogeneous branch. No
+        stability test is performed. The logarithm requires positive
+        compressibility. See Kunz and Wagner (2012), Eq. (18) and Table B3,
+        doi:10.1021/je300655b.
+        """
+        result = _helmholtz_cpu.scalar(self, "log_phi", temperature, molar_density, composition)
+        if result is not None:
+            return result
+        x = normalize_composition(composition)
+        batch = torch.broadcast_shapes(temperature.shape, molar_density.shape, x.shape[:-1])
+        volume = molar_density.reciprocal().expand(batch)
+        amounts = x.expand(*batch, x.shape[-1])
+
+        # Kunz and Wagner (2012), Table B3. Use one mole in each state.
+        # Z - 1 = -V times the volume derivative of A^r/(RT).
+        def energy(v: Tensor, n: Tensor) -> Tensor:
+            return self.residual_helmholtz_rt(temperature, v, n).sum()
+
+        dv, dn = torch.func.grad(energy, argnums=(0, 1))(volume, amounts)
+        coefficients: Tensor = dn - torch.log1p(-volume * dv)[..., None]
+        return coefficients
+
     def log_fugacity_coefficients(
         self,
         temperature: Tensor,
@@ -1783,12 +2268,10 @@ class MultiparameterEOS(nn.Module):
         volume = self.molar_volume(temperature, pressure, x, phase)
         # A common feed must yield one gradient per state, not their sum.
         moles_by_state = x.expand(*volume.shape, x.shape[-1])
-        residual_mu: Tensor = torch.func.grad(
-            lambda moles: self.residual_helmholtz_rt(
-                temperature,
-                volume,
-                moles,
-            ).sum()
-        )(moles_by_state)
+        residual_mu = _helmholtz_cpu.scalar(self, "mu", temperature, volume, moles_by_state)
+        if residual_mu is None:
+            residual_mu = torch.func.grad(
+                lambda moles: self.residual_helmholtz_rt(temperature, volume, moles).sum()
+            )(moles_by_state)
         z = pressure * volume / (self.gas_constant * temperature)
         return z, volume, residual_mu - torch.log(z)[..., None]

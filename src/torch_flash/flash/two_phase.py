@@ -9,6 +9,7 @@ Michelsen Part I, doi:10.1016/0378-3812(82)85001-2.
 from __future__ import annotations
 
 import warnings
+from functools import partial
 from typing import cast
 
 import torch
@@ -22,9 +23,10 @@ from torch_flash.material_balance import rachford_rice
 from torch_flash.properties import identify_flash_phases, phase_properties
 from torch_flash.properties.state import StateModel
 from torch_flash.solvers import minimize_dense_trust_region
-from torch_flash.types import ChemicalState, FlashResult, PhaseKind, RachfordRiceResult
+from torch_flash.types import ChemicalState, FlashResult, PhaseKind
 
 from ._binary_split import binary_split
+from ._fugacity import _equilibrium_residual, _fixed_tp_log_phi
 from ._implicit import _attach_roots, _tracked
 from ._multifluid import binary_model, phase_evaluator
 from ._scalar_cubic import scalar_equilibrium
@@ -42,24 +44,6 @@ def _model_components(model: StateModel) -> ComponentSet:
     if not all(hasattr(model, item) for item in required):
         raise ValueError("initial K values are required for a model without critical constants")
     return cast(ComponentSet, model)
-
-
-def _log_fugacity_residual(
-    model: StateModel,
-    state: ChemicalState,
-    log_k: Tensor,
-    split: RachfordRiceResult,
-    phase_roots: tuple[PhaseKind, PhaseKind] = ("liquid", "vapor"),
-) -> Tensor:
-    """Evaluate the equilibrium residual at a given scalar or batched material balance."""
-    log_phi_liquid = model.log_fugacity_coefficients(
-        state.temperature, state.pressure, split.liquid_composition, phase_roots[0]
-    )
-    log_phi_vapor = model.log_fugacity_coefficients(
-        state.temperature, state.pressure, split.vapor_composition, phase_roots[1]
-    )
-    # Michelsen (1982), Part II, Eq. (5), in logarithmic form.
-    return log_k - (log_phi_liquid - log_phi_vapor)
 
 
 def _multifluid_split(
@@ -217,7 +201,7 @@ def two_phase_flash(
     below 1e-10 sets ``stable=False`` even for a converged solution.
     Positive curvature cannot exclude a lower minimum far from either phase.
     For three or more components the CPU search uses the prebuilt
-    torch-flash-cubic extension when available, otherwise NumPy.
+    built-in cubic extension when available, otherwise NumPy.
     Set TORCH_FLASH_NUMBA to 0 for NumPy or 1 for the optional Numba
     search before the first solve. All three share implicit derivatives.
 
@@ -267,21 +251,25 @@ def two_phase_flash(
     residual_norm = torch.tensor(torch.inf, dtype=z.dtype, device=z.device)
     rr = None
 
-    def equilibrium_residual(current_log_k: Tensor) -> Tensor:
-        split = rachford_rice(z, torch.exp(current_log_k), tolerance=1.0e-13)
-        return _log_fugacity_residual(model, state, current_log_k, split)
+    log_phi = _fixed_tp_log_phi(model, state.temperature, state.pressure)
+    equilibrium_residual = partial(_equilibrium_residual, log_phi, z, ("liquid", "vapor"))
 
+    accepted_residual = None
     for iteration in range(1, max_iterations + 1):
-        k = torch.exp(log_k)
-        try:
-            rr = rachford_rice(z, k, tolerance=1.0e-13)
-        except ValueError:
-            # Pull non-straddling Wilson estimates toward a neutral split.
-            log_k = log_k - torch.sum(z * log_k)
-            continue
-        residual = _log_fugacity_residual(model, state, log_k, rr)
+        if accepted_residual is None:
+            try:
+                rr = rachford_rice(z, torch.exp(log_k), tolerance=1.0e-13)
+            except ValueError:
+                # Pull non-straddling Wilson estimates toward a neutral split.
+                log_k = log_k - torch.sum(z * log_k)
+                continue
+            residual = equilibrium_residual(log_k, rr)
+        else:
+            # The line search already computed this split and its residual.
+            residual = accepted_residual
+            accepted_residual = None
         residual_norm = residual.abs().max()
-        if float(residual_norm) <= tolerance:
+        if float(residual_norm.detach()) <= tolerance:
             converged = True
             break
 
@@ -296,21 +284,22 @@ def two_phase_flash(
             step = torch.linalg.solve(jacobian + 1.0e-10 * eye, -residual)
         except torch.linalg.LinAlgError:
             step = -0.25 * residual
-        accepted = False
         factor = 1.0
         for _ in range(12):
             candidate = log_k + factor * step
             try:
-                candidate_residual = equilibrium_residual(candidate)
+                candidate_rr = rachford_rice(z, torch.exp(candidate), tolerance=1.0e-13)
+                candidate_residual = equilibrium_residual(candidate, candidate_rr)
             except ValueError:
                 factor *= 0.5
                 continue
-            if float(candidate_residual.abs().max()) < float(residual_norm):
+            if bool(candidate_residual.abs().max() < residual_norm):
                 log_k = candidate
-                accepted = True
+                rr = candidate_rr
+                accepted_residual = candidate_residual
                 break
             factor *= 0.5
-        if not accepted:
+        if accepted_residual is None:
             log_k = log_k - 0.2 * residual
 
     if rr is None:
@@ -318,13 +307,13 @@ def two_phase_flash(
     if not converged:
         # A final untested update may have changed log_k after the last split.
         rr = rachford_rice(z, torch.exp(log_k), tolerance=1.0e-13)
-        residual_norm = _log_fugacity_residual(model, state, log_k, rr).abs().max()
+        residual_norm = equilibrium_residual(log_k, rr).abs().max()
     elif _tracked(residual_norm, log_k):
         # The general solver also handles custom mixing and user-supplied starts.
         log_k = _attach_roots(equilibrium_residual, log_k, residual_norm <= tolerance)
         log_k = log_k + 0.0 * initial_k_values
         rr = rachford_rice(z, torch.exp(log_k), tolerance=1.0e-13)
-        residual_norm = _log_fugacity_residual(model, state, log_k, rr).abs().max()
+        residual_norm = equilibrium_residual(log_k, rr).abs().max()
     liquid_state = ChemicalState(state.temperature, state.pressure, rr.liquid_composition)
     vapor_state = ChemicalState(state.temperature, state.pressure, rr.vapor_composition)
     liquid = phase_properties(model, liquid_state, "liquid", caloric=False)
@@ -488,7 +477,9 @@ def two_phase_trust_region_flash(
         z - mole_floor,
     )
 
-    def quantities(independent_moles: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    log_phi = _fixed_tp_log_phi(model, state.temperature, state.pressure)
+
+    def quantities(independent_moles: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         first_moles = torch.where(
             independent_is_first,
             independent_moles,
@@ -498,24 +489,12 @@ def two_phase_trust_region_flash(
         phase_moles = torch.stack((first_moles, second_moles))
         fractions = phase_moles.sum(dim=-1)
         compositions = phase_moles / fractions[:, None]
-        log_phi = torch.stack(
-            tuple(
-                model.log_fugacity_coefficients(
-                    state.temperature,
-                    state.pressure,
-                    composition,
-                    phase_kind,
-                )
-                for composition, phase_kind in zip(
-                    compositions,
-                    phase_roots,
-                    strict=True,
-                )
-            )
+        coefficients = torch.stack(
+            tuple(log_phi(x, phase) for x, phase in zip(compositions, phase_roots, strict=True))
         )
-        chemical_potential = torch.log(compositions) + log_phi
+        chemical_potential = torch.log(compositions) + coefficients
         gibbs = torch.sum(phase_moles * chemical_potential)
-        return gibbs, fractions, compositions
+        return gibbs, fractions, compositions, chemical_potential
 
     result = minimize_dense_trust_region(
         lambda independent_moles: quantities(independent_moles)[0],
@@ -532,23 +511,7 @@ def two_phase_trust_region_flash(
         gradient_tolerance=tolerance,
         max_iterations=max_iterations,
     )
-    _, fractions, compositions = quantities(result.solution)
-    log_phi = torch.stack(
-        tuple(
-            model.log_fugacity_coefficients(
-                state.temperature,
-                state.pressure,
-                composition,
-                phase_kind,
-            )
-            for composition, phase_kind in zip(
-                compositions,
-                phase_roots,
-                strict=True,
-            )
-        )
-    )
-    chemical_potential = torch.log(compositions) + log_phi
+    _, fractions, compositions, chemical_potential = quantities(result.solution)
     residual_norm = (chemical_potential[1] - chemical_potential[0]).abs().max()
     phase_fraction_tolerance = max(10.0 * tolerance, 1.0e-10)
     physical = bool((fractions.detach() > phase_fraction_tolerance).all())

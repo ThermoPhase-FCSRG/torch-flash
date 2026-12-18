@@ -3,6 +3,9 @@
 // See _multicomponent_cubic.py for the independent NumPy implementation.
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
+#define EIGEN_MPL2_ONLY
+#include <Eigen/Eigenvalues>
+#include <Eigen/LU>
 
 #include <algorithm>
 #include <array>
@@ -45,12 +48,14 @@ struct Phase {
 struct Mixture {
     const int n;
     const double d1, d2;
-    Vector matrix, excess, pure_b, slope, wilson;
+    using PairMatrix = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+    PairMatrix attraction_pairs, excess_covolume;
+    Vector pure_b, slope, wilson;
 
     Mixture(int n, double t, double p, const Array& tc, const Array& pc, const Array& omega,
             const Array& kij, const Array& lij, py::tuple eos)
-        : n(n), d1(eos[0].cast<double>()), d2(eos[1].cast<double>()), matrix(n * n), excess(n * n),
-          pure_b(n), slope(n), wilson(n) {
+        : n(n), d1(eos[0].cast<double>()), d2(eos[1].cast<double>()), attraction_pairs(n, n),
+          excess_covolume(PairMatrix::Zero(n, n)), pure_b(n), slope(n), wilson(n) {
         auto temperature = tc.unchecked<1>(), pressure = pc.unchecked<1>();
         auto factor = omega.unchecked<1>();
         auto interaction = kij.unchecked<2>(), covolume = lij.unchecked<2>();
@@ -75,13 +80,13 @@ struct Mixture {
             wilson[i] = pressure(i) / p * std::exp(5.373 * (1 + w) * (1 - scale));
             // Peng & Robinson (1976), Eqs. (20)-(22). The excess
             // term is the departure from additive covolume.
-            matrix[i * n + i] = pure_a[i];
+            attraction_pairs(i, i) = pure_a[i];
             for (int j = 0; j < i; ++j) {
-                matrix[i * n + j] = matrix[j * n + i] =
+                attraction_pairs(i, j) = attraction_pairs(j, i) =
                     std::sqrt(pure_a[i] * pure_a[j]) *
                     (1 - .5 * (interaction(i, j) + interaction(j, i)));
                 if (lij.size()) {
-                    excess[i * n + j] = excess[j * n + i] =
+                    excess_covolume(i, j) = excess_covolume(j, i) =
                         -.25 * (pure_b[i] + pure_b[j]) * (covolume(i, j) + covolume(j, i));
                 }
             }
@@ -131,8 +136,8 @@ struct Mixture {
         Phase f{0, 0, 0, 0, 0, Vector(n), Vector(n), Vector(n)};
         for (int i = 0; i < n; ++i) {
             for (int j = 0; j < n; ++j) {
-                f.rows[i] += matrix[i * n + j] * x[j];
-                f.partial_b[i] += excess[i * n + j] * x[j];
+                f.rows[i] += attraction_pairs(i, j) * x[j];
+                f.partial_b[i] += excess_covolume(i, j) * x[j];
             }
         }
         // Peng & Robinson (1976), Eqs. (19)-(22), with d(nB)/dn_i.
@@ -152,7 +157,7 @@ struct Mixture {
         return f;
     }
 
-    Array curvature(const Vector& x, const Phase& f) const {
+    Eigen::MatrixXd curvature(const Vector& x, const Phase& f) const {
         // Differentiate Peng & Robinson (1976), Eqs. (4) and (19)
         // along e_j - e_last. Common terms cancel upon projection.
         const double z = f.z, b = f.b, a = f.a;
@@ -160,8 +165,7 @@ struct Mixture {
         double dz_den = 2 * z + (d1 + d2) * b, db_den = (d1 + d2) * z + 2 * d1 * d2 * b;
         double derivative = den + a + (z - b - 1) * dz_den;
         int last = n - 1;
-        Array hessian({last, last});
-        auto h = hessian.mutable_unchecked<2>();
+        Eigen::MatrixXd hessian(last, last);
         for (int j = 0; j < last; ++j) {
             double db = f.partial_b[j] - f.partial_b[last];
             double da = 2 * (f.rows[j] - f.rows[last]);
@@ -169,14 +173,14 @@ struct Mixture {
             double d_attraction = (z / den - f.attraction) * db / b - dz / den;
             double d_repulsion = (dz + f.attraction * da + a * d_attraction - f.repulsion * db) / b;
             for (int i = 0; i < last; ++i) {
-                auto project = [&](const Vector& m) {
-                    return (m[i * n + j] - m[last * n + j]) -
-                           (m[i * n + last] - m[last * n + last]);
+                auto project = [&](const PairMatrix& m) {
+                    return (m(i, j) - m(last, j)) - (m(i, last) - m(last, last));
                 };
-                h(i, j) = (i == j ? 1 / x[i] : 0.) + 1 / x[last] -
-                          2 * f.attraction * project(matrix) + 2 * f.repulsion * project(excess) +
-                          (f.partial_b[i] - f.partial_b[last]) * d_repulsion -
-                          2 * (f.rows[i] - f.rows[last]) * d_attraction;
+                hessian(i, j) = (i == j ? 1 / x[i] : 0.) + 1 / x[last] -
+                                2 * f.attraction * project(attraction_pairs) +
+                                2 * f.repulsion * project(excess_covolume) +
+                                (f.partial_b[i] - f.partial_b[last]) * d_repulsion -
+                                2 * (f.rows[i] - f.rows[last]) * d_attraction;
             }
         }
         return hessian;
@@ -198,10 +202,30 @@ struct Mixture {
     }
 };
 
-double smallest(const Array& hessian) {
-    auto values = py::module_::import("numpy.linalg").attr("eigvalsh")(hessian).cast<Array>();
-    require(std::isfinite(values.at(0)));
-    return values.at(0);
+constexpr double curvature_threshold = 1e-10;
+
+double smallest(const Eigen::MatrixXd& hessian) {
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> solver(hessian, Eigen::EigenvaluesOnly);
+    require(solver.info() == Eigen::Success);
+    const double minimum = solver.eigenvalues()[0];
+    require(std::isfinite(minimum));
+    // Trace components can produce a very large spectral range.
+    const double scale = solver.eigenvalues().cwiseAbs().maxCoeff();
+    const double roundoff = std::numeric_limits<double>::epsilon() * hessian.rows() * scale;
+    // Estimate when cancellation can obscure a relative change of 1e-10
+    // or the stability decision. Refine the Rayleigh quotient in the
+    // lowest eigendirection using the same lower triangle as the solver.
+    if (roundoff > 1e-10 * std::abs(minimum) ||
+        std::abs(minimum - curvature_threshold) <= roundoff) {
+        solver.compute(hessian);
+        require(solver.info() == Eigen::Success);
+        const auto direction = solver.eigenvectors().col(0).cast<long double>();
+        const auto symmetric = hessian.cast<long double>().selfadjointView<Eigen::Lower>();
+        const double refined = direction.dot(symmetric * direction) / direction.squaredNorm();
+        require(std::isfinite(refined));
+        return refined;
+    }
+    return minimum;
 }
 
 struct Minimum {
@@ -267,21 +291,20 @@ Minimum minimum(const Mixture& eos, const Vector& feed, double tolerance, int li
                 step[i] -= x[i];
             }
             if (iteration >= 4 && norm < .2) {
-                Array rhs(n - 1);
+                Eigen::VectorXd rhs(n - 1);
                 for (int i = 0; i < n - 1; ++i) {
-                    rhs.mutable_at(i) = diff.back() - diff[i];
+                    rhs[i] = diff.back() - diff[i];
                 }
-                Array correction = py::module_::import("numpy.linalg")
-                                       .attr("solve")(eos.curvature(x, phase), rhs)
-                                       .cast<Array>();
-                double descent = 0.;
-                for (int i = 0; i < n - 1; ++i) {
-                    descent += correction.at(i) * rhs.at(i);
-                }
-                if (descent > 0) {
+                // Partial pivoting, as in the dense LAPACK solve. Reject a
+                // singular Newton system before division by a zero pivot.
+                const auto lu = eos.curvature(x, phase).partialPivLu();
+                require((lu.matrixLU().diagonal().array() != 0).all());
+                const Eigen::VectorXd correction = lu.solve(rhs);
+                require(correction.allFinite());
+                if (correction.dot(rhs) > 0) {
                     step.back() = 0.;
                     for (int i = 0; i < n - 1; ++i) {
-                        step[i] = correction.at(i);
+                        step[i] = correction[i];
                         step.back() -= step[i];
                     }
                 } else {
@@ -314,7 +337,8 @@ Minimum minimum(const Mixture& eos, const Vector& feed, double tolerance, int li
             }
         }
     }
-    require(smallest(eos.curvature(best.trial, eos.phase(best.trial, Root::stable))) > 1e-10);
+    require(smallest(eos.curvature(best.trial, eos.phase(best.trial, Root::stable))) >
+            curvature_threshold);
     return best;
 }
 

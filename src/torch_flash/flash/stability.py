@@ -21,6 +21,7 @@ from torch_flash.properties.state import StateModel
 from torch_flash.solvers import minimize_dense_trust_region
 from torch_flash.types import ChemicalState, PhaseKind, StabilityResult
 
+from ._fugacity import _fixed_tp_log_phi
 from ._implicit import _attach_roots, _tracked
 from ._multifluid import binary_model, binary_stability
 from ._scalar_cubic import scalar_equilibrium
@@ -113,20 +114,21 @@ def _default_trials(model: StateModel, state: ChemicalState) -> tuple[Tensor, ..
 
 
 def _reduced_potentials(
-    model: StateModel,
-    state: ChemicalState,
+    log_phi: Callable[[Tensor, PhaseKind], Tensor],
     composition: Tensor,
     phase: PhaseKind,
 ) -> Tensor:
     """Return the composition-dependent part of each chemical potential divided by RT."""
-    log_phi = model.log_fugacity_coefficients(state.temperature, state.pressure, composition, phase)
     # Michelsen (1982), Part I, Eq. (11), h_i for the reference composition z.
-    return torch.log(torch.clamp_min(composition, torch.finfo(composition.dtype).tiny)) + log_phi
+    log_x = torch.log(torch.clamp_min(composition, torch.finfo(composition.dtype).tiny))
+    return log_x + log_phi(composition, phase)
 
 
-def _trial_tpd(model: StateModel, state: ChemicalState, trial: Tensor, reference: Tensor) -> Tensor:
+def _trial_tpd(
+    log_phi: Callable[[Tensor, PhaseKind], Tensor], trial: Tensor, reference: Tensor
+) -> Tensor:
     """Evaluate the normalized tangent-plane distance at a trial mole-fraction vector."""
-    potentials = _reduced_potentials(model, state, trial, "stable")
+    potentials = _reduced_potentials(log_phi, trial, "stable")
     # Michelsen (1982), Part I, Eq. (11), g(y) = F(y) / (RT).
     return torch.sum(trial * (potentials - reference))
 
@@ -137,7 +139,8 @@ def _trial_proves_instability(model: StateModel, state: ChemicalState) -> bool:
     # The sign margin is smaller than float32 roundoff.
     if feed.dtype != torch.float64 or not bool((feed > 0.0).all()):
         return False
-    reference = _reduced_potentials(model, state, feed, "stable")
+    log_phi = _fixed_tp_log_phi(model, state.temperature, state.pressure)
+    reference = _reduced_potentials(log_phi, feed, "stable")
     # Michelsen (1982), Part I, Eqs. (5), (11). One negative g(y) suffices.
     # Exclude the feed itself, where g(z) = 0. Retain the full minimization
     # near zero and for feeds containing absent components.
@@ -145,7 +148,7 @@ def _trial_proves_instability(model: StateModel, state: ChemicalState) -> bool:
         normalized = trial / trial.sum()
         if not bool((normalized > 0.0).all()):
             continue
-        difference = _reduced_potentials(model, state, normalized, "stable") - reference
+        difference = _reduced_potentials(log_phi, normalized, "stable") - reference
         distance = torch.dot(normalized, difference)
         if not bool(torch.isfinite(distance)):
             continue
@@ -155,7 +158,7 @@ def _trial_proves_instability(model: StateModel, state: ChemicalState) -> bool:
         # Test Eq. (11) again at the new composition. A nonnegative result
         # at either trial never suffices to establish stability.
         updated = torch.softmax(torch.log(normalized) - difference, dim=-1)
-        distance = _trial_tpd(model, state, updated, reference)
+        distance = _trial_tpd(log_phi, updated, reference)
         if bool(torch.isfinite(distance) & (distance < -10.0 * _DEFAULT_TOLERANCE)):
             return True
     return False
@@ -298,7 +301,8 @@ def tangent_plane_stability(
             )
             if minimum is not None:
                 return minimum
-    reference = _reduced_potentials(model, state, z, reference_phase)
+    log_phi = _fixed_tp_log_phi(model, state.temperature, state.pressure)
+    reference = _reduced_potentials(log_phi, z, reference_phase)
     if initial_compositions is None:
         initial_compositions = _default_trials(model, state)
 
@@ -316,17 +320,13 @@ def tangent_plane_stability(
             def formal_objective(formal_moles: Tensor) -> Tensor:
                 total = formal_moles.sum()
                 w = formal_moles / total
-                log_phi = model.log_fugacity_coefficients(
-                    state.temperature,
-                    state.pressure,
-                    w,
-                    "stable",
-                )
                 # Michelsen (1982), Part I, Eq. (14), g*(Y).
                 return (
                     1.0
                     - total
-                    + torch.sum(formal_moles * (torch.log(formal_moles) + log_phi - reference))
+                    + torch.sum(
+                        formal_moles * (torch.log(formal_moles) + log_phi(w, "stable") - reference)
+                    )
                 )
 
             coordinates = trial
@@ -364,7 +364,7 @@ def tangent_plane_stability(
             coordinates = torch.log(trial[:-1]) - torch.log(trial[-1])
 
             def composition_objective(q: Tensor) -> Tensor:
-                return _trial_tpd(model, state, _independent_softmax(q), reference)
+                return _trial_tpd(log_phi, _independent_softmax(q), reference)
 
             q, value, iterations, converged = _newton_minimize(
                 composition_objective,
@@ -373,7 +373,7 @@ def tangent_plane_stability(
                 max_iterations=max_iterations,
             )
             composition = _independent_softmax(q)
-        if float(value) < float(best_value):
+        if bool(value < best_value):
             best_value = value
             best_composition = composition
             best_iterations = iterations
@@ -388,7 +388,7 @@ def tangent_plane_stability(
         # potential differences vanish at an interior stationary point.
         def stationary(ratios: Tensor) -> Tensor:
             trial_x = _independent_softmax(ratios)
-            diff = _reduced_potentials(model, state, trial_x, "stable") - reference
+            diff = _reduced_potentials(log_phi, trial_x, "stable") - reference
             return diff[:-1] - diff[-1]
 
         ratios = best_composition[:-1].log() - best_composition[-1].log()
@@ -399,7 +399,7 @@ def tangent_plane_stability(
             ratios = _attach_roots(stationary, ratios, mismatch <= 10.0 * tolerance)
             corrected = _independent_softmax(ratios)
             best_composition = best_composition.detach() + (corrected - corrected.detach())
-            objective = _trial_tpd(model, state, best_composition, reference)
+            objective = _trial_tpd(log_phi, best_composition, reference)
             if minimizer == "trust-region":
                 # At stationarity g* = 1 - exp(-TPD), Michelsen Part I, Eq. (14).
                 objective = -torch.expm1(-objective)
@@ -407,7 +407,7 @@ def tangent_plane_stability(
 
     stability_tolerance = 10.0 * tolerance
     return StabilityResult(
-        bool(float(best_value) >= -stability_tolerance),
+        float(best_value.detach()) >= -stability_tolerance,
         best_value,
         best_composition,
         best_iterations,

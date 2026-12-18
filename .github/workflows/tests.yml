@@ -64,6 +64,13 @@ jobs:
           git -C "$contest" checkout --detach FETCH_HEAD
           echo "TORCH_FLASH_WHITSON_DATA=${contest}" >> "$GITHUB_ENV"
 
+      - name: Exercise the optional CPU kernels on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          pixi run -e "${{ matrix.environment }}" build-native
+          pixi run -e "${{ matrix.environment }}" python -c "import torch, _torch_flash_helmholtz_v1 as h, _torch_flash_cubic_v1; assert hasattr(h.Kernel, 'tracked') and hasattr(h.Kernel, 'hessian') and hasattr(h.Kernel, 'density_hvp')"
+
       - name: Run tests with coverage
         run: pixi run -e "${{ matrix.environment }}" test-parallel --coverage
 

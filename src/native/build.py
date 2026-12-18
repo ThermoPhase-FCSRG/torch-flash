@@ -1,0 +1,62 @@
+"""Compile the CPU modules for the main package or a development checkout."""
+
+import sys
+from importlib.metadata import distribution
+from pathlib import Path
+
+from pybind11.setup_helpers import Pybind11Extension
+from setuptools import Distribution
+
+kernels = ("cubic", "helmholtz")
+if "--helmholtz-only" in sys.argv:
+    sys.argv.remove("--helmholtz-only")
+    kernels = ("helmholtz",)
+eigen = distribution("cmeel-eigen").locate_file("cmeel.prefix/include/eigen3")
+
+
+def _helmholtz_options():
+    # The portable build stays independent of PyTorch. The linked build
+    # uses the installed headers and autograd ABI.
+    if "--with-torch" not in sys.argv:
+        return {}
+    sys.argv.remove("--with-torch")
+    import torch
+    from torch.utils.cpp_extension import include_paths, library_paths
+
+    abi = str(int(torch._C._GLIBCXX_USE_CXX11_ABI))
+    return dict(
+        include_dirs=include_paths(),
+        library_dirs=[*library_paths(), str(Path(sys.prefix) / "lib")],
+        libraries=["torch_python", "torch_cpu", "c10"],
+        define_macros=[
+            ("TORCH_FLASH_AUTOGRAD", f'"{torch.__version__}"'),
+            ("TORCH_FLASH_ABI", abi),
+            ("_GLIBCXX_USE_CXX11_ABI", abi),
+        ],
+    )
+
+
+def main() -> None:
+    """Run only the extension compiler, with no separate package metadata."""
+    extensions = [
+        Pybind11Extension(
+            f"_torch_flash_{kernel}_v1",
+            [f"{kernel}.cpp"],
+            cxx_std=17,
+            depends=sorted(p.name for p in Path(".").glob("*.hpp"))
+            if kernel == "helmholtz"
+            else [],
+            **(dict(include_dirs=[str(eigen)]) if kernel == "cubic" else _helmholtz_options()),
+            extra_compile_args=["/fp:strict"] if sys.platform == "win32" else ["-ffp-contract=off"],
+        )
+        for kernel in kernels
+    ]
+    distribution = Distribution({"ext_modules": extensions})
+    distribution.script_name = sys.argv[0]
+    distribution.script_args = sys.argv[1:]
+    if distribution.parse_command_line():
+        distribution.run_commands()
+
+
+if __name__ == "__main__":
+    main()

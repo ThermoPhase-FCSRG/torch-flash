@@ -1,5 +1,10 @@
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = [
+  "hatchling>=1.27",
+  "setuptools>=77",
+  "pybind11==3.0.3",
+  "cmeel-eigen==3.4.1",
+]
 build-backend = "hatchling.build"
 
 [project]
@@ -9,7 +14,7 @@ description = "Differentiable phase-equilibrium flash calculations built on PyTo
 readme = "README.md"
 requires-python = ">=3.11"
 license = "LGPL-2.1-only"
-license-files = ["LICENSE", "COPYRIGHT", "THIRD_PARTY_NOTICES.md", "docs/licensing.md"]
+license-files = ["LICENSE", "COPYRIGHT", "THIRD_PARTY_NOTICES.md", "docs/licensing.md", "src/native/PYBIND11-LICENSE", "src/native/EIGEN-LICENSE"]
 authors = [
   { name = "Diego Volpatto", email = "volpatto@lncc.br" },
   {name = "Antonio Marinho", email = "marinhoengenharias@gmail.com"},
@@ -62,11 +67,26 @@ Repository = "https://github.com/ThermoPhase-FCSRG/torch-flash"
 Issues = "https://github.com/ThermoPhase-FCSRG/torch-flash/issues"
 
 [tool.hatch.build.targets.wheel]
+core-metadata-version = "2.4"
 packages = ["src/torch_flash"]
 
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "src/native/hatch_build.py"
+
 [tool.hatch.build.targets.sdist]
+core-metadata-version = "2.4"
 only-include = [
-  "src",
+  "src/torch_flash",
+  "src/native/hatch_build.py",
+  "src/native/critical_terms.hpp",
+  "src/native/cubic.cpp",
+  "src/native/helmholtz.cpp",
+  "src/native/helmholtz.hpp",
+  "src/native/helmholtz_autograd.hpp",
+  "src/native/helmholtz_hessian.hpp",
+  "src/native/jet.hpp",
+  "src/native/build.py",
+  "src/native/README.md",
   "CITATION.cff",
   "docs/licensing.md",
   "docs/references.md",

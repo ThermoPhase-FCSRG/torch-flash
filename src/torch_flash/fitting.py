@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
+from math import isfinite
 from typing import Literal, cast
 
 import torch
@@ -656,12 +657,13 @@ def _interaction_matrix(
     component_count: int,
 ) -> Tensor:
     matrix = values.new_zeros((component_count, component_count))
-    for value, (first, second) in zip(values, pairs, strict=True):
-        mask = values.new_zeros((component_count, component_count))
-        mask[first, second] = 1.0
-        mask[second, first] = 1.0
-        matrix = matrix + value * mask
-    return matrix
+    if not pairs:
+        return matrix
+    # Each ordered pair occurs once. Mirroring after one scatter preserves
+    # the sum when both orientations are supplied, without a mask per pair.
+    rows, columns = torch.tensor(pairs, dtype=torch.long, device=values.device).unbind(1)
+    directed = matrix.index_put((rows, columns), values)
+    return directed + directed.mT
 
 
 def build_cubic_interaction_models(
@@ -740,6 +742,26 @@ def build_cubic_interaction_models(
     return tuple(models)
 
 
+def _sensitivity_matrix(outputs: Tensor, parameters: Tensor, chunk_size: int | None) -> Tensor:
+    """Differentiate consecutive residual rows on the same graph.
+
+    For M observations, seeding the full identity batches M copies of
+    intermediate gradients. Keep at most chunk_size rows live at once.
+    """
+    rows = outputs.numel()
+    block = rows if chunk_size is None else chunk_size
+    partials = []
+    for start in range(0, rows, block):
+        end = min(start + block, rows)
+        seeds = outputs.new_zeros((end - start, rows))
+        seeds[:, start:end].fill_diagonal_(1)
+        (jacobian,) = torch.autograd.grad(
+            outputs, parameters, seeds, is_grads_batched=True, retain_graph=end < rows
+        )
+        partials.append(jacobian.detach())
+    return torch.cat(partials) if len(partials) > 1 else partials[0]
+
+
 def fit_cubic_phase_transition_interactions(
     constructor: Callable[..., StateModel],
     systems: Sequence[CubicInteractionFitSystem],
@@ -763,6 +785,8 @@ def fit_cubic_phase_transition_interactions(
     fugacity_penalty: float = 0.05,
     phase_merge_penalty: float = 5.0,
     parameter_prior_weight: float = 0.0,
+    reuse_loss: bool = True,
+    sensitivity_chunk_size: int | None = 128,
 ) -> CubicPhaseTransitionFitResult:
     """Fit shared conventional-cubic interactions to phase-transition states.
 
@@ -822,6 +846,12 @@ def fit_cubic_phase_transition_interactions(
         Nonnegative quadratic prior weight on the bounded physical interaction
         displacement from ``initial_parameters``, scaled by each half-range.
         Zero disables the prior.
+    reuse_loss
+        Pass the evaluated loss to the next first-order step. Disable for
+        a custom constructor whose predictions change between identical calls.
+    sensitivity_chunk_size
+        Maximum residual rows per batched backward pass in the post-fit
+        Jacobian. Use ``None`` to evaluate all rows in one pass.
 
     Returns
     -------
@@ -876,6 +906,7 @@ def fit_cubic_phase_transition_interactions(
         or fugacity_penalty < 0.0
         or phase_merge_penalty < 0.0
         or parameter_prior_weight < 0.0
+        or (sensitivity_chunk_size is not None and sensitivity_chunk_size <= 0)
         or weight_decay < 0.0
         or momentum < 0.0
     ):
@@ -1028,6 +1059,7 @@ def fit_cubic_phase_transition_interactions(
         max_iterations=max_iterations,
         tolerance=stopping_tolerance,
         no_improvement_patience=no_improvement_patience,
+        reuse_loss=reuse_loss,
     )
     selected_index = min(
         range(len(optimization.losses)),
@@ -1135,16 +1167,9 @@ def fit_cubic_phase_transition_interactions(
     finite_sensitivity_outputs = torch.isfinite(sensitivity_outputs.detach())
     if bool(finite_sensitivity_outputs.any()):
         finite_outputs = sensitivity_outputs[finite_sensitivity_outputs]
-        sensitivity = torch.autograd.grad(
-            finite_outputs,
-            sensitivity_parameters,
-            grad_outputs=torch.eye(
-                finite_outputs.numel(),
-                dtype=finite_outputs.dtype,
-                device=finite_outputs.device,
-            ),
-            is_grads_batched=True,
-        )[0].detach()
+        sensitivity = _sensitivity_matrix(
+            finite_outputs, sensitivity_parameters, sensitivity_chunk_size
+        )
         sensitivity = sensitivity[torch.isfinite(sensitivity).all(dim=-1)]
     else:
         sensitivity = selected_parameters.new_empty((0, selected_parameters.numel()))
@@ -1297,6 +1322,7 @@ def fit_parameters(
     max_iterations: int = 500,
     tolerance: float = 1.0e-10,
     no_improvement_patience: int | None = None,
+    reuse_loss: bool = True,
 ) -> FitResult:
     """Fit arbitrary PyTorch thermodynamic parameters with a PyTorch optimizer.
 
@@ -1325,6 +1351,12 @@ def fit_parameters(
         Optional number of consecutive evaluated losses without a new
         minimum before stopping. The returned ``converged`` flag remains
         ``False`` for this performance termination.
+    reuse_loss
+        For Adam, AdamW and SGD, differentiate the accepted iterate's loss
+        at the next step. This assumes a deterministic closure on a fixed
+        data set. Set to ``False`` for stochastic or stateful closures, or
+        closures that read parameter gradients. LBFGS always recomputes
+        its line-search evaluations.
 
     Returns
     -------
@@ -1343,7 +1375,10 @@ def fit_parameters(
     -----
     The closure must recompute and return a scalar differentiable loss. Bounds
     can be imposed by parameterizing physical values through sigmoid/softplus
-    transforms in the model.
+    transforms in the model. Each accepted point needs one evaluation for
+    its loss history, including the last step. These evaluations run with
+    autograd enabled so the objective can itself depend on derivatives.
+    Only losses used for a subsequent update undergo backpropagation.
     """
     trainable = tuple(parameters)
     if not trainable:
@@ -1390,45 +1425,54 @@ def fit_parameters(
             history_size=10,
             line_search_fn="strong_wolfe",
         )
-    initial_loss = closure()
-    if initial_loss.ndim != 0 or not bool(torch.isfinite(initial_loss)):
+
+    def checked_value(loss: Tensor) -> float:
+        if loss.ndim == 0:
+            value = float(loss.detach())
+            if isfinite(value):
+                return value
         raise ValueError("fitting closure must return one finite scalar loss")
-    initial = float(initial_loss.detach())
+
+    def evaluate_and_backward() -> Tensor:
+        torch_optimizer.zero_grad()
+        loss = closure()
+        checked_value(loss)
+        loss.backward()
+        return loss
+
+    # Evaluate the independent baseline before clearing caller gradients.
+    # Only its value is needed, so release its graph immediately.
+    initial = checked_value(closure())
     history = [initial]
     converged = False
     previous = initial
     best = initial
+    best_iteration = 0
     best_parameters = tuple(parameter.detach().clone() for parameter in trainable)
     evaluations_without_improvement = 0
     stopping_reason: Literal["tolerance", "patience", "iteration-limit"] = "iteration-limit"
+    accepted_loss = None
     for _iteration in range(1, max_iterations + 1):
         if optimizer == "lbfgs":
-
-            def line_search_closure() -> Tensor:
-                torch_optimizer.zero_grad()
-                trial_loss = closure()
-                if trial_loss.ndim != 0 or not bool(torch.isfinite(trial_loss)):
-                    raise ValueError("fitting closure must return one finite scalar loss")
-                trial_loss.backward()
-                return trial_loss
-
-            cast(torch.optim.LBFGS, torch_optimizer).step(line_search_closure)
-            loss = closure()
+            cast(torch.optim.LBFGS, torch_optimizer).step(evaluate_and_backward)
         else:
-            torch_optimizer.zero_grad()
-            loss = closure()
-            if loss.ndim != 0 or not bool(torch.isfinite(loss)):
-                raise ValueError("fitting closure must return one finite scalar loss")
-            loss.backward()
+            if accepted_loss is None:
+                evaluate_and_backward()
+            else:
+                # No update has occurred since this finite loss was recorded.
+                torch_optimizer.zero_grad()
+                accepted_loss.backward()
             cast(torch.optim.Optimizer, torch_optimizer).step()
-            loss = closure()
-        if loss.ndim != 0 or not bool(torch.isfinite(loss)):
-            raise ValueError("fitting closure must return one finite scalar loss")
-        current = float(loss.detach())
+        accepted_loss = closure()
+        current = checked_value(accepted_loss)
+        if not reuse_loss or optimizer == "lbfgs":
+            accepted_loss = None
         history.append(current)
         if current < best:
             best = current
-            best_parameters = tuple(parameter.detach().clone() for parameter in trainable)
+            best_iteration = _iteration
+            if _iteration < max_iterations:
+                best_parameters = tuple(parameter.detach().clone() for parameter in trainable)
             evaluations_without_improvement = 0
         else:
             evaluations_without_improvement += 1
@@ -1443,9 +1487,11 @@ def fit_parameters(
             stopping_reason = "patience"
             break
         previous = current
-    with torch.no_grad():
-        for parameter, selected in zip(trainable, best_parameters, strict=True):
-            parameter.copy_(selected)
+    del accepted_loss
+    if best_iteration != _iteration:
+        with torch.no_grad():
+            for parameter, selected in zip(trainable, best_parameters, strict=True):
+                parameter.copy_(selected)
     return FitResult(
         tuple(history),
         converged,

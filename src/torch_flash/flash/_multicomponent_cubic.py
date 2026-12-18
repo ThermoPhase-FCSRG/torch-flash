@@ -322,7 +322,10 @@ def numerical_solver() -> Any:
         try:
             from _torch_flash_cubic_v1 import solve
         except ImportError:
-            return _solve
+            try:
+                from _torch_flash_portable_v1._torch_flash_cubic_v1 import solve
+            except ImportError:
+                return _solve
         return solve
     if choice != "1":
         return _solve

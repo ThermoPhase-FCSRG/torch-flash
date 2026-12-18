@@ -41,6 +41,11 @@ def test_optional_extension_and_explicit_numpy(selected, monkeypatch):
     selected.cache_clear()
     monkeypatch.delenv("TORCH_FLASH_NUMBA")
     monkeypatch.setitem(sys.modules, "_torch_flash_cubic_v1", None)
+    packaged = "_torch_flash_portable_v1._torch_flash_cubic_v1"
+    monkeypatch.setitem(sys.modules, packaged, native)
+    assert selected() is native.solve
+    selected.cache_clear()
+    monkeypatch.setitem(sys.modules, packaged, None)
     assert selected() is solver._solve
 
 
@@ -129,3 +134,52 @@ def test_unresolved_search_rejects_incomplete_results(selected, mode, limit, p):
                 limit,
                 coefficients(model.constants),
             )
+
+
+def test_trace_species_curvature(selected, monkeypatch, num_regression):
+    """Retain the reference curvature when trace species spread the spectrum."""
+    model = tf.soave_redlich_kwong(tf.component_set(NAMES, dtype=torch.float64, device="cpu"))
+    n = len(NAMES)
+    inputs = tuple(
+        value.numpy()
+        for value in (model.critical_temperature, model.critical_pressure, model.acentric_factor)
+    )
+    feed = np.full(n, 1 / n)
+    args = (
+        200.0,
+        3e5,
+        feed,
+        *inputs,
+        0.01 * np.eye(n, k=1),
+        np.empty((0, 0)),
+        "flash",
+        1e-10,
+        100,
+        coefficients(model.constants),
+    )
+    reference = np.linalg.eigvalsh
+    spectra = []
+
+    def record_spectrum(hessian):
+        values = reference(hessian)
+        spectra.append(values)
+        return values
+
+    monkeypatch.setattr(np.linalg, "eigvalsh", record_spectrum)
+    expected = solver._solve(*args)
+    rows, split, steps, phases, curvature = selected()(*args)
+    assert split and (steps, phases) == expected[2:4]
+    assert any(values[-1] > 1e6 * values[0] > 0 for values in spectra)
+    np.testing.assert_allclose(rows, expected[0], atol=2e-11, rtol=2e-10)
+    np.testing.assert_allclose(curvature, expected[4], rtol=1e-9, atol=1e-11)
+    # Independent 50-decimal eigensolve on the vapor Hessian at this feed.
+    np.testing.assert_allclose(curvature, 5.69396732501, rtol=1e-9, atol=1e-11)
+    np.testing.assert_allclose(rows[:, -1] @ rows[:, :n], feed, rtol=0, atol=2e-14)
+    potentials = np.log(rows[:, :n]) + rows[:, n : 2 * n]
+    np.testing.assert_allclose(potentials[0], potentials[1], rtol=0, atol=1.1e-12)
+    num_regression.check(
+        dict(
+            liquid=expected[0][0, :n], vapor=expected[0][1, :n], curvature=np.full(n, expected[4])
+        ),
+        default_tolerance={"rtol": 1e-9, "atol": 1e-13},
+    )

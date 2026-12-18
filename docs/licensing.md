@@ -12,6 +12,7 @@ unclear.
 | Artifact class | Git repository | PyPI wheel and source distribution | Policy |
 |---|---:|---:|---|
 | `src/torch_flash/**/*.py` | Yes | Yes | Original package implementation under LGPL-2.1-only |
+| `src/native/` | Yes | C++ sources and build code in the source distribution, compiled modules in platform wheels | Same project license. Third-party header notices accompany both formats |
 | Runtime YAML under `src/torch_flash/data/` | Yes | Yes | Minimal model/component parameters, with primary scientific citations and applicable third-party notices |
 | Cleared literature-derived CSV under `tests/data/` | Yes, subject to the rights audit below | No | Repository validation fixture with a recorded reusable basis |
 | Unresolved research CSV under `tests/data/not-cleared/` | No | No | Local-only input; the entire subdirectory is ignored by Git |

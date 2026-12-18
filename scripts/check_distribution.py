@@ -1,9 +1,11 @@
-"""Reject research artifacts and private paths in built Python distributions."""
+"""Audit source and wheel contents, including the native release matrix."""
 
 from __future__ import annotations
 
 import argparse
+import re
 import tarfile
+import tomllib
 import zipfile
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
@@ -16,14 +18,36 @@ FORBIDDEN_DIRECTORIES = frozenset(
 FORBIDDEN_SUFFIXES = frozenset(
     {".csv", ".ipynb", ".jpeg", ".jpg", ".pdf", ".png", ".svg", ".xls", ".xlsx"}
 )
-TEXT_SUFFIXES = frozenset({".cff", ".cfg", ".ini", ".md", ".py", ".toml", ".txt", ".yaml", ".yml"})
+TEXT_SUFFIXES = frozenset(
+    {".cff", ".cfg", ".cpp", ".hpp", ".ini", ".md", ".py", ".toml", ".txt", ".yaml", ".yml"}
+)
 PRIVATE_PATH_TOKEN = PRIVATE_DIRECTORY_NAME.encode()
 REQUIRED_LEGAL_FILES = (
     "COPYRIGHT",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "docs/licensing.md",
+    "src/native/EIGEN-LICENSE",
+    "src/native/PYBIND11-LICENSE",
 )
+NATIVE_SOURCES = (
+    "build.py",
+    "hatch_build.py",
+    "cubic.cpp",
+    "helmholtz.cpp",
+    "critical_terms.hpp",
+    "helmholtz.hpp",
+    "helmholtz_autograd.hpp",
+    "helmholtz_hessian.hpp",
+    "jet.hpp",
+)
+PORTABLE_MODULES = {
+    "_torch_flash_portable_v1/_torch_flash_cubic_v1",
+    "_torch_flash_portable_v1/_torch_flash_helmholtz_v1",
+}
+BRIDGE = "_torch_flash_libtorch_v1/_torch_flash_helmholtz_v1"
+GUARD = PurePosixPath("_torch_flash_libtorch_v1/__init__.py")
+LINUX = "manylinux_2_28_x86_64"
 
 
 class ArchiveReader(Protocol):
@@ -78,7 +102,7 @@ def _relative_member(name: str, *, source_distribution: bool) -> PurePosixPath:
     return path
 
 
-def audit_distribution(path: Path) -> tuple[str, ...]:
+def audit_distribution(path: Path, *, release: bool = False) -> tuple[str, ...]:
     """Return release-boundary violations found in one built artifact."""
     source_distribution = path.name.endswith(".tar.gz")
     if path.suffix == ".whl":
@@ -96,6 +120,7 @@ def audit_distribution(path: Path) -> tuple[str, ...]:
         _relative_member(name, source_distribution=source_distribution) for name in names
     )
 
+    modules: set[str] = set()
     for name, relative in zip(names, relatives, strict=True):
         if FORBIDDEN_DIRECTORIES.intersection(relative.parts):
             violations.append(f"{path}: forbidden directory in {relative}")
@@ -104,6 +129,33 @@ def audit_distribution(path: Path) -> tuple[str, ...]:
         if relative.suffix.lower() in TEXT_SUFFIXES:
             if PRIVATE_PATH_TOKEN in archive.read(name):
                 violations.append(f"{path}: private-path token in {relative}")
+        # Reject copied dependencies, including auditwheel-renamed libtorch
+        # libraries and versioned SONAMEs. Only our own extensions may ship.
+        suffix = relative.suffix.lower()
+        if suffix in {".so", ".pyd", ".dll", ".dylib", ".lib", ".a"} or ".so." in relative.name:
+            module = (relative.parent / relative.name.split(".", 1)[0]).as_posix()
+            if (
+                source_distribution
+                or suffix not in {".so", ".pyd"}
+                or module not in PORTABLE_MODULES | {BRIDGE}
+                or module in modules
+            ):
+                violations.append(f"{path}: unexpected binary {relative}")
+            modules.add(module)
+
+    if source_distribution:
+        for filename in NATIVE_SOURCES:
+            if PurePosixPath("src/native", filename) not in relatives:
+                violations.append(f"{path}: missing native source {filename}")
+    else:
+        if release or modules:
+            for missing in sorted(PORTABLE_MODULES - modules):
+                violations.append(f"{path}: missing portable extension {missing}")
+        if (BRIDGE in modules) != (GUARD in relatives):
+            violations.append(f"{path}: incomplete LibTorch extension and ABI guard")
+        needs_bridge = LINUX in path.name or "macosx_" in path.name
+        if release and (BRIDGE in modules) != needs_bridge:
+            violations.append(f"{path}: unexpected or missing LibTorch bridge for this platform")
 
     package_prefix = (
         PurePosixPath("src/torch_flash") if source_distribution else PurePosixPath("torch_flash")
@@ -123,8 +175,39 @@ def audit_distribution(path: Path) -> tuple[str, ...]:
     return tuple(violations)
 
 
+def audit_release(paths: Iterable[Path], version: str) -> tuple[str, ...]:
+    """Require exactly one source archive and one wheel per supported target."""
+    missing = {"sdist"} | {
+        f"{python}-{platform}"
+        for python in ("cp311", "cp312", "cp313")
+        for platform in (LINUX, "macosx_arm64", "win_amd64")
+    }
+    prefix = f"torch_flash-{version}"
+    violations = []
+    for path in paths:
+        if path.name == f"{prefix}.tar.gz":
+            target = "sdist"
+        else:
+            fields = path.stem.split("-")
+            if path.suffix != ".whl" or len(fields) != 5 or "-".join(fields[:2]) != prefix:
+                violations.append(f"{path}: unexpected distribution name or version")
+                continue
+            _, _, python, abi, platform = fields
+            if re.fullmatch(r"macosx_\d+_\d+_arm64", platform):
+                platform = "macosx_arm64"
+            elif LINUX in platform.split("."):
+                platform = LINUX
+            target = f"{python}-{platform}" if python == abi else "unsupported ABI"
+        if target not in missing:
+            violations.append(f"{path}: duplicate or unexpected target {target}")
+        missing.discard(target)
+    violations.extend(f"Missing release target: {target}" for target in sorted(missing))
+    return tuple(violations)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release", action="store_true", help="Require the full native release")
     parser.add_argument("distributions", nargs="+", type=Path)
     return parser
 
@@ -135,8 +218,12 @@ def main() -> int:
     violations = tuple(
         violation
         for distribution in args.distributions
-        for violation in audit_distribution(distribution)
+        for violation in audit_distribution(distribution, release=args.release)
     )
+    if args.release:
+        metadata = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        version = tomllib.loads(metadata.read_text(encoding="utf-8"))["project"]["version"]
+        violations += audit_release(args.distributions, version)
     if violations:
         for violation in violations:
             print(violation)

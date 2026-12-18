@@ -298,6 +298,20 @@ def _negative_flash_scale(model: object, state: ChemicalState) -> Tensor:
     return terms.abs().sum(dim=-1)
 
 
+def _pressure_partials(
+    pressure_function: Any, temperature: Tensor, volume: Tensor, composition: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Differentiate each independent state's pressure with respect to T and V."""
+
+    def total(t: Tensor, v: Tensor) -> Tensor:
+        return cast(Tensor, pressure_function(t, v, composition).sum())
+
+    pressure_temperature, pressure_volume = torch.func.grad(total, argnums=(0, 1))(
+        temperature, volume
+    )
+    return pressure_temperature, pressure_volume
+
+
 def phase_identification_parameter(
     model: object,
     state: ChemicalState,
@@ -370,12 +384,10 @@ def phase_identification_parameter(
 
     Notes
     -----
-    Nested ``torch.func.jvp`` calls evaluate the first and second directional
-    derivatives of the batched explicit pressure. Because each output state
-    depends only on the matching input state, all-one temperature or volume
-    tangents recover the independent Jacobian diagonals without constructing
-    a dense cross-state Jacobian. No finite-difference step or cubic-specific
-    derivative formula is used.
+    Each pressure depends only on the matching state. Differentiating the
+    sum of pressures therefore returns the independent first derivatives.
+    A second reverse pass through the same evaluation gives the mixed and
+    second volume derivatives without building a cross-state Jacobian.
 
     The paper describes an additional high-temperature inversion correction
     for isolated superheated states. It also states that this correction is
@@ -408,58 +420,18 @@ def phase_identification_parameter(
         raise ValueError(
             "phase-identification molar volume must match the state shape and be finite positive"
         )
-    composition = state.composition
 
-    def pressure_at_temperature_volume(
-        temperature: Tensor,
-        molar_volume: Tensor,
-    ) -> Tensor:
-        return cast(
-            Tensor,
-            pressure_function(
-                temperature,
-                molar_volume,
-                composition,
-            ),
-        )
+    def volume_slope(t: Tensor, v: Tensor) -> tuple[Tensor, tuple[Tensor, Tensor]]:
+        partials = _pressure_partials(pressure_function, t, v, state.composition)
+        return partials[1].sum(), partials
 
-    temperature_direction = torch.ones_like(state.temperature)
-    volume_direction = torch.ones_like(volume)
-    zero_temperature = torch.zeros_like(state.temperature)
-    zero_volume = torch.zeros_like(volume)
-
-    def pressure_volume_at_temperature_volume(
-        temperature: Tensor,
-        molar_volume: Tensor,
-    ) -> Tensor:
-        return cast(
-            Tensor,
-            torch.func.jvp(
-                pressure_at_temperature_volume,
-                (temperature, molar_volume),
-                (zero_temperature, volume_direction),
-            )[1],
-        )
-
-    pressure_temperature = torch.func.jvp(
-        pressure_at_temperature_volume,
-        (state.temperature, volume),
-        (temperature_direction, zero_volume),
-    )[1]
-    pressure_volume = pressure_volume_at_temperature_volume(
-        state.temperature,
-        volume,
-    )
-    pressure_volume_temperature = torch.func.jvp(
-        pressure_volume_at_temperature_volume,
-        (state.temperature, volume),
-        (temperature_direction, zero_volume),
-    )[1]
-    pressure_volume_second = torch.func.jvp(
-        pressure_volume_at_temperature_volume,
-        (state.temperature, volume),
-        (zero_temperature, volume_direction),
-    )[1]
+    (
+        (pressure_volume_temperature, pressure_volume_second),
+        (
+            pressure_temperature,
+            pressure_volume,
+        ),
+    ) = torch.func.grad(volume_slope, argnums=(0, 1), has_aux=True)(state.temperature, volume)
     derivatives = torch.stack(
         (
             pressure_temperature,
@@ -535,96 +507,38 @@ def _phase_response_details(
         or bool((volume <= 0.0).any().detach())
     ):
         raise ValueError("phase molar volume must match the state shape and be finite positive")
-    composition = state.composition
-    temperature_direction = torch.ones_like(state.temperature)
-    volume_direction = torch.ones_like(volume)
-    zero_temperature = torch.zeros_like(state.temperature)
-    zero_volume = torch.zeros_like(volume)
 
-    def pressure_at_tv(temperature: Tensor, current_volume: Tensor) -> Tensor:
-        return cast(Tensor, pressure_function(temperature, current_volume, composition))
-
-    def pressure_temperature_at_tv(
-        temperature: Tensor,
-        current_volume: Tensor,
-    ) -> Tensor:
-        return cast(
-            Tensor,
-            torch.func.jvp(
-                pressure_at_tv,
-                (temperature, current_volume),
-                (temperature_direction, zero_volume),
-            )[1],
-        )
-
-    def pressure_volume_at_tv(
-        temperature: Tensor,
-        current_volume: Tensor,
-    ) -> Tensor:
-        return cast(
-            Tensor,
-            torch.func.jvp(
-                pressure_at_tv,
-                (temperature, current_volume),
-                (zero_temperature, volume_direction),
-            )[1],
-        )
-
-    def response_at_tv(temperature: Tensor, current_volume: Tensor) -> Tensor:
-        pressure_temperature = pressure_temperature_at_tv(
-            temperature,
-            current_volume,
-        )
-        pressure_volume = pressure_volume_at_tv(
-            temperature,
-            current_volume,
+    def response_sums(temperature: Tensor, current_volume: Tensor) -> tuple[Tensor, Tensor]:
+        pressure_temperature, pressure_volume = _pressure_partials(
+            pressure_function, temperature, current_volume, state.composition
         )
         volume_temperature = -pressure_temperature / pressure_volume
         compressibility = -1.0 / (current_volume * pressure_volume)
         expansion = volume_temperature / current_volume
-        return torch.stack(
-            (
-                compressibility,
-                expansion,
-                volume_temperature,
-                pressure_volume,
-            ),
-            dim=-1,
+        response = torch.stack(
+            (compressibility, expansion, volume_temperature, pressure_volume), dim=-1
         )
+        return torch.stack((compressibility.sum(), expansion.sum())), response
 
-    response = response_at_tv(state.temperature, volume)
+    (response_temperature, response_volume), response = torch.func.jacrev(
+        response_sums, argnums=(0, 1), has_aux=True
+    )(state.temperature, volume)
     if not bool(torch.isfinite(response).all().detach()):
         raise ValueError("phase-response autodiff produced nonfinite values")
     if bool((response[..., 3] >= 0.0).any().detach()):
         raise ValueError("phase-response derivatives require a mechanically stable root")
-    response_temperature = cast(
-        Tensor,
-        torch.func.jvp(
-            response_at_tv,
-            (state.temperature, volume),
-            (temperature_direction, zero_volume),
-        )[1],
-    )
-    response_volume = cast(
-        Tensor,
-        torch.func.jvp(
-            response_at_tv,
-            (state.temperature, volume),
-            (zero_temperature, volume_direction),
-        )[1],
-    )
     volume_temperature = response[..., 2]
     compressibility_terms = torch.stack(
         (
-            response_temperature[..., 0],
-            response_volume[..., 0] * volume_temperature,
+            response_temperature[0],
+            response_volume[0] * volume_temperature,
         ),
         dim=-1,
     )
     expansion_terms = torch.stack(
         (
-            response_temperature[..., 1],
-            response_volume[..., 1] * volume_temperature,
+            response_temperature[1],
+            response_volume[1] * volume_temperature,
         ),
         dim=-1,
     )
@@ -699,14 +613,10 @@ def phase_response_derivatives(
 
     Notes
     -----
-    Nested :func:`torch.func.jvp` calls evaluate the independent first and
-    second pressure-response derivatives. For a leading batch, each output
-    state depends only on the matching input state, so all-one temperature or
-    volume tangents recover the Jacobian diagonals without constructing a
-    dense cross-state Jacobian. The implementation is mathematically
-    equivalent to differentiating each scalar response with
-    :func:`torch.func.grad` and :func:`torch.func.jacrev`, and is tested
-    against that reverse-mode scalar oracle.
+    Each output state depends only on the matching input state. Evaluating
+    the Jacobian of two sums, one per response, therefore gives separate
+    state derivatives using one pressure evaluation. The Jacobian has two
+    rows regardless of batch size.
     """
     return _phase_response_details(model, state, phase).values
 

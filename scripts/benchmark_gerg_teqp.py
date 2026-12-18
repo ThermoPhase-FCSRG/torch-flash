@@ -81,10 +81,12 @@ def _native_calls(model, T, rho, x):
     }
 
 
-def _measure(key, calls, repeats):
+def _measure(key, calls, repeats, *, paired_calls=None):
     """Alternate which library runs first in each block, with prepared inputs."""
     libraries = ("torch-flash", "teqp")
     block_sizes = (4, 100 if key["operation"] != "log_phi" else 10)
+    if paired_calls is not None:
+        block_sizes = (paired_calls, paired_calls)
     samples = [[], []]
     first = {}
     for index in range(repeats + 2):

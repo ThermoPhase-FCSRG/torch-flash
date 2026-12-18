@@ -6,6 +6,17 @@ parameter/data sources used by bundled runtime databases, and one optional
 integration. External thermodynamic programs used only to generate repository
 comparison results are not bundled.
 
+## CPU extensions
+
+The native build uses pybind11 3.0.3 and the MPL-2.0 subset of
+[Eigen 3.4.1](https://gitlab.com/libeigen/eigen/-/tree/3.4.1).
+The build retrieves unmodified headers through cmeel-eigen. The
+main distribution includes `src/native/PYBIND11-LICENSE` and
+`src/native/EIGEN-LICENSE`. The Python and C++ implementation of
+torch-flash share the project's LGPL-2.1-only license. Builds with
+the LibTorch bridge link to the installed PyTorch libraries. These
+libraries are supplied by PyTorch.
+
 ## External scalar benchmarks
 
 `scripts/benchmark_thermopack.py`, `scripts/benchmark_scalar_flash.py`

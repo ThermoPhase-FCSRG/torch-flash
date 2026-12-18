@@ -36,7 +36,9 @@ from IPython.display import display
 
 import torch_flash as tf
 
-root = next(p for p in (Path.cwd(), *Path.cwd().parents) if (p / "src/torch_flash").is_dir())
+root = next(
+    p for p in (Path.cwd(), *Path.cwd().parents) if (p / "src/torch_flash").is_dir()
+)
 data = root / "notebooks/performance/results/adjoints"
 cfg = tf.configure(device="cpu", dtype=torch.float64, num_threads=1)
 
@@ -54,13 +56,17 @@ cases = pd.DataFrame(native["checks"])
 before = pd.DataFrame(baseline["checks"])
 assert len(cases) == 96 and cases[keys].equals(before[keys])
 assert cases.converged.all() and cases.tpd_converged.all()
-assert (cases.stable == cases.thermopack_stable).all() and (cases.stable == cases.decision).all()
+assert (cases.stable == cases.thermopack_stable).all() and (
+    cases.stable == cases.decision
+).all()
 assert (cases.nphases == cases.thermopack_nphases).all()
 assert (cases.nphases == before.nphases).all()
 two = cases.loc[cases.nphases == 2].copy()
 assert len(two) == 53 and two.beta_vapor.between(0, 1, inclusive="neither").all()
 assert two.max_balance_error.max() < 1e-13 and two.max_log_fugacity_error.max() < 1e-12
-assert all(np.max(np.abs(np.subtract(x, y))) > 1e-7 for x, y in zip(two.x, two.y, strict=True))
+assert all(
+    np.max(np.abs(np.subtract(x, y))) > 1e-7 for x, y in zip(two.x, two.y, strict=True)
+)
 oracle = pd.DataFrame(read("oracle")["checks"])
 flagged = cases[cases.issues.astype(bool)]
 assert len(oracle) == len(flagged) == len(oracle.merge(flagged, on=keys)) == 5
@@ -111,12 +117,16 @@ plt.show()
 
 # %%
 times = pd.DataFrame(native["timings"])
-comparison = times.pivot(index=[*keys, "operation"], columns="library", values="median_us")
+comparison = times.pivot(
+    index=[*keys, "operation"], columns="library", values="median_us"
+)
 comparison = comparison.dropna().reset_index()
 comparison["ratio"] = comparison["torch-flash"] / comparison["ThermoPack"]
 assert len(comparison) == 192
 display(
-    times.groupby(["operation", "library"])[["first_us", "q25_us", "median_us", "q75_us"]]
+    times.groupby(["operation", "library"])[
+        ["first_us", "q25_us", "median_us", "q75_us"]
+    ]
     .median()
     .round(1)
 )
@@ -141,17 +151,23 @@ plt.show()
 
 # %%
 portable = pd.DataFrame(baseline["timings"])
-paired = times.merge(portable, on=[*keys, "operation", "library"], suffixes=("", "_before"))
+paired = times.merge(
+    portable, on=[*keys, "operation", "library"], suffixes=("", "_before")
+)
 multi = paired[(paired.ncomponents > 2) & (paired.library == "torch-flash")].copy()
 multi["speedup"] = multi.median_us_before / multi.median_us
-display(multi.groupby("operation")[["median_us_before", "median_us", "speedup"]].median().round(2))
+display(
+    multi.groupby("operation")[["median_us_before", "median_us", "speedup"]]
+    .median()
+    .round(2)
+)
 
 # %% [markdown]
 # For the 72 multicomponent states, replacing the NumPy search reduced
 # median paired times by factors of 11.5 for the decision, 11.2 for full
 # TPD and 6.4 for flash. Across all 96 states, the largest time ratios to
 # ThermoPack were 6.03 for the decision and 7.53 for the flash. This result
-# requires the [C++17 extension](../../native/README.md). The plain wheel
+# requires the [C++17 extension](../../src/native/README.md). The tensor-only build
 # uses NumPy when the extension is absent. No run in this comparison used
 # Numba. The separate derivative change also affects the last two rows.
 #
@@ -167,7 +183,9 @@ display(multi.groupby("operation")[["median_us_before", "median_us", "speedup"]]
 model = tf.peng_robinson_1978(tf.component_set(("methane", "n_butane")))
 t = cfg.tensor([270.0]).requires_grad_()
 state = tf.ChemicalState(t, cfg.tensor([3.0e6]), cfg.tensor([0.5, 0.5]))
-split = tf.batched_two_phase_flash(model, state, substitution_iterations=0, tolerance=1e-12)
+split = tf.batched_two_phase_flash(
+    model, state, substitution_iterations=0, tolerance=1e-12
+)
 assert split.converged.all() and split.residual_norm.max() < 1e-12
 slope = torch.autograd.grad(split.vapor_fraction.sum(), t, create_graph=True)[0]
 curvature = torch.autograd.grad(slope.sum(), t)[0]
@@ -201,7 +219,10 @@ rows = []
 for device in ["cpu", "cuda"]:
     old, new = (read(f"{tag}_{device}")["rows"] for tag in ("before", "after"))
     for a, b in zip(old, new, strict=True):
-        assert all(a.get(k) == b.get(k) for k in ("operation", "composition", "T_K", "P_Pa", "K"))
+        assert all(
+            a.get(k) == b.get(k)
+            for k in ("operation", "composition", "T_K", "P_Pa", "K")
+        )
         for field, bound in (("value", 2e-14), ("derivative", 3e-12)):
             for key in ("min", "mean", "max"):
                 assert abs(a["checks"][field][key] - b["checks"][field][key]) < bound
@@ -237,11 +258,14 @@ for ax, device in zip(axes, ["cpu", "cuda"], strict=True):
     sample = ad[(ad.device == device) & (ad.states == 128)]
     pos = np.arange(len(sample))
     ax.barh(pos + 0.18, sample.backward_gain, 0.34, label="Backward", color="#166781")
-    ax.barh(pos - 0.18, sample.total_gain, 0.34, label="Forward + backward", color="#dc843d")
+    ax.barh(
+        pos - 0.18, sample.total_gain, 0.34, label="Forward + backward", color="#dc843d"
+    )
     ax.axvline(1, lw=0.8, color="#333333")
     ax.set(xlim=(0, 17), xlabel="Previous time / current time", title=device.upper())
 axes[0].set_yticks(
-    pos, ["Binary flash", "Binary TPD", "Ternary flash", "Ternary TPD", "Five-species RR"]
+    pos,
+    ["Binary flash", "Binary TPD", "Ternary flash", "Ternary TPD", "Five-species RR"],
 )
 axes[0].invert_yaxis()
 axes[1].legend(frameon=False, fontsize=9, loc="lower right")
