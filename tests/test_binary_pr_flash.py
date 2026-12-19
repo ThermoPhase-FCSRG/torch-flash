@@ -1,5 +1,6 @@
 """Physical, numerical and dispatch invariants of the CPU binary PR78 solver."""
 
+import math
 from dataclasses import fields
 
 import pytest
@@ -13,6 +14,7 @@ from torch_flash import (
     tangent_plane_stability,
     two_phase_flash,
 )
+from torch_flash.constants import R
 from torch_flash.eos.cubic import PR78
 from torch_flash.flash import _binary_cubic as binary
 from torch_flash.flash._scalar_cubic import scalar_equilibrium
@@ -88,6 +90,39 @@ def test_binary_split_and_minimum_across_phase_boundary(
         dict(zip(names, torch.tensor(rows, dtype=torch.float64).T.numpy(), strict=True)),
         default_tolerance={"rtol": 1e-10, "atol": 1e-14},
     )
+
+
+@pytest.mark.parametrize("log_ratio", [1.453687880903527, 1.4536878809035272])
+def test_dense_liquid_gibbs_with_adjacent_log_roundings(binary_model, monkeypatch, log_ratio):
+    # PR78 methane/n-butane, 270 K, 1 MPa, x_CH4 fixed at the liquid endpoint.
+    # Adjacent float64 results for log1p at this point reproduce the variation
+    # across math libraries without relying on the host's rounding choice.
+    x = 0.06530495194637731
+    eos = binary._parameters(
+        270.0,
+        1.0e6,
+        binary_model.critical_temperature,
+        binary_model.critical_pressure,
+        binary_model.acentric_factor,
+        binary_model.mixing.raw_kij,
+        torch.empty(0, dtype=torch.float64),
+        binary.coefficients(PR78),
+    )
+
+    def rounded_log_ratio(argument):
+        assert argument == pytest.approx(3.2788653996202393, rel=2e-15, abs=0)
+        return log_ratio
+
+    monkeypatch.setattr(binary, "log1p", rounded_log_ratio)
+    _, first, second = eos.phase(x, "liquid")
+    g_rt = x * (math.log(x) + first + math.log(10.0)) + (1 - x) * (
+        math.log(1 - x) + second + math.log(10.0)
+    )
+    # Independent 70-digit evaluation with the model's float64 constants.
+    # Sum Peng and Robinson (1976), Eq. (19), analytically before evaluation:
+    # g^R/(RT) = Z - 1 - ln(Z-B) - A ln[(Z+d1 B)/(Z+d2 B)] / [B(d1-d2)].
+    # Add sum x_i ln(x_i P/P0) with P0 = 100 kPa. Absolute error in J/mol.
+    assert R * 270.0 * g_rt == pytest.approx(0.5173313386362383, rel=0, abs=5e-12)
 
 
 def test_binary_component_order_and_no_grad(binary_model, two_phase_state):

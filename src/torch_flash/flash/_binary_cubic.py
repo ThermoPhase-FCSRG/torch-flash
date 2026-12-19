@@ -145,14 +145,18 @@ class _Isotherm:
         partial2 = self.b2 + x * x * self.excess
         d1, d2 = self.cubic.delta1, self.cubic.delta2
         z = _root(a, b, root, d1, d2)
-        # Eq. (19), grouping the terms multiplying b_i and the attraction rows.
+        # Peng and Robinson (1976), Eq. (19). Combine the two attraction
+        # terms before multiplying by the logarithmic factor. Subtracting
+        # them after adding the free-volume term loses precision in dense
+        # liquids, especially when the molar Gibbs energy is near zero.
         attraction = log1p((d1 - d2) * b / (z + d2 * b)) / (b * (d1 - d2))
-        repulsion = (z - 1.0 + attraction * a) / b
         free_volume = log(z - b)
+        ratio1 = partial1 / b
+        ratio2 = partial2 / b
         return (
             z,
-            partial1 * repulsion - free_volume - 2.0 * attraction * row1,
-            partial2 * repulsion - free_volume - 2.0 * attraction * row2,
+            ratio1 * (z - 1.0) - free_volume - attraction * (2.0 * row1 - a * ratio1),
+            ratio2 * (z - 1.0) - free_volume - attraction * (2.0 * row2 - a * ratio2),
         )
 
     def row(self, x: float, phase: tuple[float, float, float]) -> tuple[float, ...]:
