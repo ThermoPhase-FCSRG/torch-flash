@@ -574,6 +574,18 @@ def test_gerg_batched_vapor_root_accepts_a_unique_dense_co2_rich_phase():
     assert batched[1].reciprocal() > density_scale
 
 
+def test_pressure_roots_keep_converged_rows_during_bisection():
+    # The analytic curve q = delta² has a flat endpoint. The root at
+    # 1e-15 needs the full bisection budget on the first grid interval.
+    # Both outer searches must preserve the other row's early solution.
+    target = torch.tensor([[1e-30], [1e-4]], dtype=DTYPE)
+    grid = target.new_tensor([[0.0, 1 / 12]]).expand(2, -1)
+    roots = _density._pressure_roots(torch.square, target, grid, grid.square())
+    expected = target.sqrt().expand(2, 2)
+    torch.testing.assert_close(roots, expected, rtol=1e-13, atol=0)
+    torch.testing.assert_close(roots.square(), target.expand_as(roots), rtol=2e-13, atol=0)
+
+
 def test_outer_density_search_is_local_to_each_row(monkeypatch):
     # At 285 K the interior crossing has lower Gibbs energy. At 295 K
     # only one pressure crossing survives above the two turning points.
@@ -652,6 +664,32 @@ def test_outer_branches_close_to_a_spinodal(factory, temperature, pressure, dens
         torch.testing.assert_close(volume.reciprocal(), expected, rtol=2e-9, atol=0)
         torch.testing.assert_close(model.pressure(t, volume, x), p, rtol=2e-13, atol=0)
         assert model.pressure_and_derivatives(t, volume.reciprocal(), x)[2] > 0
+
+
+def test_vapor_root_disappears_across_the_pressure_maximum(monkeypatch):
+    model = gerg2008(("nitrogen", "carbon_dioxide"))
+    x = torch.tensor([0.07, 0.93], dtype=DTYPE)
+    t = x.new_tensor(230.0)
+    # Locate the vapor spinodal independently of the pressure inversion.
+    densities = x.new_tensor([1992.0, 1992.023703922314, 1993.0])
+    pressures, _, slopes = model.pressure_and_derivatives(t, densities, x)
+    assert slopes[0] > 0 > slopes[2]
+    assert slopes[1].abs() < 1e-8
+    # At 50 µPa below the maximum, the dilute root still exists. At
+    # 50 µPa above, all five refinements run and only the dense root remains.
+    p = pressures[1] + x.new_tensor([-5e-5, 5e-5])
+    assert pressures[0] < p[0] < pressures[1] < p[1]
+    native = model.molar_volume(t, p, x, "vapor")
+    monkeypatch.setattr(_helmholtz_cpu, "Kernel", None)
+    fallback = model.molar_volume(t, p, x, "vapor")
+    for volume in (native, fallback):
+        rho = volume.reciprocal()
+        # The dilute root is ill-conditioned. Its bracket, positive slope
+        # and pressure residual distinguish it from the descending crossing.
+        assert densities[0] < rho[0] < densities[1]
+        torch.testing.assert_close(rho[1], x.new_tensor(24763.145213004), rtol=2e-12, atol=0)
+        assert (model.pressure_and_derivatives(t, rho, x)[2] > 0).all()
+        torch.testing.assert_close(model.pressure(t, volume, x), p, rtol=2e-13, atol=0)
 
 
 def test_density_series_match_autodiff():
@@ -760,3 +798,15 @@ def test_density_tangent_on_first_use_inside_transform():
     slope = model.pressure_and_derivatives(t, expected, x)[2]
     torch.testing.assert_close(rho, expected, rtol=2e-12, atol=0)
     torch.testing.assert_close(tangent, slope.reciprocal(), rtol=2e-12, atol=0)
+
+    if hasattr(_helmholtz_cpu.Kernel, "outer_volumes"):
+        # The discrete native search supplies only a primal seed. The
+        # implicit pressure equation supplies the entire tangent above.
+        def seed_density(pressure):
+            states = torch.stack((t, pressure, *x)).unsqueeze(0)
+            volume = _helmholtz_cpu._VolumeSearch.apply(states, model, "stable")
+            return volume[0].reciprocal()
+
+        seed, seed_tangent = torch.func.jvp(seed_density, (p,), (torch.ones_like(p),))
+        torch.testing.assert_close(seed, expected, rtol=2e-12, atol=0)
+        assert seed_tangent == 0
