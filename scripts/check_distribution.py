@@ -122,6 +122,7 @@ def audit_distribution(path: Path, *, release: bool = False) -> tuple[str, ...]:
         _relative_member(name, source_distribution=source_distribution) for name in names
     )
 
+    extension = ".pyd" if path.name.endswith("win_amd64.whl") else ".so"
     modules: set[str] = set()
     for name, relative in zip(names, relatives, strict=True):
         if FORBIDDEN_DIRECTORIES.intersection(relative.parts):
@@ -139,6 +140,7 @@ def audit_distribution(path: Path, *, release: bool = False) -> tuple[str, ...]:
             if (
                 source_distribution
                 or suffix not in {".so", ".pyd"}
+                or (release and suffix != extension)
                 or module not in PORTABLE_MODULES | {BRIDGE}
                 or module in modules
             ):
@@ -155,9 +157,8 @@ def audit_distribution(path: Path, *, release: bool = False) -> tuple[str, ...]:
                 violations.append(f"{path}: missing portable extension {missing}")
         if (BRIDGE in modules) != (GUARD in relatives):
             violations.append(f"{path}: incomplete LibTorch extension and ABI guard")
-        needs_bridge = LINUX in path.name or "macosx_" in path.name
-        if release and (BRIDGE in modules) != needs_bridge:
-            violations.append(f"{path}: unexpected or missing LibTorch bridge for this platform")
+        if release and BRIDGE not in modules:
+            violations.append(f"{path}: missing LibTorch bridge")
 
     package_prefix = (
         PurePosixPath("src/torch_flash") if source_distribution else PurePosixPath("torch_flash")

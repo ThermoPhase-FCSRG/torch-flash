@@ -4,6 +4,14 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+    paths:
+      - ".github/workflows/publish-pypi.yml"
+      - "pyproject.toml"
+      - "scripts/check_distribution.py"
+      - "scripts/check_installed_wheel.py"
+      - "src/native/**"
+      - "src/torch_flash/eos/_helmholtz_cpu.py"
   workflow_dispatch:
 
 permissions:
@@ -85,22 +93,19 @@ jobs:
           CIBW_ARCHS_MACOS: arm64
           CIBW_ARCHS_WINDOWS: AMD64
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
-          # Windows uses an isolated build with only the portable modules.
-          CIBW_ENVIRONMENT: "TORCH_FLASH_BUILD_NATIVE=1"
-          CIBW_ENVIRONMENT_LINUX: "TORCH_FLASH_BUILD_NATIVE=1 TORCH_FLASH_REQUIRE_BRIDGE=1"
+          CIBW_ENVIRONMENT: "TORCH_FLASH_BUILD_NATIVE=1 TORCH_FLASH_REQUIRE_BRIDGE=1"
           CIBW_ENVIRONMENT_MACOS: >-
             TORCH_FLASH_BUILD_NATIVE=1 TORCH_FLASH_REQUIRE_BRIDGE=1 MACOSX_DEPLOYMENT_TARGET=14.0
           # Linked builds need PyTorch headers in the backend environment.
-          CIBW_BUILD_FRONTEND_LINUX: "pip; args: --no-build-isolation"
-          CIBW_BUILD_FRONTEND_MACOS: "pip; args: --no-build-isolation"
+          CIBW_BUILD_FRONTEND: "pip; args: --no-build-isolation"
           CIBW_BEFORE_BUILD_LINUX: >-
             python -c "import subprocess, sys, tomllib;
             deps = tomllib.load(open('{package}/pyproject.toml', 'rb'))['build-system']['requires'];
             subprocess.check_call([sys.executable, '-m', 'pip', 'install', *deps])" &&
             python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.12.1+cpu
-          CIBW_BEFORE_BUILD_MACOS: >-
+          CIBW_BEFORE_BUILD: >-
             python -c "import subprocess, sys, tomllib;
-            deps = tomllib.load(open('{package}/pyproject.toml', 'rb'))['build-system']['requires'];
+            deps = tomllib.load(open(r'{package}/pyproject.toml', 'rb'))['build-system']['requires'];
             subprocess.check_call([sys.executable, '-m', 'pip', 'install', *deps, 'torch==2.12.1'])"
           CIBW_REPAIR_WHEEL_COMMAND_LINUX: >-
             auditwheel repair --plat manylinux_2_28_x86_64
@@ -115,9 +120,8 @@ jobs:
             -w {dest_dir} -v {wheel}
           CIBW_BEFORE_TEST_LINUX: >-
             python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.12.1+cpu
-          CIBW_BEFORE_TEST_MACOS: python -m pip install torch==2.12.1
+          CIBW_BEFORE_TEST: python -m pip install torch==2.12.1
           CIBW_TEST_COMMAND: 'python "{project}/scripts/check_installed_wheel.py" --require-bridge'
-          CIBW_TEST_COMMAND_WINDOWS: 'python "{project}/scripts/check_installed_wheel.py"'
         run: |
           python -m pip install cibuildwheel==3.3.1
           python -m tarfile -e dist/*.tar.gz source --filter data
@@ -158,7 +162,7 @@ jobs:
     name: Publish to PyPI
     needs: audit
     runs-on: ubuntu-latest
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       id-token: write
       contents: read

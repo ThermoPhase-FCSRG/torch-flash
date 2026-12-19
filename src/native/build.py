@@ -24,9 +24,14 @@ def _helmholtz_options():
     from torch.utils.cpp_extension import include_paths, library_paths
 
     abi = str(int(torch._C._GLIBCXX_USE_CXX11_ABI))
+    # Conda splits torch_python from the LibTorch import libraries. Windows
+    # places the latter in Library/lib, while pip keeps them under torch/lib.
+    prefix = Path(sys.prefix)
+    if sys.platform == "win32":
+        prefix /= "Library"
     return dict(
         include_dirs=include_paths(),
-        library_dirs=[*library_paths(), str(Path(sys.prefix) / "lib")],
+        library_dirs=[*library_paths(), str(prefix / "lib")],
         libraries=["torch_python", "torch_cpu", "c10"],
         define_macros=[
             ("TORCH_FLASH_AUTOGRAD", f'"{torch.__version__}"'),
@@ -38,6 +43,12 @@ def _helmholtz_options():
 
 def main() -> None:
     """Run only the extension compiler, with no separate package metadata."""
+    # The LibTorch templates can exceed the COFF section limit on MSVC.
+    flags = (
+        ["/fp:strict", "/bigobj", "/Zc:__cplusplus"]
+        if sys.platform == "win32"
+        else ["-ffp-contract=off"]
+    )
     extensions = [
         Pybind11Extension(
             f"_torch_flash_{kernel}_v1",
@@ -47,7 +58,7 @@ def main() -> None:
             if kernel == "helmholtz"
             else ["rachford_rice.hpp"],
             **(dict(include_dirs=[str(eigen)]) if kernel == "cubic" else _helmholtz_options()),
-            extra_compile_args=["/fp:strict"] if sys.platform == "win32" else ["-ffp-contract=off"],
+            extra_compile_args=flags.copy(),
         )
         for kernel in kernels
     ]

@@ -68,12 +68,15 @@ jobs:
           git -C "$contest" checkout --detach FETCH_HEAD
           echo "TORCH_FLASH_WHITSON_DATA=${contest}" >> "$GITHUB_ENV"
 
-      - name: Exercise the linked LibTorch bridge on Linux
-        if: runner.os == 'Linux'
+      - name: Exercise the linked LibTorch bridge
         shell: bash
         run: |
           pixi run -e "${{ matrix.environment }}" build-native
-          pixi run -e "${{ matrix.environment }}" python -c "import torch, _torch_flash_helmholtz_v1 as h, _torch_flash_cubic_v1; assert hasattr(h.Kernel, 'tracked') and hasattr(h.Kernel, 'hessian') and hasattr(h.Kernel, 'density_hvp')"
+          pixi run -e "${{ matrix.environment }}" python -c "
+          import torch, _torch_flash_helmholtz_v1 as h, _torch_flash_cubic_v1
+          from torch_flash.eos import _helmholtz_cpu
+          assert _helmholtz_cpu.Kernel is h.Kernel
+          assert all(hasattr(h.Kernel, method) for method in ('tracked', 'hessian', 'density_hvp', 'operators', 'batch_energy'))"
 
       - name: Run tests with coverage
         run: pixi run -e "${{ matrix.environment }}" test-parallel --coverage

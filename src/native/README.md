@@ -62,10 +62,13 @@ matching wheel requires no compiler or extra package.
 | --- | --- | --- | --- |
 | 3.11–3.13 | Linux x86-64 (manylinux 2.28) | Cubic and Helmholtz | Yes |
 | 3.11–3.13 | macOS arm64 | Cubic and Helmholtz | Yes |
-| 3.11–3.13 | Windows x64 | Cubic and Helmholtz | No |
+| 3.11–3.13 | Windows x64 | Cubic and Helmholtz | Yes |
 
-On Windows, or if a bridge does not match the installed PyTorch build,
+Release wheels include both the portable modules and the LibTorch bridge.
+The loader selects the bridge automatically when the PyTorch version
+(including its build suffix) and C++ ABI match. With a different build,
 the portable Helmholtz kernel supplies the derivatives to Python autograd.
+The wheel relies on the shared libraries in the user's PyTorch installation.
 
 ## Building from source
 

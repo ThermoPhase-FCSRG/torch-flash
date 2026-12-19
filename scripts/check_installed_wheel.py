@@ -1,10 +1,14 @@
 """Verify the installed extensions in editable builds and release wheels."""
 
 import argparse
+import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib.machinery import ExtensionFileLoader
 from importlib.metadata import version
+from statistics import median
+from timeit import repeat
 from unittest.mock import patch
 
 import torch
@@ -45,6 +49,36 @@ def _check_material_balance() -> None:
     assert abs(vapor - 0.2) < 1e-15 and abs(liquid - 0.8) < 1e-15
 
 
+def _check_helmholtz(label, eos, feed, linked):
+    """Check the active autograd nodes and compare with the portable kernel."""
+    t = feed.new_tensor(320.0, requires_grad=True)
+    density = feed.new_tensor(1000.0)
+
+    def derivatives():
+        alpha = eos.alpha_residual(t, density, feed)
+        (slope,) = torch.autograd.grad(alpha, t, create_graph=True)
+        (curvature,) = torch.autograd.grad(slope, t)
+        return alpha, slope, curvature
+
+    result = derivatives()
+    expected = eos.alpha_residual_hessian(t.detach(), density, feed)[0, 0]
+    torch.testing.assert_close(result[2], expected, rtol=5e-12, atol=1e-18)
+    if linked:
+        assert "ScalarPullback" in result[0].grad_fn.name()
+        assert "HessianPullback" in result[1].grad_fn.name()
+        # Diagnostic only. Time a fresh graph per call, without a timing gate.
+        native_time = median(repeat(derivatives, number=100, repeat=7))
+        with patch.object(_helmholtz_cpu, "Kernel", portable.Kernel):
+            reference = derivatives()
+            torch.testing.assert_close(result, reference, rtol=5e-12, atol=1e-18)
+            portable_time = median(repeat(derivatives, number=100, repeat=7))
+        print(
+            f"{label} residual alpha and first two temperature derivatives, "
+            f"median of 7 x 100 calls, us/call: "
+            f"linked={native_time * 1e4:.2f}, portable={portable_time * 1e4:.2f}"
+        )
+
+
 def main() -> None:
     """Require native imports and the expected dispatch, including reverse AD."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -74,14 +108,28 @@ def main() -> None:
     assert split.diagnostics["solver"] == "multicomponent-pr78"
     assert split.nphases == 2 and split.converged and split.residual_norm <= 1e-8
 
-    eos = tf.gerg2008(names)
-    t = feed.new_tensor(320.0, requires_grad=True)
-    density = feed.new_tensor(1000.0)
-    alpha = eos.alpha_residual(t, density, feed)
-    (slope,) = torch.autograd.grad(alpha, t, create_graph=True)
-    (curvature,) = torch.autograd.grad(slope, t)
-    expected = eos.alpha_residual_hessian(t.detach(), density, feed)[0, 0]
-    torch.testing.assert_close(curvature, expected, rtol=5e-12, atol=1e-18)
+    _check_helmholtz("GERG-2008", tf.gerg2008(names), feed, args.require_bridge)
+    _check_helmholtz(
+        "EOS-CG-2021",
+        tf.eoscg2021(("carbon_dioxide", "hydrogen", "water")),
+        feed.new_tensor([0.8, 0.15, 0.05]),
+        args.require_bridge,
+    )
+    if args.require_bridge:
+        # Exercise the installed guard before any of our modules have loaded.
+        # A different PyTorch build must leave the portable kernel usable.
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                "import torch; torch.__version__ = '0.0.0+other'; "
+                "from torch_flash.eos import _helmholtz_cpu; "
+                "from _torch_flash_portable_v1 import _torch_flash_helmholtz_v1 as p; "
+                "assert _helmholtz_cpu.Kernel is p.Kernel",
+            ],
+            check=True,
+        )
     print(f"Verified torch-flash {tf.__version__} on torch {torch.__version__}")
 
 
