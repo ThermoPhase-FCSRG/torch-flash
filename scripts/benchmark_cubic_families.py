@@ -115,7 +115,7 @@ def main():
             for field, value in row.items():
                 if (
                     field not in ("issues", "grad_beta")
-                    and isinstance(value, (float, list))
+                    and isinstance(value, float | list)
                     and not np.isfinite(value).all()
                 ):
                     row["issues"].append(f"nonfinite {field}")

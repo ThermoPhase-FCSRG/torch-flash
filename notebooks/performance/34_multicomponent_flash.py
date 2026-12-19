@@ -62,13 +62,23 @@ mixtures = grid["inputs"]["mixtures"]
 for report in (wheel, compiled, plain, general):
     assert report["inputs"]["mixtures"] == mixtures
 assert grid["inputs"]["compiled"] and not plain["inputs"]["compiled"]
-assert grid["inputs"]["external_stability"] and not wheel["inputs"]["external_stability"]
+assert (
+    grid["inputs"]["external_stability"] and not wheel["inputs"]["external_stability"]
+)
 print("Timing environment", grid["versions"])
 print("High-precision arithmetic with mpmath", oracle["mpmath"])
 print("Analysis environment", torch.__version__, np.__version__, pd.__version__)
 species = mixtures[-1]
-display(pd.DataFrame({k: species[k] for k in ("components", "Tc_K", "Pc_Pa", "acentric_factor")}))
-display(pd.DataFrame(species["kij"], columns=species["components"], index=species["components"]))
+display(
+    pd.DataFrame(
+        {k: species[k] for k in ("components", "Tc_K", "Pc_Pa", "acentric_factor")}
+    )
+)
+display(
+    pd.DataFrame(
+        species["kij"], columns=species["components"], index=species["components"]
+    )
+)
 
 # %% [markdown]
 # ## From stability to a differentiable split
@@ -116,17 +126,28 @@ result = tf.two_phase_flash(model, state, check_stability=True, raise_on_failure
 assert minimum.converged and not minimum.stable and not tf.is_stable_tp(model, state)
 assert result.converged and result.nphases == 2 and result.residual_norm <= 1e-12
 beta = result.phase_fractions[1]
-dt, dp, dn, dk = torch.autograd.grad(beta, (temperature, pressure, amounts, model.mixing.raw_kij))
+dt, dp, dn, dk = torch.autograd.grad(
+    beta, (temperature, pressure, amounts, model.mixing.raw_kij)
+)
 archived = next(
     r
     for r in grid["checks"]
-    if r["ncomponents"] == 5 and r["T_K"] == 235 and r["P_Pa"] == 1e6 and r["feed"] == "equimolar"
+    if r["ncomponents"] == 5
+    and r["T_K"] == 235
+    and r["P_Pa"] == 1e6
+    and r["feed"] == "equimolar"
 )
 np.testing.assert_allclose(beta.item(), archived["beta_vapor"], rtol=0, atol=1e-12)
-np.testing.assert_allclose(minimum.minimum_tpd.item(), archived["minimum_tpd"], rtol=0, atol=1e-12)
-np.testing.assert_allclose([dt.item(), dp.item()], archived["grad_beta"][:2], rtol=1e-9, atol=0)
+np.testing.assert_allclose(
+    minimum.minimum_tpd.item(), archived["minimum_tpd"], rtol=0, atol=1e-12
+)
+np.testing.assert_allclose(
+    [dt.item(), dp.item()], archived["grad_beta"][:2], rtol=1e-9, atol=0
+)
 np.testing.assert_allclose(dn.tolist(), archived["grad_beta"][2], rtol=1e-9, atol=1e-12)
-print(f"Minimum TPD = {minimum.minimum_tpd.item():.8f}, vapor fraction = {beta.item():.8f}")
+print(
+    f"Minimum TPD = {minimum.minimum_tpd.item():.8f}, vapor fraction = {beta.item():.8f}"
+)
 print(f"d(beta)/dT = {dt.item():.6g} / K, d(beta)/dP = {dp.item():.6g} / Pa")
 print(f"d(beta)/dk12 = {(dk[0, 1] + dk[1, 0]).item():.6g}")
 
@@ -178,7 +199,9 @@ for key, row in splits.iterrows():
     for field in ("thermopack_x", "thermopack_y", "thermopack_beta_vapor"):
         reference_gap.append(np.max(np.abs(np.subtract(row[field], other[field]))))
 display(states.groupby(["ncomponents", "nphases"]).size().unstack(fill_value=0))
-print(f"Largest fraction difference between reference builds = {max(reference_gap):.3g}")
+print(
+    f"Largest fraction difference between reference builds = {max(reference_gap):.3g}"
+)
 metrics = [
     "max_fraction_abs_error",
     "max_composition_abs_error",
@@ -189,7 +212,10 @@ metrics = [
 ]
 display(
     pd.DataFrame(
-        {"Source comparison": states[metrics].max(), "Wheel comparison": original[metrics].max()}
+        {
+            "Source comparison": states[metrics].max(),
+            "Wheel comparison": original[metrics].max(),
+        }
     )
 )
 
@@ -200,8 +226,16 @@ display(
 # pressures without interpolating the phase boundaries.
 
 # %%
-palette = {235: "#244D81", 270: "#008080", 300: "#B15409", 335: "#963C72", 370: "#6247A8"}
-fig, axes = plt.subplots(3, 2, sharex=True, sharey=True, figsize=(10, 7.5), layout="constrained")
+palette = {
+    235: "#244D81",
+    270: "#008080",
+    300: "#B15409",
+    335: "#963C72",
+    370: "#6247A8",
+}
+fig, axes = plt.subplots(
+    3, 2, sharex=True, sharey=True, figsize=(10, 7.5), layout="constrained"
+)
 for i, n in enumerate((3, 5, 8)):
     for j, feed in enumerate(("equimolar", "methane-rich")):
         ax = axes[i, j]
@@ -221,12 +255,23 @@ for i, n in enumerate((3, 5, 8)):
         ax.set_xticks([0.5, 1, 3, 5, 8, 14], ["0.5", "1", "3", "5", "8", "14"])
         ax.set_xlim(0.4, 17)
         ax.grid(alpha=0.2)
-handles = [Line2D([], [], color=c, marker="o", ls="", label=f"{t} K") for t, c in palette.items()]
+handles = [
+    Line2D([], [], color=c, marker="o", ls="", label=f"{t} K")
+    for t, c in palette.items()
+]
 handles += [
-    Line2D([], [], color="0.25", marker="o", ls="", mfc="none", ms=9, label="ThermoPack"),
+    Line2D(
+        [], [], color="0.25", marker="o", ls="", mfc="none", ms=9, label="ThermoPack"
+    ),
     Line2D([], [], color="0.25", marker="o", ls="", ms=4, label="torch-flash"),
 ]
-fig.legend(handles=handles, loc="outside upper center", frameon=False, ncols=7, columnspacing=1.2)
+fig.legend(
+    handles=handles,
+    loc="outside upper center",
+    frameon=False,
+    ncols=7,
+    columnspacing=1.2,
+)
 fig.supxlabel("Pressure (MPa)")
 fig.supylabel("Vapor mole fraction")
 plt.show()
@@ -264,9 +309,13 @@ display(
         ]
     ]
 )
-display(independent[["beta_vapor", "max_abs_error", "thermopack_max_abs_error", "residual"]])
+display(
+    independent[["beta_vapor", "max_abs_error", "thermopack_max_abs_error", "residual"]]
+)
 print(f"Max. fraction error for torch-flash = {independent.max_abs_error.max():.3g}")
-print(f"Max. fraction error for ThermoPack = {independent.thermopack_max_abs_error.max():.3g}")
+print(
+    f"Max. fraction error for ThermoPack = {independent.thermopack_max_abs_error.max():.3g}"
+)
 
 # %% [markdown]
 # ## Derivative checks across the grid
@@ -287,7 +336,10 @@ for _, row in splits.iterrows():
     np.testing.assert_allclose(np.dot(row.z, dn), 0, atol=1e-11, rtol=0)
     count += scaled.size
 print(f"{count} derivatives at {len(splits)} two-phase states")
-display(splits.groupby("ncomponents").max_scaled_gradient_difference.agg(["median", "max"]))
+display(
+    splits.groupby("ncomponents").max_scaled_gradient_difference.agg(["median", "max"])
+)
+
 
 # %% [markdown]
 # ## First calls and warmed timings
@@ -308,7 +360,6 @@ display(splits.groupby("ncomponents").max_scaled_gradient_difference.agg(["media
 # We keep the failed search in the data and omit it from comparisons of
 # converged minima. The first flash in each run uses the ternary mixture
 # at 235 K and 1 MPa.
-
 
 # %%
 def timings(report):
@@ -340,13 +391,18 @@ for report in (plain, compiled):
     current = checks(report)
     assert current.tpd_converged.all()
     np.testing.assert_allclose(
-        current.minimum_tpd[eligible], control_checks.minimum_tpd[eligible], rtol=0, atol=1e-10
+        current.minimum_tpd[eligible],
+        control_checks.minimum_tpd[eligible],
+        rtol=0,
+        atol=1e-10,
     )
     assert (current.nphases == control_checks.nphases).all()
 
 protocol = []
 for label, report in zip(
-    ("General", "Default", "Numba", "Grid"), (general, plain, compiled, grid), strict=True
+    ("General", "Default", "Numba", "Grid"),
+    (general, plain, compiled, grid),
+    strict=True,
 ):
     flash_call = next(
         r
@@ -365,13 +421,22 @@ for label, report in zip(
 display(
     pd.DataFrame(
         protocol,
-        columns=["Run", "Samples", "Calls per sample", "First flash (ms)", "Warm flash (ms)"],
+        columns=[
+            "Run",
+            "Samples",
+            "Calls per sample",
+            "First flash (ms)",
+            "Warm flash (ms)",
+        ],
     )
 )
 print("The Numba run began with an empty cache. The grid reused it.")
 print(
     "First reverse pass in the compiled run (ms)",
-    round(operation(compiled_times, "backward (beta)", metric="first_us").iloc[0] / 1000, 2),
+    round(
+        operation(compiled_times, "backward (beta)", metric="first_us").iloc[0] / 1000,
+        2,
+    ),
 )
 
 
@@ -448,13 +513,20 @@ for ax, label in zip(axes, ratios.columns, strict=True):
     for size, color in zip((3, 5, 8), ("#244D81", "#008080", "#B15409"), strict=True):
         values = np.sort(ratios.xs(size, level="ncomponents")[label])
         cdf = 100 * np.arange(1, len(values) + 1) / len(values)
-        ax.step(values, cdf, where="post", lw=2, color=color, label=f"{size} components")
+        ax.step(
+            values, cdf, where="post", lw=2, color=color, label=f"{size} components"
+        )
     ax.axvline(10, linestyle="--", color="0.4", lw=1.2)
     ax.set(title=label, ylim=(0, 103), xlim=(0, max(11, 1.05 * ratios[label].max())))
     ax.grid(axis="y", alpha=0.2)
 axes[0].set_ylabel("Cumulative share of states (%)")
 fig.supxlabel("Median time ratio (torch-flash / ThermoPack)")
-fig.legend(*axes[0].get_legend_handles_labels(), loc="outside upper center", ncols=3, frameon=False)
+fig.legend(
+    *axes[0].get_legend_handles_labels(),
+    loc="outside upper center",
+    ncols=3,
+    frameon=False,
+)
 plt.show()
 
 # %% [markdown]

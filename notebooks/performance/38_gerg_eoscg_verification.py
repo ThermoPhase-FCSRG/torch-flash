@@ -34,7 +34,9 @@ from IPython.display import display
 
 import torch_flash as tf
 
-root = next(p for p in (Path.cwd(), *Path.cwd().parents) if (p / "src/torch_flash").is_dir())
+root = next(
+    p for p in (Path.cwd(), *Path.cwd().parents) if (p / "src/torch_flash").is_dir()
+)
 data = root / "notebooks/performance/results/adjoints"
 cfg = tf.configure(device="cpu", dtype=torch.float64, num_threads=1)
 
@@ -51,9 +53,14 @@ errors = pd.DataFrame([row["max_abs_error"] for row in records])
 display(errors.max().to_frame("Maximum absolute difference"))
 for row in records:
     assert row["teqp"]["pressure_and_derivatives"][2] > 0
-    assert max(abs(row["relative_pressure_closure"]), abs(row["relative_density_error"])) < 1e-10
+    assert (
+        max(abs(row["relative_pressure_closure"]), abs(row["relative_density_error"]))
+        < 1e-10
+    )
     for name, value in row["teqp"].items():
-        np.testing.assert_allclose(row["torch_flash"][name], value, rtol=2e-12, atol=5e-14)
+        np.testing.assert_allclose(
+            row["torch_flash"][name], value, rtol=2e-12, atol=5e-14
+        )
 example = records[20]
 model = tf.gerg2008(tuple(example["components"]))
 pressure = model.pressure(
@@ -61,7 +68,9 @@ pressure = model.pressure(
     cfg.tensor(1 / example["rho_mol_m3"]),
     cfg.tensor(example["composition"]),
 )
-torch.testing.assert_close(pressure, cfg.tensor(example["teqp"]["pressure"]), rtol=2e-14, atol=1e-7)
+torch.testing.assert_close(
+    pressure, cfg.tensor(example["teqp"]["pressure"]), rtol=2e-14, atol=1e-7
+)
 
 # %%
 points = pd.DataFrame(
@@ -83,7 +92,9 @@ for ax, (fraction, part) in zip(axes, points.groupby("methane"), strict=True):
     ax.set(title=f"{fraction:.0%} methane", xlabel="Molar density (kmol/m³)")
 axes[0].set_ylabel("Pressure (MPa)")
 axes[0].legend(frameon=False, loc="upper left", fontsize=9)
-fig.suptitle("Pressure along the five-state paths • lines for torch-flash, crosses for teqp")
+fig.suptitle(
+    "Pressure along the five-state paths • lines for torch-flash, crosses for teqp"
+)
 plt.show()
 
 # %% [markdown]
@@ -117,10 +128,16 @@ titles = {
     "pressure_and_derivatives": "Pressure and derivatives",
     "log_phi": "Log fugacity coefficients",
 }
-fig, axes = plt.subplots(2, 2, sharex=True, sharey=True, figsize=(9, 5.5), layout="constrained")
+fig, axes = plt.subplots(
+    2, 2, sharex=True, sharey=True, figsize=(9, 5.5), layout="constrained"
+)
 for ax, (name, label) in zip(axes.flat, titles.items(), strict=True):
-    for i, (_, part) in enumerate(ratios[ratios.operation == name].groupby("ncomponents")):
-        ax.scatter(i + np.linspace(-0.21, 0.21, len(part)), part.ratio, color="#146886", s=16)
+    for i, (_, part) in enumerate(
+        ratios[ratios.operation == name].groupby("ncomponents")
+    ):
+        ax.scatter(
+            i + np.linspace(-0.21, 0.21, len(part)), part.ratio, color="#146886", s=16
+        )
         ax.hlines(part.ratio.median(), i - 0.27, i + 0.27, color="#142f43", lw=2.3)
     ax.axhline(10, ls=":", lw=1.6, color="#bd5120")
     ax.set(title=label, yscale="log", xticks=range(5), xticklabels=[2, 3, 5, 8, 21])
@@ -182,7 +199,9 @@ display(pd.DataFrame(results).set_index("pair"))
 cost = pd.DataFrame(local["timings"])
 cost["pair"] = cost.case.map({0: "CO₂ + H₂", 1: "N₂ + CO₂"})
 display(cost.set_index(["pair", "operation", "library"])[metrics].round(2))
-pairs = cost[cost.paired].pivot(index=["pair", "operation"], columns="library", values="median_us")
+pairs = cost[cost.paired].pivot(
+    index=["pair", "operation"], columns="library", values="median_us"
+)
 pairs["ratio"] = pairs["torch-flash"] / pairs["teqp"]
 display(pairs.round(2))
 display(pd.DataFrame(local["checks"][0]["liquid_roots"]).T)
@@ -242,10 +261,19 @@ for field in ("rho_mol_m3", "cv", "dp_drho", "g_res_rt"):
 assert (roots.selected == ((roots.cv > 0) & (roots.dp_drho > 0))).all()
 selected = roots[roots.selected]
 assert selected.P_MPa.tolist() == [4, 15]
-display(roots[["P_MPa", "rho_mol_m3", "g_res_rt", "dp_drho", "cv", "teqp_cv", "selected"]])
+display(
+    roots[["P_MPa", "rho_mol_m3", "g_res_rt", "dp_drho", "cv", "teqp_cv", "selected"]]
+)
 display(
     roots[roots.cv < -1e6][
-        ["P_MPa", "cv_ideal", "cv_pure_co2", "cv_pure_water", "cv_departure", "cv_gaussian_co2"]
+        [
+            "P_MPa",
+            "cv_ideal",
+            "cv_pure_co2",
+            "cv_pure_water",
+            "cv_departure",
+            "cv_gaussian_co2",
+        ]
     ]
 )
 cg = tf.eoscg2021(tuple(audit["components"]))
@@ -271,7 +299,12 @@ for ax, (pressure, part) in zip(axes, roots.groupby("P_MPa"), strict=True):
         label="torch-flash",
     )
     ax.scatter(
-        part.teqp_rho_mol_m3 / 1e3, part.teqp_cv, marker="+", s=64, color="#ba4718", label="teqp"
+        part.teqp_rho_mol_m3 / 1e3,
+        part.teqp_cv,
+        marker="+",
+        s=64,
+        color="#ba4718",
+        label="teqp",
     )
     pick = part[part.selected].iloc[0]
     ax.annotate(
@@ -317,7 +350,9 @@ prior, current = (read(tag + "_roots")["rows"] for tag in ("before", "after"))
 assert len(prior) == len(current) == 160
 changed = []
 for a, b in zip(prior, current, strict=True):
-    assert all(a[k] == b[k] for k in ("components", "composition", "family", "T_K", "P_MPa"))
+    assert all(
+        a[k] == b[k] for k in ("components", "composition", "family", "T_K", "P_MPa")
+    )
     assert b["converged"] and abs(b["relative_pressure_error"]) < 1e-8
     assert min(b["cv"], b["dp_drho"]) > 0
     if a["volume"] != b["volume"]:
@@ -331,7 +366,12 @@ for family in ("GERG", "EOSCG"):
         assert new["config"]["checked"]
         for a, b in zip(old["rows"], new["rows"], strict=True):
             name = b["operation"]
-            if name not in ("stable", "dV_dP", "two_phase_flash", "tangent_plane_stability"):
+            if name not in (
+                "stable",
+                "dV_dP",
+                "two_phase_flash",
+                "tangent_plane_stability",
+            ):
                 continue
             assert a["operation"] == name
             q1, median, q3 = np.percentile(b["samples_ms"], [25, 50, 75])

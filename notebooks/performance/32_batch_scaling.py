@@ -60,7 +60,9 @@ versions = set()
 for path in sorted((directory / "results").glob("*[0-9].json")):
     run = json.loads(path.read_text())
     config = run["config"]
-    versions.add((config["python"], config["torch"], config["torch_flash"], config["chemicals"]))
+    versions.add(
+        (config["python"], config["torch"], config["torch_flash"], config["chemicals"])
+    )
     assert config["full"] and config["repeats"] == 7 and config["dtype"] == "float64"
     for row in run["rows"]:
         q1, median, q3 = np.percentile(row["samples_ms"], [25, 50, 75])
@@ -85,7 +87,14 @@ measurements["MiB"] = measurements.peak_bytes / 2**20
 current = measurements.query("revision == 'new' and components == 2").copy()
 operations = ["pressure", "pressure gradient", "liquid volume", "known split"]
 colors = {"CPU": "#175984", "GPU": "#bd4c17"}
-assert sorted(current.query("device == 'CPU'")["count"].unique()) == [1, 2, 4, 8, 16, 32]
+assert sorted(current.query("device == 'CPU'")["count"].unique()) == [
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+]
 assert sorted(current.query("device == 'GPU'")["count"].unique()) == [1, 2]
 
 # %% [markdown]
@@ -118,7 +127,7 @@ assert measurements.relative.max() <= 1e-11
 assert measurements.balance.max() <= 1e-12
 assert measurements.log_fugacity.max() <= 1e-8
 print(
-    f"Maximum relative pressure, derivative or pressure closure error: {measurements.relative.max():.2e}"
+    f"Max relative error in pressure, slopes or closure = {measurements.relative.max():.2e}"
 )
 print(f"Maximum mole balance or normalization error: {measurements.balance.max():.2e}")
 print(f"Maximum absolute log-fugacity mismatch: {measurements.log_fugacity.max():.2e}")
@@ -183,7 +192,9 @@ for column, operation in enumerate(operations):
     for device, group in single[single.operation == operation].groupby("device"):
         color = colors[device]
         x = group.states.to_numpy()
-        axes[0, column].plot(x, group.throughput, "o-", ms=4, lw=2, color=color, label=device)
+        axes[0, column].plot(
+            x, group.throughput, "o-", ms=4, lw=2, color=color, label=device
+        )
         axes[0, column].fill_between(
             x,
             1000 * x / group.q3.to_numpy(),
@@ -212,7 +223,9 @@ plt.show()
 
 # %%
 # Compare the revisions at the same batch size within each device.
-large = measurements.query("count == 1 and strong").set_index(["device", "operation", "revision"])
+large = measurements.query("count == 1 and strong").set_index(
+    ["device", "operation", "revision"]
+)
 metrics = large[["ms", "MiB"]].unstack("revision")
 display(
     pd.DataFrame(
@@ -267,7 +280,9 @@ for protocol in ("strong", "weak"):
     reference = trial[trial["count"] == 1].set_index(keys)["ms"]
     trial = trial.join(reference.rename("t1"), on=keys)
     trial["ratio"] = trial.t1 / trial.ms
-    trial["efficiency"] = trial.ratio / trial["count"] if protocol == "strong" else trial.ratio
+    trial["efficiency"] = (
+        trial.ratio / trial["count"] if protocol == "strong" else trial.ratio
+    )
     trial["protocol"] = protocol
     series.append(trial)
 scaling = pd.concat(series).sort_values("count")
@@ -304,7 +319,10 @@ for device in ("CPU", "GPU"):
     print(f"{device} efficiencies, percent")
     display(
         (
-            100 * view.pivot(index=["protocol", "operation"], columns="count", values="efficiency")
+            100
+            * view.pivot(
+                index=["protocol", "operation"], columns="count", values="efficiency"
+            )
         ).round(1)
     )
 gpu = scaling.query("device == 'GPU' and count == 2")
@@ -350,9 +368,9 @@ display(
 # experimental interpretation is implied.
 
 # %%
-sweep = measurements.query("count == 1 and states == 4096 and operation == 'pressure'").sort_values(
-    "components"
-)
+sweep = measurements.query(
+    "count == 1 and states == 4096 and operation == 'pressure'"
+).sort_values("components")
 fig, axes = plt.subplots(1, 2, figsize=(10.2, 4.0), layout="constrained")
 for (revision, device), rows in sweep.groupby(["revision", "device"]):
     label = device + (" baseline" if revision == "base" else " revised")
@@ -381,16 +399,20 @@ plt.show()
 
 # %%
 for device in colors:
-    end = sweep[(sweep.device == device) & (sweep.components == 32)].set_index("revision")
+    end = sweep[(sweep.device == device) & (sweep.components == 32)].set_index(
+        "revision"
+    )
     print(
-        f"{device}, 32 components: {end.ms.base / end.ms.new:.2f}× speedup, "
+        f"{device}, 32 components: {end.ms.base / end.ms.new:.2f}x speedup, "
         f"{end.MiB.base:.2f} to {end.MiB.new:.2f} MiB peak tensor storage."
     )
     strong = scaling[(scaling.device == device) & (scaling.protocol == "strong")]
     for operation in operations:
         group = strong[strong.operation == operation]
         top = group.iloc[group.ratio.argmax()]
-        print(f"  {operation}: best measured strong speedup {top.ratio:.2f}× at {top['count']}.")
+        print(
+            f"  {operation}: best measured strong speedup {top.ratio:.2f}x at {top['count']}."
+        )
 
 # %% [markdown]
 # ## Where parallelism helped

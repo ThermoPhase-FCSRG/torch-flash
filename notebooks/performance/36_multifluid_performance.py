@@ -35,13 +35,17 @@ from IPython.display import display
 import torch_flash as tf
 from torch_flash.initialization import wilson_k_values
 
-root = next(p for p in (Path.cwd(), *Path.cwd().parents) if (p / "src/torch_flash").is_dir())
+root = next(
+    p for p in (Path.cwd(), *Path.cwd().parents) if (p / "src/torch_flash").is_dir()
+)
 data = root / "notebooks/performance/results/multifluid"
 cfg = tf.configure(device="cpu", dtype=torch.float64, num_threads=1)
 models = {"GERG": tf.gerg2008, "EOSCG": tf.eoscg2021}
 labels = {"GERG": "GERG-2008", "EOSCG": "EOS-CG-2021"}
 colors = {"GERG": "#125877", "EOSCG": "#ab411d"}
-plt.rcParams.update({"axes.spines.top": False, "axes.spines.right": False, "font.size": 10})
+plt.rcParams.update(
+    {"axes.spines.top": False, "axes.spines.right": False, "font.size": 10}
+)
 
 
 def read(stem):
@@ -82,19 +86,28 @@ print("Live checks", tf.__version__, "with PyTorch", torch.__version__)
 for key, factory in models.items():
     full = factory()
     rows = full.departure_n.ne(0).any(-1).triu(1)
-    print(labels[key], len(full.names), "species,", int(rows.sum()), "nonzero upper pairs")
+    print(
+        labels[key], len(full.names), "species,", int(rows.sum()), "nonzero upper pairs"
+    )
 
 gerg = tf.gerg2008(("carbon_dioxide", "nitrogen", "methane"))
 z = cfg.tensor([0.7, 0.1, 0.2])
 t, rho = cfg.tensor(280.0), cfg.tensor(5000.0)
 torch.testing.assert_close(
-    gerg.alpha_residual(t, rho, z), cfg.tensor(-0.4537589230201591), rtol=2e-14, atol=1e-15
+    gerg.alpha_residual(t, rho, z),
+    cfg.tensor(-0.4537589230201591),
+    rtol=2e-14,
+    atol=1e-15,
 )
 torch.testing.assert_close(
-    gerg.pressure(t, rho.reciprocal(), z), cfg.tensor(6999416.730999984), rtol=2e-14, atol=1e-7
+    gerg.pressure(t, rho.reciprocal(), z),
+    cfg.tensor(6999416.730999984),
+    rtol=2e-14,
+    atol=1e-7,
 )
 ref = pd.read_csv(
-    root / "tests/data/eoscg2021_co2_h2_teqp_reference.csv", float_precision="round_trip"
+    root / "tests/data/eoscg2021_co2_h2_teqp_reference.csv",
+    float_precision="round_trip",
 )
 assert len(ref) == 36
 cg = tf.eoscg2021(("carbon_dioxide", "hydrogen"))
@@ -112,7 +125,9 @@ torch.testing.assert_close(
     rtol=3e-14,
     atol=2e-15,
 )
-print(f"Maximum absolute EOS-CG pressure difference {(computed - target).abs().max():.3g} Pa")
+print(
+    f"Maximum absolute EOS-CG pressure difference {(computed - target).abs().max():.3g} Pa"
+)
 print(f"Maximum relative pressure difference {(computed / target - 1).abs().max():.3g}")
 
 # %% [markdown]
@@ -128,12 +143,18 @@ for ax, (temperature, group) in zip(
     axes, ref[ref.temperature_K >= 300].groupby("temperature_K"), strict=True
 ):
     for color, (fraction, part) in zip(
-        ["#125877", "#00856d", "#ab411d"], group.groupby("co2_mole_fraction"), strict=True
+        ["#125877", "#00856d", "#ab411d"],
+        group.groupby("co2_mole_fraction"),
+        strict=True,
     ):
         pressure = cg.pressure(
-            cfg.tensor(temperature), densities.reciprocal(), cfg.tensor([fraction, 1 - fraction])
+            cfg.tensor(temperature),
+            densities.reciprocal(),
+            cfg.tensor([fraction, 1 - fraction]),
         )
-        ax.plot(densities / 1000, pressure / 1e6, color=color, label=f"{fraction:.0%} CO₂")
+        ax.plot(
+            densities / 1000, pressure / 1e6, color=color, label=f"{fraction:.0%} CO₂"
+        )
         ax.scatter(
             part.molar_density_mol_m3 / 1000,
             part.pressure_Pa / 1e6,
@@ -143,13 +164,16 @@ for ax, (temperature, group) in zip(
             zorder=3,
         )
     ax.set(
-        title=f"{temperature:.0f} K", xlabel="Molar density (kmol/m³)", xticks=[0, 2, 4, 6, 8, 10]
+        title=f"{temperature:.0f} K",
+        xlabel="Molar density (kmol/m³)",
+        xticks=[0, 2, 4, 6, 8, 10],
     )
     ax.grid(axis="y", alpha=0.2)
 axes[0].set_ylabel("Pressure (MPa)")
 axes[0].legend(frameon=False)
 fig.suptitle(
-    "EOS-CG-2021 for CO₂ + H₂    /    lines from torch-flash, circles from teqp", fontsize=13
+    "EOS-CG-2021 for CO₂ + H₂    /    lines from torch-flash, circles from teqp",
+    fontsize=13,
 )
 plt.show()
 
@@ -171,7 +195,9 @@ plt.show()
 
 # %%
 audit = []
-for old, new in zip(read("before_roots")["rows"], read("after_roots")["rows"], strict=True):
+for old, new in zip(
+    read("before_roots")["rows"], read("after_roots")["rows"], strict=True
+):
     identity = ["family", "T_K", "P_MPa", "components", "composition"]
     assert all(old[k] == new[k] for k in identity)
     assert new["converged"] and abs(new["relative_pressure_error"]) <= 1e-8
@@ -181,8 +207,12 @@ roots = pd.DataFrame(audit)
 assert len(roots) == 160
 common = roots.relative_volume_change.dropna()
 assert len(common) == 159 and common.max() < 3e-12
-print(f"Maximum relative volume change over {len(common)} paired roots {common.max():.3g}")
-print(f"Maximum relative pressure error {roots.relative_pressure_error.abs().max():.3g}")
+print(
+    f"Maximum relative volume change over {len(common)} paired roots {common.max():.3g}"
+)
+print(
+    f"Maximum relative pressure error {roots.relative_pressure_error.abs().max():.3g}"
+)
 display(
     roots.loc[
         roots.relative_volume_change.isna() | (roots.cv <= 0) | (roots.dp_drho <= 0),
@@ -233,6 +263,7 @@ for key, factory in models.items():
         torch.testing.assert_close(derivative, reverse, rtol=3e-12, atol=0)
     print(f"{labels[key]}   dV/dP = {reverse:.10e} m³/(mol Pa)")
 
+
 # %% [markdown]
 # ## 3. Scalar equilibrium and properties
 #
@@ -252,7 +283,6 @@ for key, factory in models.items():
 # initialization. That choice requests the general tensor solver. Both
 # solvers must also agree when the stopping tolerance is $10^{-12}$.
 # The equations of state are shared, so this checks the solution method.
-
 
 # %%
 def timing_rows(section, devices):
@@ -308,12 +338,22 @@ def timing_rows(section, devices):
 
 
 equilibrium = pd.DataFrame(timing_rows("equilibrium", ["cpu"]))
-time_columns = ["model", "operation", "old_ms", "old_IQR", "new_ms", "new_IQR", "speedup"]
+time_columns = [
+    "model",
+    "operation",
+    "old_ms",
+    "old_IQR",
+    "new_ms",
+    "new_IQR",
+    "speedup",
+]
 display(equilibrium[time_columns].round(3))
 checks = []
 for key, factory in models.items():
     model = factory(("carbon_dioxide", "hydrogen"))
-    state = tf.ChemicalState(cfg.tensor(260.0), cfg.tensor(4e6), cfg.tensor([0.94, 0.06]))
+    state = tf.ChemicalState(
+        cfg.tensor(260.0), cfg.tensor(4e6), cfg.tensor([0.94, 0.06])
+    )
     wilson = wilson_k_values(model, state.temperature, state.pressure)
     tensor = tf.two_phase_flash(
         model, state, initial_k_values=wilson, tolerance=1e-12, raise_on_failure=True
@@ -323,8 +363,12 @@ for key, factory in models.items():
     assert direct.diagnostics["solver"] == "binary-multifluid"
     for result in (tensor, direct):
         liquid, vapor = result.phases
-        torch.testing.assert_close(liquid.log_fugacities, vapor.log_fugacities, rtol=0, atol=1e-12)
-    torch.testing.assert_close(tensor.phase_fractions, direct.phase_fractions, rtol=0, atol=1e-12)
+        torch.testing.assert_close(
+            liquid.log_fugacities, vapor.log_fugacities, rtol=0, atol=1e-12
+        )
+    torch.testing.assert_close(
+        tensor.phase_fractions, direct.phase_fractions, rtol=0, atol=1e-12
+    )
     for phase in ("before", "after"):
         rows = read(f"{phase}_equilibrium_cpu_{key}")["rows"]
         flash = rows[1]["checks"]
@@ -385,7 +429,9 @@ display(
 properties = pd.DataFrame(timing_rows("properties", ["cpu", "cuda"]))
 scalar = properties.query("device == 'cpu' and B == 1")
 display(scalar[["model", "n", *time_columns[1:]]].round(3).reset_index(drop=True))
-print("Speedup divides the prior median by the current median. A ratio below one is slower.")
+print(
+    "Speedup divides the prior median by the current median. A ratio below one is slower."
+)
 
 # %%
 selection = [
@@ -505,14 +551,20 @@ for column, device in enumerate(("cpu", "cuda")):
             ax.grid(axis="y", alpha=0.2)
             ax.set_xticks([2, 5, 16, 21])
             if column == 0:
-                ax.set_ylabel("Wall time (ms)" if row == 0 else "Extra live storage (MiB)")
+                ax.set_ylabel(
+                    "Wall time (ms)" if row == 0 else "Extra live storage (MiB)"
+                )
     axes[0, column].set_title("One CPU thread" if device == "cpu" else "One GPU")
     axes[1, column].set_xlabel("Number of species")
 fig.legend(
-    *axes[0, 0].get_legend_handles_labels(), loc="outside lower center", ncols=4, frameon=False
+    *axes[0, 0].get_legend_handles_labels(),
+    loc="outside lower center",
+    ncols=4,
+    frameon=False,
 )
 fig.suptitle(
-    "Pressure for 1,024 states    /    binary, five-species and full mixtures", fontsize=13
+    "Pressure for 1,024 states    /    binary, five-species and full mixtures",
+    fontsize=13,
 )
 plt.show()
 
@@ -530,14 +582,18 @@ plt.show()
 # approximately linear growth over these two sizes.
 
 # %%
-large = batch.query("n>=16 and operation=='pressure'").set_index(["model", "device", "B"])
+large = batch.query("n>=16 and operation=='pressure'").set_index(
+    ["model", "device", "B"]
+)
 growth = (
     large.xs(1024, level="B")[["old_ms", "new_ms", "old_MiB", "new_MiB"]]
     / large.xs(128, level="B")[["old_ms", "new_ms", "old_MiB", "new_MiB"]]
 )
 display(
     growth.rename(
-        columns=lambda name: name.replace("_ms", " time ratio").replace("_MiB", " memory ratio")
+        columns=lambda name: name.replace("_ms", " time ratio").replace(
+            "_MiB", " memory ratio"
+        )
     ).round(2)
 )
 
@@ -593,7 +649,9 @@ for device, counts in (("cpu", [1, 2, 4, 8]), ("gpu", [1, 2])):
 scales = pd.DataFrame(records)
 groups = ["model", "device", "operation", "mode"]
 baseline = scales.query("p==1").set_index(groups)
-scales = scales.join(baseline[["B", "ms"]], on=groups, rsuffix="_1", validate="many_to_one")
+scales = scales.join(
+    baseline[["B", "ms"]], on=groups, rsuffix="_1", validate="many_to_one"
+)
 strong = scales["mode"].eq("strong")
 assert np.all(scales.B == scales.B_1 * np.where(strong, 1, scales.p))
 scales["ratio"] = scales.ms_1 / scales.ms
@@ -620,8 +678,13 @@ for col, device in enumerate(("cpu", "gpu")):
             lw=1.3,
         )
         for key, family in (("GERG", "GERG2008"), ("EOSCG", "EOSCG2021")):
-            for op, style, marker in (("pressure", "-", "o"), ("stable volume", "--", "s")):
-                part = grid[(grid.model == family) & (grid.operation == op)].sort_values("p")
+            for op, style, marker in (
+                ("pressure", "-", "o"),
+                ("stable volume", "--", "s"),
+            ):
+                part = grid[
+                    (grid.model == family) & (grid.operation == op)
+                ].sort_values("p")
                 ax.plot(
                     part.p,
                     part.ratio,
@@ -632,16 +695,23 @@ for col, device in enumerate(("cpu", "gpu")):
                     label=f"{labels[key]} {op}",
                 )
         ax.set_xticks(counts)
-        ax.set_ylim(0, max(1.12 * grid.ratio.max(), 1.05 * max(counts) if row == 0 else 1.1))
+        ax.set_ylim(
+            0, max(1.12 * grid.ratio.max(), 1.05 * max(counts) if row == 0 else 1.1)
+        )
         ax.grid(axis="y", alpha=0.18)
         if col == 0:
             ax.set_ylabel("Strong speedup" if row == 0 else "Weak efficiency")
         if row == 0:
             ax.set_title("CPU threads" if col == 0 else "GPUs")
 fig.legend(
-    *axes[0, 0].get_legend_handles_labels(), loc="outside lower center", ncols=2, frameon=False
+    *axes[0, 0].get_legend_handles_labels(),
+    loc="outside lower center",
+    ncols=2,
+    frameon=False,
 )
-fig.suptitle("Parallel scaling    /    dotted lines indicate ideal behavior", fontsize=13)
+fig.suptitle(
+    "Parallel scaling    /    dotted lines indicate ideal behavior", fontsize=13
+)
 plt.show()
 
 # %% [markdown]

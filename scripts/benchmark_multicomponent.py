@@ -363,7 +363,7 @@ def main():
                 # Keep a valid JSON record even when a numerical result is nonfinite.
                 for field, value in row.items():
                     if (
-                        isinstance(value, (float, list))
+                        isinstance(value, float | list)
                         and field not in ("issues", "grad_beta")
                         and not np.isfinite(value).all()
                     ):

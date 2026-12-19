@@ -45,10 +45,23 @@ general = read_report("tensor")
 verification = read_report("verification")
 case = scalar["inputs"]
 for report in (general, verification):
-    for field in ("model", "components", "Tc_K", "Pc_Pa", "acentric_factor", "k12", "l12", "dtype"):
+    for field in (
+        "model",
+        "components",
+        "Tc_K",
+        "Pc_Pa",
+        "acentric_factor",
+        "k12",
+        "l12",
+        "dtype",
+    ):
         assert report["inputs"][field] == case[field]
 print(scalar["versions"])
-display(pd.DataFrame({k: case[k] for k in ("components", "Tc_K", "Pc_Pa", "acentric_factor")}))
+display(
+    pd.DataFrame(
+        {k: case[k] for k in ("components", "Tc_K", "Pc_Pa", "acentric_factor")}
+    )
+)
 
 # %% [markdown]
 # ## What happens near the bubble point?
@@ -97,7 +110,10 @@ baseline = pd.DataFrame(general["checks"])
 np.testing.assert_array_equal(checks.P_Pa, baseline.P_Pa)
 np.testing.assert_allclose(checks.minimum_tpd, baseline.minimum_tpd, atol=2e-13, rtol=0)
 np.testing.assert_allclose(
-    checks.trial_composition.tolist(), baseline.trial_composition.tolist(), atol=2e-10, rtol=0
+    checks.trial_composition.tolist(),
+    baseline.trial_composition.tolist(),
+    atol=2e-10,
+    rtol=0,
 )
 assert checks.converged.all() and checks.tpd_converged.all()
 assert (checks.solver == "binary-pr78").all() and (baseline.solver == "tensor").all()
@@ -108,14 +124,20 @@ for row in checks.itertuples():
     state = tf.ChemicalState(t(case["T_K"]), t(row.P_Pa), t(case["z"]))
     with torch.no_grad():
         stability = tf.tangent_plane_stability(model, state)
-        flash = tf.two_phase_flash(model, state, check_stability=True, raise_on_failure=True)
+        flash = tf.two_phase_flash(
+            model, state, check_stability=True, raise_on_failure=True
+        )
     other = reference.two_phase_tpflash(case["T_K"], row.P_Pa, case["z"])
     assert flash.nphases == row.nphases and stability.stable == row.stable
-    np.testing.assert_allclose(stability.minimum_tpd.item(), row.minimum_tpd, atol=2e-13, rtol=0)
+    np.testing.assert_allclose(
+        stability.minimum_tpd.item(), row.minimum_tpd, atol=2e-13, rtol=0
+    )
     if flash.nphases == 2:
         assert other.phase == reference.TWOPH
         reference_beta.append(other.betaV)
-        np.testing.assert_allclose(flash.phase_fractions[1].item(), other.betaV, atol=1e-8, rtol=0)
+        np.testing.assert_allclose(
+            flash.phase_fractions[1].item(), other.betaV, atol=1e-8, rtol=0
+        )
         np.testing.assert_allclose(
             [phase.composition.tolist() for phase in flash.phases],
             [other.x, other.y],
@@ -124,13 +146,21 @@ for row in checks.itertuples():
         )
     else:
         assert other.phase in (reference.SINGLEPH, reference.LIQPH)
-        volume = reference.specific_volume(case["T_K"], row.P_Pa, case["z"], reference.LIQPH)[0]
-        np.testing.assert_allclose(flash.phases[0].molar_volume.item(), volume, atol=0, rtol=1e-12)
+        volume = reference.specific_volume(
+            case["T_K"], row.P_Pa, case["z"], reference.LIQPH
+        )[0]
+        np.testing.assert_allclose(
+            flash.phases[0].molar_volume.item(), volume, atol=0, rtol=1e-12
+        )
 assert checks.residual_norm.max() <= 1e-12
 assert checks.max_balance_error.max() < 2e-15
 assert checks.max_log_fugacity_error.max() < 1e-12
-assert all(abs(x[0] - y[0]) > 1e-6 for x, y in zip(checks.x[:3], checks.y[:3], strict=True))
-display(checks[["P_Pa", "minimum_tpd", "stable", "nphases", "beta_vapor", "residual_norm"]])
+assert all(
+    abs(x[0] - y[0]) > 1e-6 for x, y in zip(checks.x[:3], checks.y[:3], strict=True)
+)
+display(
+    checks[["P_Pa", "minimum_tpd", "stable", "nphases", "beta_vapor", "residual_norm"]]
+)
 
 # %%
 blue, orange, green = "#135F8A", "#BC5015", "#137969"
@@ -175,7 +205,9 @@ temperature = t(case["T_K"]).requires_grad_()
 state = tf.ChemicalState(temperature, t(3e6), t(case["z"]))
 answer = tf.two_phase_flash(model, state, check_stability=True, raise_on_failure=True)
 beta = answer.phase_fractions[1]
-d_beta_d_temperature, dk = torch.autograd.grad(beta, (temperature, model.mixing.raw_kij))
+d_beta_d_temperature, dk = torch.autograd.grad(
+    beta, (temperature, model.mixing.raw_kij)
+)
 np.testing.assert_allclose(
     [d_beta_d_temperature.item(), (dk[0, 1] + dk[1, 0]).item()],
     np.array(split.grad_beta.iloc[0])[[0, 4]],
@@ -186,7 +218,10 @@ gradients = np.stack(split.grad_beta)
 finite = np.stack(split.fd_beta)
 np.testing.assert_allclose(gradients, finite, rtol=1e-7, atol=0)
 display(pd.DataFrame(gradients, columns=case["gradient_order"], index=split.P_Pa))
-print(f"Maximum relative error vs. centered differences = {abs(gradients / finite - 1).max():.3g}")
+print(
+    f"Maximum relative error vs. centered differences = {abs(gradients / finite - 1).max():.3g}"
+)
+
 
 # %% [markdown]
 # ## Latency at four pressures
@@ -205,7 +240,6 @@ print(f"Maximum relative error vs. centered differences = {abs(gradients / finit
 # runs. We use the ThermoPack samples from the specialized run for the
 # ratios. Both gradient timings use one call per sample. Each reverse
 # pass uses a fresh graph and differentiates the vapor fraction alone.
-
 
 # %%
 def time_table(report):
@@ -228,7 +262,11 @@ comparison = times.loc["torch-flash", cols].copy()
 comparison["general_first_us"] = control.loc["torch-flash", "first_us"]
 comparison["general_median_us"] = control.loc["torch-flash", "median_us"]
 comparison["speedup"] = comparison.general_median_us / comparison.median_us
-display(comparison[["general_first_us", "general_median_us", "median_us", "speedup"]].round(2))
+display(
+    comparison[["general_first_us", "general_median_us", "median_us", "speedup"]].round(
+        2
+    )
+)
 
 # %%
 plain = times.loc[("torch-flash", "TP flash"), :]
@@ -259,7 +297,11 @@ for offset, rows, color, label in [
         label=label,
     )
 ax.set_xticks(positions, labels)
-ax.set(xlabel="Pressure (MPa, discrete states)", ylabel="Time per flash (µs)", ylim=(0, None))
+ax.set(
+    xlabel="Pressure (MPa, discrete states)",
+    ylabel="Time per flash (µs)",
+    ylim=(0, None),
+)
 ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1), ncols=3, frameon=False)
 ax.grid(axis="y", alpha=0.2)
 plt.show()
@@ -288,7 +330,11 @@ grid = verification["grid"]
 for coordinate, values in grid.items():
     print(coordinate, np.array(values))
 states = pd.DataFrame(verification["timings"])
-assert len(states) == summary["states"] == np.prod([len(values) for values in grid.values()])
+assert (
+    len(states)
+    == summary["states"]
+    == np.prod([len(values) for values in grid.values()])
+)
 assert not states.duplicated(["T_K", "P_Pa", "z1"]).any()
 assert summary["phase_matches"] == summary["stability_matches"] == len(states)
 assert (states.solver == "binary-pr78").sum() == summary["fast_path"]
@@ -344,14 +390,18 @@ for samples in (native_us, reference_us, tpd_us):
 states["ratio"] = np.median(native_us, axis=1) / np.median(reference_us, axis=1)
 states["tpd_median_us"] = np.median(tpd_us, axis=1)
 individual = native_us / reference_us
-print(f"Individual pairs with a ratio above 10 = {(individual > 10).sum()} of {individual.size}")
+print(
+    f"Individual pairs with a ratio above 10 = {(individual > 10).sum()} of {individual.size}"
+)
 print(f"States with a ratio above 10 = {(states.ratio > 10).sum()} of {len(states)}")
 print(
     f"Ratio across states, median / 95th percentile / maximum = "
     f"{np.percentile(states.ratio, [50, 95, 100]).round(3)}"
 )
 display(
-    states.groupby("nphases")[["ratio", "tpd_median_us"]].agg(["min", "median", "max"]).round(3)
+    states.groupby("nphases")[["ratio", "tpd_median_us"]]
+    .agg(["min", "median", "max"])
+    .round(3)
 )
 fig, ax = plt.subplots(figsize=(8.5, 3.6), layout="constrained")
 for count, color, label in [(1, blue, "One phase"), (2, orange, "Two phases")]:

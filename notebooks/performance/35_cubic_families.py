@@ -61,10 +61,16 @@ assert compiled["inputs"]["external_stability"] and compiled["inputs"]["gradient
 assert len(compiled["checks"]) == len(plain["checks"]) == 96
 assert compiled["inputs"]["mixtures"] == plain["inputs"]["mixtures"]
 print("Scalar benchmark versions", compiled["versions"])
-print("Live calculation uses torch-flash", tf.__version__, "and PyTorch", torch.__version__)
+print(
+    "Live calculation uses torch-flash",
+    tf.__version__,
+    "and PyTorch",
+    torch.__version__,
+)
 states = pd.DataFrame(compiled["checks"])
 assert not states.duplicated(keys).any()
 display(states[keys[2:]].drop_duplicates().reset_index(drop=True))
+
 
 # %% [markdown]
 # ## Equilibrium and sensitivity checks
@@ -83,7 +89,6 @@ display(states[keys[2:]].drop_duplicates().reset_index(drop=True))
 # It returns no minimum. The reference timings for both operations use
 # this build. The wheel provides a second numerical check.
 
-
 # %%
 def validated(report, oracle_name):
     frame = pd.DataFrame(report["checks"]).set_index(keys).sort_index()
@@ -98,7 +103,9 @@ def validated(report, oracle_name):
     assert splits.max_log_fugacity_error.max() <= 1e-12
     assert frame.max_balance_error.max() <= 2e-13
     assert (
-        splits.loc[splits.index.get_level_values("ncomponents") > 2, "minimum_phase_curvature"]
+        splits.loc[
+            splits.index.get_level_values("ncomponents") > 2, "minimum_phase_curvature"
+        ]
         .gt(1e-10)
         .all()
     )
@@ -108,7 +115,9 @@ def validated(report, oracle_name):
         np.testing.assert_allclose([x.sum(), y.sum()], 1.0, rtol=0, atol=2e-13)
         np.testing.assert_allclose((1 - beta) * x + beta * y, row.z, rtol=0, atol=2e-13)
     flags = frame.issues.map(bool)
-    assert all(set(v) <= {"thermopack_fugacity", "split_difference"} for v in frame.issues)
+    assert all(
+        set(v) <= {"thermopack_fugacity", "split_difference"} for v in frame.issues
+    )
     oracle = read(oracle_name)
     assert oracle["oracle_digits"] == 70
     high = pd.DataFrame(oracle["checks"]).set_index(keys).sort_index()
@@ -123,7 +132,9 @@ checked = validated(compiled, "oracle")
 wheel = validated(plain, "oracle_wheel")
 assert checked.index.equals(wheel.index)
 for column in ("minimum_tpd", "beta_vapor"):
-    np.testing.assert_allclose(checked[column], wheel[column], rtol=0, atol=1e-13, equal_nan=True)
+    np.testing.assert_allclose(
+        checked[column], wheel[column], rtol=0, atol=1e-13, equal_nan=True
+    )
 print("Maximum log fugacity mismatch", checked.max_log_fugacity_error.max())
 print("Maximum material balance error", checked.max_balance_error.max())
 
@@ -142,7 +153,9 @@ ink, teal, orange = "#16324F", "#007C79", "#B74921"
 split = states.query("nphases == 2").copy()
 split["case"] = split.index % 8
 assert len(split) == 53
-fig, axes = plt.subplots(3, 4, figsize=(11, 6), sharex=True, sharey=True, layout="constrained")
+fig, axes = plt.subplots(
+    3, 4, figsize=(11, 6), sharex=True, sharey=True, layout="constrained"
+)
 for i, family in enumerate(families):
     for j, count in enumerate((2, 3, 5, 8)):
         ax = axes[i, j]
@@ -165,7 +178,9 @@ for i, family in enumerate(families):
             label="torch-flash",
             linewidths=1.4,
         )
-        ax.set(xlim=(-0.5, 7.5), ylim=(-0.065, 1.065), xticks=range(8), yticks=[0, 0.5, 1])
+        ax.set(
+            xlim=(-0.5, 7.5), ylim=(-0.065, 1.065), xticks=range(8), yticks=[0, 0.5, 1]
+        )
         ax.grid(axis="y", alpha=0.2)
         if i == 0:
             ax.set_title(f"{count} components")
@@ -174,7 +189,10 @@ for i, family in enumerate(families):
         if i == 2:
             ax.set_xlabel("State index")
 fig.legend(
-    *axes[0, 0].get_legend_handles_labels(), ncols=2, loc="outside upper center", frameon=False
+    *axes[0, 0].get_legend_handles_labels(),
+    ncols=2,
+    loc="outside upper center",
+    frameon=False,
 )
 plt.show()
 
@@ -204,13 +222,17 @@ print("Maximum absolute discrepancy", split.max_scaled_gradient_difference.max()
 # equilibrium equations.
 
 # %%
-components = tf.component_set(("methane", "n_butane", "ethane"), dtype=torch.float64, device="cpu")
+components = tf.component_set(
+    ("methane", "n_butane", "ethane"), dtype=torch.float64, device="cpu"
+)
 pairs = 1 - torch.eye(3, device="cpu", dtype=torch.float64)
 
 
 def equilibrium(point):
     temperature, cross = point.unbind()
-    model = tf.soave_redlich_kwong(components, kij_a=0.01 * pairs, kij_b=pairs, lij=cross * pairs)
+    model = tf.soave_redlich_kwong(
+        components, kij_a=0.01 * pairs, kij_b=pairs, lij=cross * pairs
+    )
     state = tf.ChemicalState(temperature, pairs.new_tensor(3e6), pairs.new_ones(3))
     minimum = tf.tangent_plane_stability(model, state, tolerance=1e-11)
     flash = tf.two_phase_flash(model, state, tolerance=1e-12, raise_on_failure=True)
@@ -221,7 +243,9 @@ def equilibrium(point):
 
 point = pairs.new_tensor([270.0, 0.012])
 jacobian = torch.func.jacrev(equilibrium)(point)
-torch.testing.assert_close(jacobian, torch.func.jacfwd(equilibrium)(point), rtol=1e-10, atol=1e-11)
+torch.testing.assert_close(
+    jacobian, torch.func.jacfwd(equilibrium)(point), rtol=1e-10, atol=1e-11
+)
 display(
     pd.DataFrame(
         jacobian.numpy(),
@@ -229,6 +253,7 @@ display(
         columns=["d/dT (1/K)", "d/dl (common off-diagonal value)"],
     )
 )
+
 
 # %% [markdown]
 # ## Elapsed time on one CPU core
@@ -246,7 +271,6 @@ display(
 # gradient-recording forward pass is a value-only TP flash. The time to
 # propagate the vapor fraction gradient is additional. The TPD minimum
 # and the reverse pass have no timings from the reference implementation.
-
 
 # %%
 def medians(report):
@@ -269,7 +293,9 @@ ratios = pd.DataFrame(
 )
 assert ratios.shape == (96, 3) and np.isfinite(ratios).all().all()
 display(ratios.groupby("family").median().round(2))
-display(ratios.quantile([0.5, 0.95, 1.0]).T.assign(below_ten=(ratios < 10).sum()).round(2))
+display(
+    ratios.quantile([0.5, 0.95, 1.0]).T.assign(below_ten=(ratios < 10).sum()).round(2)
+)
 calls = pd.DataFrame(compiled["timings"])
 calls = calls[calls.library == "torch-flash"]
 first = calls[calls.ncomponents == 3].groupby("operation").first()
@@ -280,7 +306,9 @@ display(latency.round(1))
 
 # %%
 fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.9), layout="constrained")
-for label, color, style in zip(ratios, (teal, ink, orange), ("-", "--", "-."), strict=True):
+for label, color, style in zip(
+    ratios, (teal, ink, orange), ("-", "--", "-."), strict=True
+):
     ordered = np.sort(ratios[label])
     axes[0].step(
         ordered,
@@ -293,21 +321,29 @@ for label, color, style in zip(ratios, (teal, ink, orange), ("-", "--", "-."), s
     )
 axes[0].axvline(10, color="0.4", linestyle=":")
 axes[0].set(
-    xlabel="Time ratio to ThermoPack", ylabel="Cumulative fraction of cases", ylim=(0, 1.04)
+    xlabel="Time ratio to ThermoPack",
+    ylabel="Cumulative fraction of cases",
+    ylim=(0, 1.04),
 )
 axes[0].legend(frameon=False, fontsize=9, loc="lower right")
 without_jit = medians(plain)["torch-flash"]
 for operation, color, marker in zip(
-    ["stability decision", "TP flash", "TPD"], (teal, ink, orange), ("o", "s", "^"), strict=True
+    ["stability decision", "TP flash", "TPD"],
+    (teal, ink, orange),
+    ("o", "s", "^"),
+    strict=True,
 ):
     speed = (without_jit[operation] / native[operation]).groupby("ncomponents").median()
     axes[1].plot(speed.index, speed, marker=marker, color=color, label=operation)
 axes[1].axhline(1, color="0.4", linestyle=":")
-axes[1].set(xlabel="Components", ylabel="Median uncompiled / compiled time", xticks=[2, 3, 5, 8])
+axes[1].set(
+    xlabel="Components", ylabel="Median uncompiled / compiled time", xticks=[2, 3, 5, 8]
+)
 axes[1].legend(frameon=False, fontsize=9, loc="center right", bbox_to_anchor=(1, 0.23))
 for ax in axes:
     ax.grid(axis="y", alpha=0.2)
 plt.show()
+
 
 # %% [markdown]
 # ## Which operations benefited?
@@ -331,7 +367,6 @@ plt.show()
 # rejected or missing comparisons. A false entry means no rejection.
 # The controls and unfiltered observations remain in the data files.
 
-
 # %%
 def compare_control(report):
     old = pd.DataFrame(report["checks"]).set_index(keys).sort_index()
@@ -343,7 +378,9 @@ def compare_control(report):
     valid &= old.max_log_fugacity_error.fillna(0) <= 1e-8
     for field in ("x", "y", "beta_vapor"):
         for index in old.index[valid & (old.nphases == 2)]:
-            if not np.allclose(old.at[index, field], new.at[index, field], rtol=0, atol=1e-8):
+            if not np.allclose(
+                old.at[index, field], new.at[index, field], rtol=0, atol=1e-8
+            ):
                 valid.at[index] = False
     usable = pd.DataFrame({name: valid for name in before})
     usable["TPD"] = (
@@ -366,6 +403,7 @@ print("Median previous / current time")
 display(speedups.groupby("family").median().round(2).fillna(""))
 if rejected.any().any():
     display(rejected[rejected.any(axis=1)])
+
 
 # %% [markdown]
 # The previous solver reached its 40-iteration TPD limit in six
@@ -397,7 +435,6 @@ if rejected.any().any():
 # test is timed separately. The benchmark compares every returned field
 # with the prior version before saving the report. It synchronizes GPU
 # calls and measures peak live tensor storage separately from wall time.
-
 
 # %%
 def reuse_table(device, series="reuse"):
@@ -486,7 +523,9 @@ for device, counts in (("cpu", [1, 2, 4, 8]), ("gpu", [1, 2])):
                 assert error["max_tpd"] < -1e-8 and error["residual"] <= 1e-7
             else:
                 assert error["balance"] < 1e-12 and error["log_fugacity"] <= 1e-8
-            parallel.append(dict(device=device, p=p, **row, ms=np.median(row["samples_ms"])))
+            parallel.append(
+                dict(device=device, p=p, **row, ms=np.median(row["samples_ms"]))
+            )
 runs = pd.DataFrame(parallel)
 groups = ["device", "operation"]
 scaling = {}
@@ -504,12 +543,19 @@ for ax, device in zip(axes, ["cpu", "gpu"], strict=True):
     one = runs[(runs.device == device) & (runs.p == 1)]
     for name, color, marker in [("stability", teal, "o"), ("known split", ink, "s")]:
         curve = one[one.operation == name].sort_values("states")
-        ax.loglog(curve.states, curve.peak_bytes / 2**20, marker=marker, color=color, label=name)
-    ax.set(title=device.upper(), ylabel="Peak live tensor storage (MiB)", xlabel="States")
+        ax.loglog(
+            curve.states,
+            curve.peak_bytes / 2**20,
+            marker=marker,
+            color=color,
+            label=name,
+        )
+    ax.set(
+        title=device.upper(), ylabel="Peak live tensor storage (MiB)", xlabel="States"
+    )
     ax.grid(alpha=0.2)
     ax.legend(frameon=False)
 plt.show()
-
 
 # %% [markdown]
 # ## Interpretation

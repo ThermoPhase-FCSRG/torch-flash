@@ -27,7 +27,13 @@ import torch
 from IPython.display import display
 from thermopack.cubic import PengRobinson78
 
-from torch_flash import ChemicalState, ComponentSet, configure, peng_robinson_1978, two_phase_flash
+from torch_flash import (
+    ChemicalState,
+    ComponentSet,
+    configure,
+    peng_robinson_1978,
+    two_phase_flash,
+)
 
 directory = Path("notebooks/performance")
 if not directory.is_dir():
@@ -39,7 +45,9 @@ assert before["versions"] == after["versions"] and before["inputs"] == after["in
 case = after["inputs"]
 print("Measurement versions", after["versions"])
 print("Scalar measurements used CPython 3.13.14 on Linux.")
-print("CPU: 2 × Xeon Silver 4216, one pinned physical core, one PyTorch thread, float64")
+print(
+    "Two Xeon Silver 4216 CPUs, one pinned physical core, one PyTorch thread, float64"
+)
 print("Compiler: GCC 10.5, TorchInductor, fresh cache directory for the compiled run")
 print("Analysis versions", pd.__version__, np.__version__, torch.__version__)
 
@@ -84,7 +92,9 @@ components = ComponentSet(
 )
 k12 = case["k12"]
 model = peng_robinson_1978(components, kij=cfg.tensor([[0.0, k12], [k12, 0.0]]))
-state = ChemicalState(cfg.tensor(case["T_K"]), cfg.tensor(case["P_Pa"]), cfg.tensor(case["z"]))
+state = ChemicalState(
+    cfg.tensor(case["T_K"]), cfg.tensor(case["P_Pa"]), cfg.tensor(case["z"])
+)
 split = two_phase_flash(model, state, check_stability=True, raise_on_failure=True)
 assert split.converged and split.phase_kinds == ("liquid", "vapor")
 np.testing.assert_allclose(
@@ -110,17 +120,30 @@ for run in (before, after):
     assert checks["max_property_rel_error"] <= 1e-12
     assert checks["fixed_K_max_abs_error"] <= 2e-14
     for result in checks["flashes"]:
-        assert max(result["max_fraction_abs_error"], result["max_composition_abs_error"]) <= 1e-8
-        assert max(result["max_balance_error"], result["thermopack_max_balance_error"]) <= 2e-13
         assert (
-            max(result["max_log_fugacity_error"], result["thermopack_max_log_fugacity_error"])
+            max(result["max_fraction_abs_error"], result["max_composition_abs_error"])
+            <= 1e-8
+        )
+        assert (
+            max(result["max_balance_error"], result["thermopack_max_balance_error"])
+            <= 2e-13
+        )
+        assert (
+            max(
+                result["max_log_fugacity_error"],
+                result["thermopack_max_log_fugacity_error"],
+            )
             <= 1e-8
         )
 
 assert after["checks"]["compiled_max_rel_error"] <= 1e-12
 for key in ("Cp_J_mol_K", "Cv_J_mol_K", "dG_dP_m3_mol"):
-    np.testing.assert_allclose(after["checks"][key], before["checks"][key], rtol=1e-11, atol=0)
-for old, new in zip(before["checks"]["homogeneous"], after["checks"]["homogeneous"], strict=True):
+    np.testing.assert_allclose(
+        after["checks"][key], before["checks"][key], rtol=1e-11, atol=0
+    )
+for old, new in zip(
+    before["checks"]["homogeneous"], after["checks"]["homogeneous"], strict=True
+):
     for key in ("log_phi", "volume"):
         np.testing.assert_allclose(old[key], new[key], rtol=1e-10, atol=1e-12)
     assert new["pressure_relative_error"] < 1e-9
@@ -140,7 +163,9 @@ display(
         }
     )
     .style.format(precision=8, subset=["Vapor fraction", "x methane", "y methane"])
-    .format("{:.2e}", subset=["Max |Δ fraction|", "Max |Δ composition|", "Max |Δ ln f|"])
+    .format(
+        "{:.2e}", subset=["Max |Δ fraction|", "Max |Δ composition|", "Max |Δ ln f|"]
+    )
 )
 print(
     f"Maximum relative error against ThermoPack for pressure, both derivatives and volume: "
@@ -169,7 +194,12 @@ ax.scatter(
 )
 ax.scatter(flash.index, flash.beta_vapor, s=17, color="#135580", label="torch-flash")
 ax.set_xticks(flash.index, [f"{p / 1e6:g}" for p in flash.P_Pa])
-ax.set(yscale="log", xlabel="Pressure case (MPa)", ylabel="Vapor mole fraction", xlim=(-0.3, 2.3))
+ax.set(
+    yscale="log",
+    xlabel="Pressure case (MPa)",
+    ylabel="Vapor mole fraction",
+    xlim=(-0.3, 2.3),
+)
 ax.spines[["top", "right"]].set_visible(False)
 ax.grid(axis="y", alpha=0.2)
 ax.legend(frameon=False)
@@ -203,14 +233,24 @@ display(table.round(2))
 # %%
 native = timings.pivot(index="operation", columns="library", values="median_us")
 reference = native["ThermoPack"].combine_first(native["chemicals"]).dropna()
-ratios = native.loc[reference.index, ["torch-flash", "torch-flash compiled"]].div(reference, axis=0)
+ratios = native.loc[reference.index, ["torch-flash", "torch-flash compiled"]].div(
+    reference, axis=0
+)
 ratios.columns = ["Eager", "Compiled"]
 ratios = ratios.sort_values("Eager")
 fig, ax = plt.subplots(figsize=(9.4, 4.1), layout="constrained")
 for mode, color, marker in (("Eager", "#135580", "o"), ("Compiled", "#c45520", "D")):
-    ax.scatter(ratios[mode], ratios.index, s=54, color=color, marker=marker, label=mode, zorder=3)
+    ax.scatter(
+        ratios[mode],
+        ratios.index,
+        s=54,
+        color=color,
+        marker=marker,
+        label=mode,
+        zorder=3,
+    )
 ax.axvline(1, color="#505967", lw=1)
-ax.axvline(10, color="#505967", ls="--", lw=1.2, label="10× threshold")
+ax.axvline(10, color="#505967", ls="--", lw=1.2, label="10x threshold")
 ax.set(xscale="log", xlabel="Warmed median time / reference time", xlim=(0.7, None))
 ax.grid(axis="x", alpha=0.22)
 ax.spines[["right", "top"]].set_visible(False)
@@ -234,7 +274,11 @@ display(ratios.round(2).fillna("—"))
 # terms. Neither workload has an external timing comparator here.
 
 # %%
-old_times = pd.DataFrame(before["timings"]).query("library == 'torch-flash'").set_index("operation")
+old_times = (
+    pd.DataFrame(before["timings"])
+    .query("library == 'torch-flash'")
+    .set_index("operation")
+)
 comparison = pd.DataFrame(
     {
         "Baseline (ms)": old_times.median_us / 1000,
@@ -262,13 +306,15 @@ display(comparison.sort_values("Speedup", ascending=False).round(3))
 for mode in ratios:
     observed = ratios[mode].dropna()
     print(
-        f"{mode}: {int((observed <= 10).sum())} of {len(observed)} matched operations within 10×."
+        f"{mode}: {int((observed <= 10).sum())} of {len(observed)} matched operations within 10x."
     )
-print(f"Full state derivative speedup: {comparison.at['state derivatives', 'Speedup']:.1f}×.")
+print(
+    f"Full state derivative speedup: {comparison.at['state derivatives', 'Speedup']:.1f}x."
+)
 for name in comparison.index[comparison.index.str.startswith("TP flash")]:
     print(
-        f"{name}: {comparison.at[name, 'Speedup']:.1f}× speedup, "
-        f"{ratios.at[name, 'Eager']:.0f}× the ThermoPack time."
+        f"{name}: {comparison.at[name, 'Speedup']:.1f}x speedup, "
+        f"{ratios.at[name, 'Eager']:.0f}x the ThermoPack time."
     )
 
 # %% [markdown]
