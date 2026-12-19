@@ -73,16 +73,14 @@ def _log_fugacity_residual(
 
 
 def _equilibrium_residual(
-    log_phi: Callable[[Tensor, PhaseKind], Tensor],
+    log_phi: Callable[[tuple[Tensor, ...]], tuple[Tensor, ...]],
     composition: Tensor,
-    roots: tuple[PhaseKind, PhaseKind],
     log_k: Tensor,
     split: RachfordRiceResult | None = None,
 ) -> Tensor:
     """Evaluate the split equations, reusing an available material balance."""
     if split is None:
         split = rachford_rice(composition, torch.exp(log_k), tolerance=1.0e-13)
-    first = log_phi(split.liquid_composition, roots[0])
-    second = log_phi(split.vapor_composition, roots[1])
+    first, second = log_phi((split.liquid_composition, split.vapor_composition))
     # Michelsen (1982), Part II, Eq. (5), doi:10.1016/0378-3812(82)85002-4.
     return log_k - (first - second)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Callable
 from functools import partial
 from typing import cast
 
@@ -18,7 +17,7 @@ from torch_flash.properties.state import StateModel
 from torch_flash.solvers import minimize_dense_trust_region
 from torch_flash.types import ChemicalState, FlashResult, PhaseKind
 
-from ._fugacity import _fixed_tp_log_phi
+from ._fugacity import _isothermal_phases, _PhaseEvaluator
 
 
 def solve_generalized_rachford_rice(
@@ -76,49 +75,49 @@ def solve_generalized_rachford_rice(
         dtype=z.dtype,
         device=z.device,
     )
+    # Rachford and Rice (1952), Eq. (6), doi:10.2118/952327-G.
+    # In the multiphase extension, only the
+    # denominator depends on the non-reference phase fractions.
+    numerator = z * differences
+    denominator = 1.0 + beta @ differences
+    factors = beta.new_tensor([0.5**i for i in range(30)])[:, None]
     converged = False
     for _iteration in range(1, max_iterations + 1):
-        denominator = 1.0 + torch.einsum("p,pi->i", beta, differences)
-        residual = torch.sum(z[None, :] * differences / denominator[None, :], dim=1)
+        residual = (numerator / denominator).sum(dim=1)
         if float(residual.detach().abs().max()) <= tolerance:
             converged = True
             break
-        jacobian = -torch.einsum(
-            "i,pi,qi->pq",
-            z / denominator.square(),
-            differences,
-            differences,
-        )
+        # The Jacobian is a weighted Gram matrix of the K - 1 rows.
+        jacobian = -(differences * (z / denominator.square())) @ differences.mT
         try:
             step = torch.linalg.solve(jacobian, -residual)
         except torch.linalg.LinAlgError:
             step = -0.05 * residual
-        factor = 1.0
-        accepted = False
-        for _ in range(30):
-            candidate = beta + factor * step
-            candidate_denominator = 1.0 + torch.einsum("p,pi->i", candidate, differences)
-            if (
-                bool((candidate.detach() > 0.0).all())
-                and float(candidate.detach().sum()) < 1.0
-                and bool((candidate_denominator.detach() > 0.0).all())
-            ):
-                beta = candidate
-                accepted = True
-                break
-            factor *= 0.5
-        if not accepted:
+        # Keep the first admissible halving. Evaluate the simplex constraints
+        # and denominator signs together instead of synchronizing each trial.
+        candidates = beta + factors * step
+        denominators = 1.0 + candidates @ differences
+        admissible = (
+            (candidates > 0.0).all(dim=1)
+            & (candidates.sum(dim=1) < 1.0)
+            & (denominators > 0.0).all(dim=1)
+        )
+        if bool(admissible.any()):
+            first = admissible.to(torch.int64).argmax()
+            beta = candidates[first]
+            denominator = denominators[first]
+        else:
             beta = torch.clamp(beta - 0.01 * residual, min=1.0e-10)
             beta = beta / max(1.0, float(beta.sum() + 1.0e-10)) * 0.95
-    iteration = _iteration
+            denominator = 1.0 + beta @ differences
+
     fractions = torch.cat(((1.0 - beta.sum()).reshape(1), beta))
-    denominator = 1.0 + torch.einsum("p,pi->i", beta, differences)
     reference_composition = z / denominator
     phase_compositions = torch.cat(
         (reference_composition[None, :], k_values * reference_composition[None, :]),
         dim=0,
     )
-    return fractions, phase_compositions, iteration, converged
+    return fractions, phase_compositions, _iteration, converged
 
 
 def _default_multiphase_k(model: StateModel, state: ChemicalState) -> Tensor:
@@ -137,7 +136,8 @@ def _default_multiphase_k(model: StateModel, state: ChemicalState) -> Tensor:
 
 
 def _equilibrium_residual(
-    log_phi: Callable[[Tensor, PhaseKind], Tensor],
+    log_phi: _PhaseEvaluator,
+    pressure: Tensor,
     feed: Tensor,
     log_k: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor, int, bool]:
@@ -149,12 +149,8 @@ def _equilibrium_residual(
     if not rr_converged:
         return torch.full_like(log_k, torch.inf), fractions, compositions, rr_iterations, False
     normalized = compositions / compositions.sum(dim=1, keepdim=True)
-    log_phi_reference = log_phi(normalized[0], "liquid")
-    targets = []
-    for phase_index in range(1, normalized.shape[0]):
-        phase_kind: PhaseKind = "vapor" if phase_index == 1 else "liquid"
-        targets.append(log_phi_reference - log_phi(normalized[phase_index], phase_kind))
-    residual = log_k - torch.stack(targets)
+    reference, *others = log_phi(pressure, normalized.unbind(0))
+    residual = log_k - (reference - torch.stack(others))
     return residual, fractions, normalized, rr_iterations, True
 
 
@@ -229,11 +225,21 @@ def multiphase_flash(
     compositions = torch.empty(0, dtype=log_k.dtype, device=log_k.device)
     rr_iterations = 0
     newton_steps = 0
-    log_phi = _fixed_tp_log_phi(model, state.temperature, state.pressure)
-    equilibrium_residual = partial(_equilibrium_residual, log_phi, state.composition)
+    phase_roots: tuple[PhaseKind, ...] = tuple(
+        "vapor" if i == 1 else "liquid" for i in range(log_k.shape[0] + 1)
+    )
+    log_phi = _isothermal_phases(model, state.temperature, phase_roots)
+    equilibrium_residual = partial(
+        _equilibrium_residual, log_phi, state.pressure, state.composition
+    )
+    accepted = None
 
     for iteration in range(1, max_iterations + 1):
-        residual, fractions, compositions, rr_iterations, rr_converged = equilibrium_residual(log_k)
+        # A successful line search has already solved the material balance
+        # and evaluated all phase fugacities at the next iterate.
+        current = equilibrium_residual(log_k) if accepted is None else accepted
+        residual, fractions, compositions, rr_iterations, rr_converged = current
+        accepted = None
         if not rr_converged:
             log_k *= 0.8
             continue
@@ -256,23 +262,17 @@ def multiphase_flash(
                 factor = 1.0
                 for _ in range(12):
                     candidate = log_k + factor * step
-                    (
-                        candidate_residual,
-                        candidate_fractions,
-                        candidate_compositions,
-                        candidate_rr_iterations,
-                        candidate_rr_converged,
-                    ) = equilibrium_residual(candidate)
+                    trial = equilibrium_residual(candidate)
+                    candidate_residual, _, _, _, balanced = trial
                     candidate_norm = candidate_residual.detach().abs().max()
                     if (
-                        candidate_rr_converged
+                        balanced
                         and bool(torch.isfinite(candidate_norm))
                         and float(candidate_norm) < float(residual_norm.detach())
                     ):
                         log_k = candidate
-                        fractions = candidate_fractions
-                        compositions = candidate_compositions
-                        rr_iterations = candidate_rr_iterations
+                        accepted = trial
+                        _, fractions, compositions, rr_iterations, _ = trial
                         newton_steps += 1
                         break
                     factor *= 0.5
@@ -284,8 +284,7 @@ def multiphase_flash(
         log_k = log_k - (0.5 if iteration < 20 else 0.2) * residual
 
     phases = []
-    for phase_index, composition in enumerate(compositions):
-        kind: PhaseKind = "vapor" if phase_index == 1 else "liquid"
+    for composition, kind in zip(compositions, phase_roots, strict=True):
         phase_state = ChemicalState(state.temperature, state.pressure, composition)
         phases.append(phase_properties(model, phase_state, kind, caloric=False))
     if not converged:
@@ -467,7 +466,7 @@ def multiphase_trust_region_flash(
         num_classes=phase_count,
     ).mT.to(dtype=z.dtype)
 
-    fixed_log_phi = _fixed_tp_log_phi(model, state.temperature, state.pressure)
+    fixed_log_phi = _isothermal_phases(model, state.temperature, selected_phase_roots)
 
     def quantities(independent_moles: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         independent_by_phase = torch.einsum(
@@ -479,16 +478,7 @@ def multiphase_trust_region_flash(
         phase_moles = independent_by_phase + reference_selector * reference_moles
         fractions = phase_moles.sum(dim=1)
         compositions = phase_moles / fractions[:, None]
-        log_phi = torch.stack(
-            tuple(
-                fixed_log_phi(composition, phase_root)
-                for composition, phase_root in zip(
-                    compositions,
-                    selected_phase_roots,
-                    strict=True,
-                )
-            )
-        )
+        log_phi = torch.stack(fixed_log_phi(state.pressure, compositions.unbind(0)))
         chemical_potential = torch.log(compositions) + log_phi
         gibbs = torch.sum(phase_moles * chemical_potential)
         return gibbs, fractions, compositions, chemical_potential

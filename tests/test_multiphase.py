@@ -311,6 +311,7 @@ def test_generalized_rachford_rice_recovers_three_phase_balance():
         expected_fractions[1:],
         phases,
     )
+    overall.requires_grad_()
     fractions, compositions, _, converged = solve_generalized_rachford_rice(
         overall,
         k_values,
@@ -322,6 +323,13 @@ def test_generalized_rachford_rice_recovers_three_phase_balance():
         torch.einsum("p,pi->i", fractions, compositions),
         overall,
     )
+
+    # Transferring feed from phase 0 to phase 1 at fixed K has a linear inverse.
+    direction = phases[0] - x0
+    slope = torch.autograd.grad(fractions[1], overall, create_graph=True)[0] @ direction
+    curvature = torch.autograd.grad(slope, overall)[0] @ direction
+    torch.testing.assert_close(slope, torch.ones_like(slope), rtol=0, atol=1e-11)
+    torch.testing.assert_close(curvature, torch.zeros_like(curvature), rtol=0, atol=1e-11)
 
 
 def test_generalized_rachford_rice_validation(subtests):
