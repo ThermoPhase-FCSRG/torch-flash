@@ -6,7 +6,7 @@
 # Eqs. (3)-(7) and (9), Tables 2-4 and the [2022 erratum](https://doi.org/10.1021/acs.jced.2c00523).
 # The [Leachman et al. equation of state](https://doi.org/10.1063/1.3160306)
 # supplies the mass density. All four series postdate the 2013 regression.
-# No coefficients are fitted to these data.
+# We compare six torch-flash predictions without fitting any coefficients.
 #
 # - [Sakoda et al. (2015)](https://trc.nist.gov/ThermoML/10.1016/j.jct.2015.04.028.html),
 #   vibrating wire, all 20 hydrogen measurements from NIST ThermoML.
@@ -255,6 +255,138 @@ print(f"Without Betken (2024), AARD = {relative[other].abs().mean():.4f}%")
 print(f"Within reported U = {comparison.within_U.sum()}/{len(comparison)}")
 
 # %% [markdown]
+# ## Which torch-flash model best represents these measurements?
+#
+# We use the same 195 temperatures and pressures and keep the published
+# coefficients fixed. Only Muzny was developed specifically for normal
+# hydrogen. The other predictions test extrapolation to this fluid.
+#
+# - [Lohrenz, Bray and Clark](https://doi.org/10.2118/915-PA) use molar
+#   density, while [Lee, Gonzalez and Eakin](https://doi.org/10.2118/1340-PA)
+#   use mass density. Both densities come from the same Leachman volume.
+# - [One-parameter friction theory](https://doi.org/10.1016/S0378-3812%2800%2900474-X)
+#   uses its own stable SRK or PR76 root and the default n-alkane estimate
+#   of characteristic viscosity (Eq. 21). For both variants and LBC we
+#   supply $V_c=1/15508$ m³/mol from Leachman et al., Table 7.
+# - [Pedersen corresponding states](https://doi.org/10.1016/0009-2509%2884%2987009-8)
+#   uses the vapor root of the methane reference equation. The mapped
+#   temperatures exceed the 423 K upper limit of the
+#   [methane correlation](https://doi.org/10.1016/0011-2275%2875%2990010-7).
+#   The heavy-oil blend reduces to this same prediction here.
+
+# %%
+components = tf.component_set(("hydrogen",))
+z = torch.ones_like(temperature)[:, None]
+vc = eos.critical_density.reciprocal().reshape(1)
+models = {"Muzny": eta}
+for name, factory in (
+    ("Friction (PR76)", tf.peng_robinson_1976),
+    ("Friction (SRK)", tf.soave_redlich_kwong),
+):
+    cubic = factory(components)
+    v = cubic.molar_volume(temperature, pressure, z, phase="stable")
+    torch.testing.assert_close(
+        cubic.pressure(temperature, v, z), pressure, rtol=1e-10, atol=0
+    )
+    models[name] = tf.friction_theory_viscosity(
+        temperature, pressure, z, cubic, phase="stable", critical_volume=vc
+    )
+models["LBC"] = tf.lbc_viscosity(
+    temperature, volume.reciprocal(), z, components, critical_volume=vc
+)
+models["Pedersen"] = tf.corresponding_states_viscosity(
+    temperature, pressure, z, components, phase="vapor"
+)
+models["Lee"] = tf.lee_gas_viscosity(temperature, rho, eos.molar_mass)
+torch.testing.assert_close(
+    tf.heavy_oil_corresponding_states_viscosity(
+        temperature, pressure, z, components, phase="vapor"
+    ),
+    models["Pedersen"],
+    atol=0,
+    rtol=0,
+)
+native = pd.DataFrame({name: mu.numpy() for name, mu in models.items()})
+assert np.isfinite(native).all().all() and (native > 0).all().all()
+
+# %%
+all_mu = pd.concat([native, predictions.iloc[:, 1:]], axis=1)
+deviations = 100 * (all_mu.div(observed, axis=0) - 1)
+within = all_mu.sub(observed, axis=0).abs().le(uncertainty, axis=0)
+metrics = pd.DataFrame(
+    {
+        "Bias (%)": deviations.mean(),
+        "AARD (%)": deviations.abs().mean(),
+        "Max. abs. (%)": deviations.abs().max(),
+        "Within U": within.sum(),
+    }
+)
+display(metrics.round(5))
+by_study = deviations.abs().groupby(measurements.source).mean().reindex(labels)
+display(by_study.rename(index=labels).T.rename_axis("AARD (%)").round(4))
+
+# %% [markdown]
+# Lines connect predictions at the individual measured states along two
+# nominal isotherms. The lower panels enlarge the region around the
+# experimental values and omit the Lee curve. The tables above include
+# every isotherm.
+
+# %%
+fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.4), layout="constrained", dpi=140)
+styles = ["-", "-", "--", "-.", ":", "-"]
+for column, key in enumerate([("owuna2024", 283), ("betken2025", 373)]):
+    series = groups.get_group(key).sort_values("pressure_Pa")
+    x = series.pressure_Pa / 1e6
+    y = series.viscosity_Pa_s * 1e6
+    u = series.expanded_uncertainty_Pa_s * 1e6
+    for ax in axes[:, column]:
+        for j, name in enumerate(native.columns):
+            ax.plot(
+                x,
+                1e6 * native.loc[series.index, name],
+                color=colors[j],
+                ls=styles[j],
+                lw=2,
+                label=name,
+            )
+        ax.errorbar(
+            x,
+            y,
+            yerr=u,
+            fmt="o",
+            ms=4.5,
+            color="#283447",
+            mfc="white",
+            capsize=2,
+            elinewidth=1,
+            label="Measured ± U",
+            zorder=5,
+        )
+        ax.grid(alpha=0.18)
+        ax.set_ylabel("Dynamic viscosity (µPa·s)")
+    axes[0, column].set_title(
+        f"{labels[key[0]]}   ·   {series.temperature_K.mean():.2f} K", loc="left"
+    )
+    lower = 1e6 * native.drop(columns="Lee").loc[series.index].min().min()
+    axes[1, column].set(
+        xlabel="Pressure (MPa)", ylim=(lower - 0.12, (y + u).max() + 0.12)
+    )
+handles, names = axes[0, 0].get_legend_handles_labels()
+fig.legend(
+    handles, names, loc="outside upper center", ncols=7, frameon=False, fontsize=9
+)
+plt.show()
+
+# %% [markdown]
+# ## Interpretation
+#
+# Among the six torch-flash predictions, Muzny had the lowest AARD in each
+# series. Friction theory with PR76 had
+# the next lowest pooled AARD (6.4511%) and fell within $U$ for 27 of 195
+# measurements. The corresponding count for Muzny was 191. Lee predicted
+# higher viscosities than measured at every state. LBC and Pedersen predicted
+# lower values throughout. These results concern pure hydrogen only.
+#
 # The Leachman-Muzny calculation gave an AARD of 0.2713% across 195 rows
 # at 213.08-573.48 K and 0.0989-28.73 MPa. The four deviations outside the
 # authors' expanded uncertainty came from Sakoda et al. at 296.26 and
