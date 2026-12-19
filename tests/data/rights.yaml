@@ -97,6 +97,10 @@ artifacts:
     basis: CC BY 4.0 article table; columns and units normalized.
     source: https://doi.org/10.1371/journal.pone.0332157
     license: CC-BY-4.0
+  muzny_hydrogen_viscosity.csv:
+    status: generated
+    basis: Project-generated CoolProp 8.0.0 and NeqSim 3.16.0 viscosity outputs at matched normal-hydrogen states.
+    source: scripts/generate_muzny_reference.py
   neqsim_pr_flash.csv:
     status: generated
     basis: Project-generated NeqSim 3.16.0 numerical output.

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import csv
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import torch
@@ -14,6 +16,7 @@ from torch_flash import (
     friction_theory_viscosity,
     lbc_pseudocomponent_critical_volume,
     lbc_viscosity,
+    leachman_normal_hydrogen,
     lee_gas_viscosity,
     load_model_parameters,
     peng_robinson_1976,
@@ -538,3 +541,64 @@ def test_muzny_checks_custom_parameter_identity_and_shape(changes):
         evaluate_muzny_normal_hydrogen_viscosity(
             torch.tensor(40.0), torch.tensor(50.0), parameter_set=custom
         )
+
+
+def test_muzny_common_density_bank(num_regression, subtests):
+    """Isolate viscosity conventions from the Leachman pressure inversion."""
+    path = Path(__file__).with_name("data") / "muzny_hydrogen_viscosity.csv"
+    with path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 276
+    assert {(row["coolprop_version"], row["neqsim_version"]) for row in rows} == {
+        ("8.0.0", "3.16.0")
+    }
+
+    def series(key):
+        return torch.tensor([float(row[key]) for row in rows], dtype=DTYPE)
+
+    t, rho = series("temperature_K"), series("mass_density_kg_m3")
+    cp, ns = series("coolprop_viscosity_Pa_s"), series("neqsim_viscosity_Pa_s")
+    eta = evaluate_muzny_normal_hydrogen_viscosity(t, rho)
+    with subtests.test("published parameters and raw CoolProp values"):
+        # N_A differs by 0.71 ppm in the linear term, at most 0.188 ppm in the total.
+        torch.testing.assert_close(eta, cp, rtol=2e-7, atol=0.0)
+
+    source = load_model_parameters("muzny")
+    with subtests.test("replay CoolProp constants without modifying the published set"):
+        parameters = source.as_dict()
+        parameters.update(avogadro_constant=6.02214129e23, density_scale=1.0 / 0.011)
+        replay = replace(source, identifier="transport.coolprop-replay", parameters=parameters)
+        matched = evaluate_muzny_normal_hydrogen_viscosity(t, rho, parameter_set=replay)
+        torch.testing.assert_close(matched, cp, rtol=3e-14, atol=0.0)
+
+    with subtests.test("NeqSim difference due to the density-linear term"):
+        # Compare the observed shift with the independently returned CoolProp term.
+        # The two factors convert the numeric nm³ and kg/m³ convention and the
+        # erratum's SI convention to CoolProp's normalization, respectively.
+        ratio = (0.00201588 / 1e-27 - 6.022137e23) / 6.02214129e23
+        shift = ratio * series("coolprop_initial_density_Pa_s")
+        torch.testing.assert_close(eta + shift, ns, rtol=3e-14, atol=0.0)
+
+    with subtests.test("Leachman pressure, density and viscosity closure"):
+        eos = leachman_normal_hydrogen(dtype=DTYPE)
+        pressure = series("pressure_Pa")
+        volume = eos.molar_volume(t, pressure, phase="stable")
+        density = eos.molar_mass / volume
+        assert torch.all(series("pressure_residual_Pa").abs() <= 1e-10 * pressure)
+        torch.testing.assert_close(eos.pressure(t, volume), pressure, rtol=1e-10, atol=0)
+        torch.testing.assert_close(density, rho, rtol=1e-10, atol=0)
+        from_pressure = evaluate_muzny_normal_hydrogen_viscosity(t, density)
+        torch.testing.assert_close(from_pressure, eta, rtol=1e-10, atol=0)
+
+    # One entry per isotherm at 0.1 MPa, plus near-critical and dense states.
+    sample = torch.isin(series("pressure_Pa"), t.new_tensor([1e5, 1.3e6, 2e8]))
+    num_regression.check(
+        {
+            "temperature_K": t[sample].numpy(),
+            "mass_density_kg_m3": rho[sample].numpy(),
+            "muzny_Pa_s": eta[sample].numpy(),
+            "coolprop_Pa_s": cp[sample].numpy(),
+            "neqsim_Pa_s": ns[sample].numpy(),
+        },
+        default_tolerance={"rtol": 1e-5, "atol": 0.0},
+    )

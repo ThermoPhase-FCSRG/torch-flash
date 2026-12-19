@@ -45,6 +45,13 @@ to verify GERG-2008 reference conventions. NeqSim is distributed under the
 `scripts/GergReferenceProbe.java` is a project-written caller of the
 NeqSim methods. No NeqSim source or bytecode is bundled.
 
+The normal-hydrogen viscosity bank uses [CoolProp 8.0.0](https://github.com/CoolProp/CoolProp/tree/v8.0.0)
+([MIT](https://github.com/CoolProp/CoolProp/blob/v8.0.0/LICENSE),
+copyright 2012–2018 Ian H. Bell and other CoolProp developers) and the
+NeqSim version cited above. `scripts/generate_muzny_reference.py` calls both
+packages and `scripts/MuznyReferenceProbe.java` supplies the common mass
+densities. The CSV contains project-generated numerical results.
+
 ## Institutional marks
 
 The LNCC and UDESC names and logos are included solely to identify the

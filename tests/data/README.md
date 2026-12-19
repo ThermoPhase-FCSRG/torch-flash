@@ -34,8 +34,8 @@ redistribution status is unresolved live only under
 as excluded from package distributions. Keeping data out of a package does
 not by itself grant permission to publish it in a public Git repository.
 
-The machine-readable [`rights.yaml`](rights.yaml) ledger covers all 51
-declared CSV artifacts. Of these, 5 have a verified open basis, 15 are project-generated
+The machine-readable [`rights.yaml`](rights.yaml) ledger covers all 52
+declared CSV artifacts. Of these, 5 have a verified open basis, 16 are project-generated
 software outputs, and 31 are marked `not-cleared`. The audit scans recursively,
 fails if a CSV is added without an explicit rights decision, and enforces that
 locally present `not-cleared` files are confined to the ignored subdirectory.
@@ -362,6 +362,27 @@ The source authors do not endorse `torch-flash`.
 
 ## Independently generated software baselines
 
+- `muzny_hydrogen_viscosity.csv` records 276 normal-hydrogen states
+  (15–1000 K, 0.01–200 MPa). Regenerate with
+  `pixi run -e benchmarks python scripts/generate_muzny_reference.py`.
+  CoolProp 8.0.0 supplies the HEOS Hydrogen density at each temperature and
+  pressure. The generator checks single-phase status and stores the signed
+  pressure residual after switching to temperature and mass density.
+  CoolProp returns its total viscosity and three contributions in Pa s.
+  The Java adapter supplies that same mass density to NeqSim 3.16.0 and
+  records the unmodified output of `MuznyViscosityMethod`. Neither transport
+  evaluation includes an independent density solve.
+  The [Muzny erratum](https://doi.org/10.1021/acs.jced.2c00523) specifies
+  the molar virial factor \(N_A\sigma^3\) with \(N_A=6.022137\times10^{23}\)
+  mol⁻¹ and a density scale of 90.909090909 kg/m³.
+  [CoolProp](https://github.com/CoolProp/CoolProp/blob/v8.0.0/src/Backends/Helmholtz/TransportRoutines.cpp#L134)
+  uses \(6.02214129\times10^{23}\) mol⁻¹ and
+  [reduces density](https://github.com/CoolProp/CoolProp/blob/v8.0.0/src/Backends/Helmholtz/TransportRoutines.cpp#L280)
+  by multiplying its value in kg/m³ by 0.011.
+  [NeqSim](https://github.com/equinor/neqsim/blob/v3.16.0/src/main/java/neqsim/physicalproperties/methods/commonphasephysicalproperties/viscosity/MuznyViscosityMethod.java#L60-L67)
+  uses the product of the numerical values of \(\sigma^3\) in nm³ and
+  mass density in kg/m³ in the linear term. The tests isolate these
+  conventions separately from the comparison of raw viscosities.
 - `thermopack_pr78_covolume.csv` contains six homogeneous PR78 states
   generated with ThermoPack 2.2.3 for C1/NC10, its own frozen pure constants,
   its default `k12=0.04361`, and `l12=-0.05`, `0.04`, and `0.10`. Each

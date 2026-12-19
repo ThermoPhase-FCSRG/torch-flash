@@ -29,7 +29,7 @@ The detailed per-file scientific provenance is in the repository's
 [`tests/data/README.md`](https://github.com/ThermoPhase-FCSRG/torch-flash/blob/main/tests/data/README.md).
 The machine-readable
 [`tests/data/rights.yaml`](https://github.com/ThermoPhase-FCSRG/torch-flash/blob/main/tests/data/rights.yaml)
-ledger covers all 51 declared CSV artifacts. Of these, 5 have a verified open basis, 15
+ledger covers all 52 declared CSV artifacts. Of these, 5 have a verified open basis, 16
 are project-generated, and 31 are marked `not-cleared`. CI rejects an
 unclassified CSV and enforces that locally present `not-cleared` inputs are
 confined to the ignored `tests/data/not-cleared/` subdirectory. Tests that
@@ -69,8 +69,8 @@ license.
 
 ### Project-generated numerical baselines
 
-Files whose names identify ThermoPack, teqp, `thermo`, or NeqSim are independently
-generated outputs used for numerical comparison. They do not contain copied
+The repository includes independently generated ThermoPack, teqp, `thermo`,
+CoolProp and NeqSim outputs used for numerical comparison. They do not contain copied
 source code. The frozen-data manifest records the exact software version and
 model inputs or points to the generator. The third-party programs themselves
 are optional and are not bundled in `torch-flash`.
