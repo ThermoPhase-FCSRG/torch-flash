@@ -29,6 +29,29 @@ potentials. This scalar includes the temperature factor and its
 derivatives in the same node. Two calls to `torch.autograd.grad`
 share saved inputs. Additional derivatives use the tensor equations.
 
+### Which calculations share work automatically?
+
+For PR76, PR78 and SRK, the built-in fugacity calculation reuses
+pure-component parameters and volume translations at the same temperature
+and pressure. With temperature-dependent quadratic mixing, PPR78 or
+E-PPR78, it also reuses the matrix of unlike attraction parameters.
+The solver calls a custom fugacity method separately for each phase.
+
+| Calculation | Scope of reuse |
+| --- | --- |
+| Batched stability | The feed and all trial compositions share one set of parameters per state. |
+| Two-phase and multiphase flash | All phases and iterations share the parameters at fixed temperature and pressure. |
+| Bubble and dew points, phase boundaries and binary three-phase invariants | At each trial temperature and pressure, all phases share the same parameters. |
+| Fitting to observed phase compositions | Each phase pair shares one evaluation. Each objective call uses the current fitted parameters. |
+
+For `molar_enthalpy_of_mixing`, all compositions at the supplied temperature
+and pressure share the pure-component reference enthalpies. Cubic models
+evaluate the mixtures and the pure components together. GERG-2008 and
+EOS-CG do the same for batched compositions and retain the scalar density
+solver for a single mixture. CPA solves for one composition at a time.
+These operations preserve the PyTorch graph for the supplied state and
+trainable parameters. They require no runtime option.
+
 ### Differentiable Helmholtz operators
 
 For GERG-2008 and EOS-CG-2021, use the operator that matches the
