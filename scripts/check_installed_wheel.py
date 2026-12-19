@@ -137,6 +137,7 @@ def main() -> None:
     assert isinstance(cubic.__loader__, ExtensionFileLoader)
     assert isinstance(portable.__loader__, ExtensionFileLoader)
     assert numerical_solver() is cubic.solve
+    assert callable(cubic.saturation) and callable(cubic.refine_grid)
     assert hasattr(portable.Kernel, "density_hvp") and not hasattr(portable.Kernel, "tracked")
     if args.require_bridge:
         from _torch_flash_libtorch_v1 import _torch_flash_helmholtz_v1 as bridge

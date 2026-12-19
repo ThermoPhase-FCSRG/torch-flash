@@ -174,6 +174,68 @@ struct Mixture {
     }
 };
 
+// At fixed composition the two pressure roots come from the same cubic.
+// Differentiate its implicit equation and ln(phi_i) together, using the
+// phase contractions already evaluated by Mixture::phase. Peng & Robinson
+// (1976), Eqs. (4), (19)-(22). No differentiation through Cardano's formula.
+struct FugacityResponse {
+    Eigen::MatrixXd composition;
+    Eigen::VectorXd pressure, temperature;
+};
+
+FugacityResponse response(const Mixture& eos, const Vector& x, const Phase& f,
+                          bool composition, bool temperature) {
+    const int n = eos.n;
+    FugacityResponse result{Eigen::MatrixXd(n, composition ? n : 0), Eigen::VectorXd(n),
+                            Eigen::VectorXd(temperature ? n : 0)};
+    const double z = f.z, b = f.b, a = f.a;
+    const double den = (z + eos.d1 * b) * (z + eos.d2 * b);
+    const double dz_den = 2 * z + (eos.d1 + eos.d2) * b;
+    const double db_den = (eos.d1 + eos.d2) * z + 2 * eos.d1 * eos.d2 * b;
+    const double derivative = den + a + (z - b - 1) * dz_den;
+    auto differentiate = [&](auto column, double da, double db, const auto& rows) {
+        double dz = ((den + a - (z - b - 1) * db_den) * db - (z - b) * da) / derivative;
+        double d_attraction = (z / den - f.attraction) * db / b - dz / den;
+        double d_repulsion = (dz + f.attraction * da + a * d_attraction - f.repulsion * db) / b;
+        for (int i = 0; i < n; ++i) {
+            auto [drow, dpartial_b] = rows(i);
+            column[i] = d_repulsion * f.partial_b[i] + f.repulsion * dpartial_b -
+                        (dz - db) / (z - b) - 2 * (d_attraction * f.rows[i] + f.attraction * drow);
+        }
+    };
+    // A and B are both proportional to P. Column views write directly into the result.
+    differentiate(result.pressure.col(0), a, b, [&](int i) {
+        return std::pair{f.rows[i], f.partial_b[i]};
+    });
+    if (temperature) {
+        // d ln(A_ij)/d ln(T) for fixed binary interactions.
+        Vector change(n);
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j)
+                change[i] += eos.attraction_pairs(i, j) * x[j] *
+                             (0.5 * (eos.slope[i] + eos.slope[j]) - 2);
+        differentiate(result.temperature.col(0), dot(x, change), -b, [&](int i) {
+            return std::pair{change[i], -f.partial_b[i]};
+        });
+    }
+    // d x / d ln(n_j) = x_j (e_j - x). This also covers a softmax
+    // parametrization by taking the last mole number as reference.
+    for (int j = 0; j < result.composition.cols(); ++j) {
+        double da = 2 * x[j] * (f.rows[j] - a);
+        double db = x[j] * (f.partial_b[j] - b);
+        differentiate(result.composition.col(j), da, db, [&](int i) {
+            double drow = x[j] * (eos.attraction_pairs(i, j) - f.rows[i]);
+            double dpartial_b = x[j] * (2 * eos.excess_covolume(i, j) + eos.pure_b[i] +
+                                        eos.pure_b[j] - f.partial_b[i] - f.partial_b[j]);
+            return std::pair{drow, dpartial_b};
+        });
+    }
+    return result;
+}
+
+#include "cubic_saturation.hpp"
+#include "cubic_grid.hpp"
+
 py::tuple solve_cubic(double t, double p, const Array& composition, const Array& tc, const Array& pc,
                       const Array& omega, const Array& kij, const Array& lij, const std::string& mode,
                       double tolerance, int limit, py::tuple constants) {
@@ -195,5 +257,7 @@ PYBIND11_MODULE(_torch_flash_cubic_v1, module) {
     module.def("rachford_rice_binary", &material_balance::binary_split);
     module.def("rachford_rice_numpy", &material_balance::precise_split);
     module.def("rachford_rice", &material_balance::fractions);
+    module.def("refine_grid", &refine_grid, "Correct three-phase cubic grid seeds at fixed T,P.");
+    module.def("saturation", &saturation, "Correct a cubic phase boundary in log coordinates.");
     module.def("solve", &solve_cubic, "Solve a regular multicomponent scalar equilibrium in float64.");
 }

@@ -19,6 +19,12 @@ The shared equilibrium solver uses unmodified Eigen 3.4.1 headers from cmeel-eig
   a compensated correction for both fractions and compositions. It falls
   back to double-double arithmetic when the correction is unreliable or
   the compiled module is unavailable.
+- The [saturation corrector](cubic_saturation.hpp) and the
+  [three-phase grid corrector](cubic_grid.hpp) share derivatives of
+  log fugacity in [cubic.cpp](cubic.cpp). Fixed quadratic interactions
+  support a full CPU float64 continuation in one call. The Python layer
+  retries unresolved traces point by point. Tracked inputs and customized
+  models retain the PyTorch equations.
 - Cubic mixtures with at least three components and multiparameter mixtures
   with at least two components share the [stability and TP flash search](equilibrium.hpp). Eigen solves the
   constrained Newton equations and checks the lowest curvature. The
