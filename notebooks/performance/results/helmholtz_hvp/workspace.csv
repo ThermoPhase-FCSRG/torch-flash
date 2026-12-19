@@ -1,0 +1,17 @@
+case,model,species,operation,peak_live_bytes,largest_request_bytes,returned_bytes
+1,GERG-2008,2,product,528,32,16
+1,GERG-2008,2,matrix,1200,128,32
+11,GERG-2008,3,product,680,40,24
+11,GERG-2008,3,matrix,1824,200,72
+21,GERG-2008,5,product,984,56,40
+21,GERG-2008,5,matrix,3456,392,200
+31,GERG-2008,8,product,1440,80,64
+31,GERG-2008,8,matrix,6864,800,512
+41,GERG-2008,21,product,3416,184,168
+41,GERG-2008,21,matrix,34944,4232,3528
+51,EOS-CG-2021,2,product,528,32,16
+51,EOS-CG-2021,2,matrix,1200,128,32
+61,EOS-CG-2021,2,product,528,32,16
+61,EOS-CG-2021,2,matrix,1200,128,32
+71,EOS-CG-2021,3,product,680,40,24
+71,EOS-CG-2021,3,matrix,1824,200,72

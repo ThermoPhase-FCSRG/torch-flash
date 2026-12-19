@@ -627,13 +627,13 @@ assert (
 # %% [markdown]
 # ## Native GERG batch scaling
 #
-# The state axis is now native throughout reducing functions, Helmholtz term
-# evaluation, pressure autodiff, caloric derivatives, and the phase-specific
-# density solve. The density root first advances one conventional seed for the
-# complete batch, then applies a multi-seed search only to the failed subset.
-# Vectorized finite-difference slopes locate each root; when any input or
-# fitted parameter requires a gradient, one exact Newton correction restores
-# the implicit derivative.
+# The reducing functions, Helmholtz terms, pressure derivatives and density
+# solve share a batch dimension. The solver starts with one density estimate
+# per state and retries failed states from multiple estimates. The archived
+# timings here predate the change to second-order implicit differentiation.
+# When derivatives are requested, the current implementation applies two
+# differentiable Newton corrections at a converged simple root to recover
+# its local slope and curvature.
 
 # %%
 batch_scaling = pd.DataFrame(batch_records)

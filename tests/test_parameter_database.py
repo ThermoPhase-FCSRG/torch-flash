@@ -719,6 +719,7 @@ def test_legacy_multifluid_api_and_parameter_ids_redirect_to_multiparameter():
             "multiparameter.eos-cg-2021",
             "multiparameter.gerg-2008",
             "multiparameter.gerg-2008-hydrogen-2021",
+            "multiparameter.gerg-2008-iso",
         )
 
     canonical = load_model_parameters("multiparameter.gerg-2008")

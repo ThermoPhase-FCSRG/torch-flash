@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Protocol
+from typing import Protocol, TypeGuard
 
 import torch
 from torch import Tensor
 
 from torch_flash.constants import STANDARD_PRESSURE, R
+from torch_flash.eos import CPAEOS, CubicEOS, MultiparameterEOS
 from torch_flash.standard_state import StandardState
 from torch_flash.types import ChemicalState, PhaseKind, PhaseProperties
 
@@ -193,6 +193,11 @@ class ThermodynamicDerivatives:
     dgibbs_dpressure: Tensor
 
 
+def _gas_constant(model: StateModel) -> Tensor | float:
+    """Use the same gas constant as the pressure equation and density root."""
+    return model.gas_constant if isinstance(model, MultiparameterEOS) else R
+
+
 def _log_fugacities_from_coefficients(
     log_fugacity_coefficients: Tensor,
     pressure: Tensor,
@@ -204,45 +209,18 @@ def _log_fugacities_from_coefficients(
     return torch.log(safe_x) + log_fugacity_coefficients + reduced_pressure
 
 
-def _log_fugacities(
-    model: StateModel,
-    temperature: Tensor,
-    pressure: Tensor,
-    composition: Tensor,
-    phase: PhaseKind,
-) -> Tensor:
-    """Return ``ln(f_i / p_standard)`` using the model fugacity coefficients."""
-    log_phi = model.log_fugacity_coefficients(temperature, pressure, composition, phase)
-    return _log_fugacities_from_coefficients(log_phi, pressure, composition)
-
-
 def _chemical_potentials_from_log_fugacities(
     log_fugacity: Tensor,
     temperature: Tensor,
     standard_state: StandardState | None,
+    gas_constant: Tensor | float,
 ) -> Tensor:
     """Return chemical potentials from dimensionless log fugacities."""
     temperature_by_component = temperature[..., None]
-    departure = R * temperature_by_component * log_fugacity
+    departure = gas_constant * temperature_by_component * log_fugacity
     if standard_state is None:
         return departure
     return standard_state.chemical_potential(temperature) + departure
-
-
-def _chemical_potentials(
-    model: StateModel,
-    temperature: Tensor,
-    pressure: Tensor,
-    composition: Tensor,
-    phase: PhaseKind,
-    standard_state: StandardState | None = None,
-) -> Tensor:
-    log_fugacity = _log_fugacities(model, temperature, pressure, composition, phase)
-    return _chemical_potentials_from_log_fugacities(
-        log_fugacity,
-        temperature,
-        standard_state,
-    )
 
 
 def log_fugacities_tv(
@@ -294,14 +272,15 @@ def log_fugacities_tv(
     if bool((~torch.isfinite(moles)).any() | (moles <= 0.0).any()):
         raise ValueError("moles must be finite and strictly positive")
 
-    residual_mu_rt: Tensor = torch.func.jacrev(
-        lambda current_moles: model.residual_helmholtz_rt(
-            temperature,
-            volume,
-            current_moles,
-        )
-    )(moles)
-    ideal_log_fugacity = torch.log(moles * R * temperature / (volume * STANDARD_PRESSURE))
+    if isinstance(model, MultiparameterEOS):
+        residual_mu_rt = model._reduced_chemical_potentials(temperature, volume, moles)
+    else:
+        residual_mu_rt = torch.func.jacrev(
+            lambda n: model.residual_helmholtz_rt(temperature, volume, n)
+        )(moles)
+    ideal_log_fugacity = torch.log(
+        moles * _gas_constant(model) * temperature / (volume * STANDARD_PRESSURE)
+    )
     return ideal_log_fugacity + residual_mu_rt
 
 
@@ -338,6 +317,39 @@ def fugacities_tv(
         nonfinite inputs.
     """
     return STANDARD_PRESSURE * torch.exp(log_fugacities_tv(model, temperature, volume, moles))
+
+
+def _has_shared_root(model: StateModel) -> TypeGuard[CubicEOS | CPAEOS | MultiparameterEOS]:
+    """Use native joint evaluations without bypassing subclass overrides."""
+    # Helmholtz models already call the instance's molar_volume inside
+    # _phase_values. Cubic models compute the volume from the selected root.
+    return (
+        type(model) in (CubicEOS, CPAEOS, MultiparameterEOS)
+        and "log_fugacity_coefficients" not in vars(model)
+        and "select_z" not in vars(model)
+        and (type(model) is not CubicEOS or "molar_volume" not in vars(model))
+    )
+
+
+def _caloric_phase_values(
+    model: CubicEOS | CPAEOS | MultiparameterEOS,
+    temperature: Tensor,
+    pressure: Tensor,
+    composition: Tensor,
+    phase: PhaseKind,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Return Z, volume, log phi and residual enthalpy from one scalar root."""
+    gas_constant = _gas_constant(model)
+
+    def gibbs_over_t(t: Tensor) -> tuple[Tensor, tuple[Tensor, Tensor, Tensor]]:
+        z_factor, volume, log_phi = model._phase_values(t, pressure, composition, phase)
+        return gas_constant * torch.sum(composition * log_phi), (z_factor, volume, log_phi)
+
+    # Keep the primal properties from the same root as the temperature derivative.
+    derivative, (z_factor, volume, log_phi) = torch.func.grad(gibbs_over_t, has_aux=True)(
+        temperature
+    )
+    return z_factor, volume, log_phi, -temperature.square() * derivative
 
 
 def phase_properties(
@@ -397,43 +409,53 @@ def phase_properties(
     interior composition because logarithmic composition derivatives are
     singular on the simplex boundary.
     """
+    gas_constant = _gas_constant(model)
     temperature = state.temperature
     pressure = state.pressure
     composition = state.composition
-    z_factor = model.select_z(temperature, pressure, composition, phase)
-    volume = model.molar_volume(temperature, pressure, composition, phase)
-    log_phi = model.log_fugacity_coefficients(temperature, pressure, composition, phase)
+    scalar_caloric = caloric and temperature.ndim == pressure.ndim == 0 and composition.ndim == 1
+    residual_enthalpy: Tensor | None = None
+    if scalar_caloric and _has_shared_root(model):
+        z_factor, volume, log_phi, residual_enthalpy = _caloric_phase_values(
+            model, temperature, pressure, composition, phase
+        )
+    elif _has_shared_root(model):
+        z_factor, volume, log_phi = model._phase_values(temperature, pressure, composition, phase)
+    else:
+        z_factor = model.select_z(temperature, pressure, composition, phase)
+        volume = model.molar_volume(temperature, pressure, composition, phase)
+        if scalar_caloric:
+            # Keep custom volume and root selection outside the temperature transform.
+            def gibbs_over_t(t: Tensor) -> tuple[Tensor, Tensor]:
+                coefficients = model.log_fugacity_coefficients(t, pressure, composition, phase)
+                return gas_constant * torch.sum(composition * coefficients), coefficients
+
+            derivative, log_phi = torch.func.grad(gibbs_over_t, has_aux=True)(temperature)
+            residual_enthalpy = -temperature.square() * derivative
+        else:
+            log_phi = model.log_fugacity_coefficients(temperature, pressure, composition, phase)
     log_fugacity = _log_fugacities_from_coefficients(log_phi, pressure, composition)
     fugacity = STANDARD_PRESSURE * torch.exp(log_fugacity)
     chemical_potentials = _chemical_potentials_from_log_fugacities(
         log_fugacity,
         temperature,
         standard_state,
+        gas_constant,
     )
-    reduced_chemical_potentials = chemical_potentials / (R * temperature[..., None])
+    reduced_chemical_potentials = chemical_potentials / (gas_constant * temperature[..., None])
     gibbs = torch.sum(composition * chemical_potentials, dim=-1)
-    pressure_volume_over_rt = pressure * volume / (R * temperature)
+    pressure_volume_over_rt = pressure * volume / (gas_constant * temperature)
     helmholtz = gibbs - pressure * volume
-    reduced_gibbs = gibbs / (R * temperature)
-    reduced_helmholtz = helmholtz / (R * temperature)
+    reduced_gibbs = gibbs / (gas_constant * temperature)
+    reduced_helmholtz = helmholtz / (gas_constant * temperature)
     reduced_residual_gibbs = torch.sum(composition * log_phi, dim=-1)
     reduced_residual_helmholtz = (
         reduced_residual_gibbs - pressure_volume_over_rt + 1.0 + torch.log(pressure_volume_over_rt)
     )
 
-    residual_enthalpy: Tensor | None = None
     residual_entropy: Tensor | None = None
-    if caloric and temperature.ndim == 0 and composition.ndim == 1:
-
-        def residual_gibbs_over_t(current_temperature: Tensor) -> Tensor:
-            current_log_phi = model.log_fugacity_coefficients(
-                current_temperature, pressure, composition, phase
-            )
-            return R * torch.sum(composition * current_log_phi)
-
-        derivative = torch.func.grad(residual_gibbs_over_t)(temperature)
-        residual_enthalpy = -temperature.square() * derivative
-        residual_gibbs = R * temperature * torch.sum(composition * log_phi)
+    if residual_enthalpy is not None:
+        residual_gibbs = gas_constant * temperature * reduced_residual_gibbs
         residual_entropy = (residual_enthalpy - residual_gibbs) / temperature
 
     properties = PhaseProperties(
@@ -503,6 +525,18 @@ def state_derivatives(
     The phase root is not differentiated through a root-switching event.
     Derivatives near coalescing roots or the composition-simplex boundary can
     be ill-conditioned even when the underlying property value is finite.
+
+    For any intensive output ``h``, let ``D_j = dh/dn_j`` at a total of one
+    mole, with mole numbers expressed in mol. The chain rule gives both
+    composition Jacobians from the same mole-number derivatives.
+
+    1. For logits ``u_j = ln(x_j)``, normalizing ``n_j = exp(u_j)`` gives
+       the softmax composition. Thus ``dh/du_j = x_j D_j``.
+    2. Increasing an independent fraction ``x_j`` at fixed total decreases
+       the last fraction by the same amount. Thus ``dh/dx_j = D_j - D_last``.
+
+    Both transformations retain the supplied last fraction even when
+    subtracting the other fractions from unity would round it to zero.
     """
     if state.temperature.ndim != 0 or state.pressure.ndim != 0:
         raise ValueError("state_derivatives currently accepts one scalar T-P state")
@@ -511,138 +545,51 @@ def state_derivatives(
     if bool((state.composition <= 0.0).any()):
         raise ValueError("state_derivatives requires strictly positive mole fractions")
 
-    def composition_from_logits(logit_values: Tensor) -> Tensor:
-        return torch.softmax(logit_values, dim=-1)
+    gas_constant = _gas_constant(model)
 
-    def composition_from_independent(independent: Tensor) -> Tensor:
-        return torch.cat((independent, (1.0 - independent.sum()).reshape(1)))
-
-    def composition_from_moles(moles: Tensor) -> Tensor:
-        return moles / moles.sum()
-
-    def log_phi_at(composition: Tensor, temperature: Tensor, pressure: Tensor) -> Tensor:
-        return model.log_fugacity_coefficients(
-            temperature,
-            pressure,
-            composition,
-            phase,
+    def properties_from_moles(
+        moles: Tensor, temperature: Tensor, pressure: Tensor
+    ) -> tuple[tuple[Tensor, ...], tuple[Tensor, Tensor, Tensor]]:
+        composition = moles / moles.sum()
+        if _has_shared_root(model):
+            _, volume, log_phi = model._phase_values(temperature, pressure, composition, phase)
+        else:
+            log_phi = model.log_fugacity_coefficients(temperature, pressure, composition, phase)
+            volume = model.molar_volume(temperature, pressure, composition, phase)
+        log_fugacity = _log_fugacities_from_coefficients(log_phi, pressure, composition)
+        chemical_potential = _chemical_potentials_from_log_fugacities(
+            log_fugacity, temperature, standard_state, gas_constant
         )
+        gibbs = torch.sum(composition * chemical_potential)
+        values = log_phi, log_fugacity, chemical_potential, volume, gibbs
+        return values, (log_phi, log_fugacity, chemical_potential)
 
-    def log_fugacity_at(composition: Tensor, temperature: Tensor, pressure: Tensor) -> Tensor:
-        return _log_fugacities(
-            model,
-            temperature,
-            pressure,
-            composition,
-            phase,
-        )
+    # Share each property evaluation between all reverse-mode derivatives and
+    # retain the values needed to differentiate the exponentials and mu/(RT).
+    jacobians, (log_phi, log_fugacity, chemical_potential) = torch.func.jacrev(
+        properties_from_moles, argnums=(0, 1, 2), has_aux=True
+    )(state.composition, state.temperature, state.pressure)
+    (
+        (dlog_phi_dmoles, dlog_phi_dt, dlog_phi_dp),
+        (dlog_fugacity_dmoles, dlog_fugacity_dt, dlog_fugacity_dp),
+        (dmu_dmoles, dmu_dt, dmu_dp),
+        (dvolume_dmoles, dvolume_dt, dvolume_dp),
+        (_, dg_dt, dg_dp),
+    ) = jacobians
 
-    def mu_at(composition: Tensor, temperature: Tensor, pressure: Tensor) -> Tensor:
-        return _chemical_potentials(
-            model,
-            temperature,
-            pressure,
-            composition,
-            phase,
-            standard_state,
-        )
+    # Eq. (1) above. On the one-mole basis, n_j = exp(u_j) = x_j in mol.
+    dlog_phi_dlogits = dlog_phi_dmoles * state.composition
+    dlog_fugacity_dlogits = dlog_fugacity_dmoles * state.composition
+    dmu_dlogits = dmu_dmoles * state.composition
+    dvolume_dlogits = dvolume_dmoles * state.composition
 
-    def volume_at(composition: Tensor, temperature: Tensor, pressure: Tensor) -> Tensor:
-        return model.molar_volume(temperature, pressure, composition, phase)
+    # Eq. (2) above. Transfer each mole increment from the last component.
+    dlog_phi_dindependent = dlog_phi_dmoles[:, :-1] - dlog_phi_dmoles[:, -1:]
+    dlog_fugacity_dindependent = dlog_fugacity_dmoles[:, :-1] - dlog_fugacity_dmoles[:, -1:]
+    dmu_dindependent = dmu_dmoles[:, :-1] - dmu_dmoles[:, -1:]
+    dvolume_dindependent = dvolume_dmoles[:-1] - dvolume_dmoles[-1:]
 
-    logits = torch.log(torch.clamp_min(state.composition, 1.0e-300))
-    independent = state.composition[:-1]
-    unit_moles = state.composition
-
-    PropertyFunction = Callable[[Tensor, Tensor, Tensor], Tensor]
-
-    def apply_logits(function: PropertyFunction, current: Tensor) -> Tensor:
-        return function(
-            composition_from_logits(current),
-            state.temperature,
-            state.pressure,
-        )
-
-    def apply_independent(function: PropertyFunction, current: Tensor) -> Tensor:
-        return function(
-            composition_from_independent(current),
-            state.temperature,
-            state.pressure,
-        )
-
-    def apply_moles(function: PropertyFunction, current: Tensor) -> Tensor:
-        return function(
-            composition_from_moles(current),
-            state.temperature,
-            state.pressure,
-        )
-
-    dlog_phi_dlogits = torch.func.jacrev(lambda value: apply_logits(log_phi_at, value))(logits)
-    dlog_phi_dindependent = torch.func.jacrev(lambda value: apply_independent(log_phi_at, value))(
-        independent
-    )
-    dlog_phi_dmoles = torch.func.jacrev(lambda value: apply_moles(log_phi_at, value))(unit_moles)
-    dlog_phi_dt = torch.func.jacrev(lambda t: log_phi_at(state.composition, t, state.pressure))(
-        state.temperature
-    )
-    dlog_phi_dp = torch.func.jacrev(lambda p: log_phi_at(state.composition, state.temperature, p))(
-        state.pressure
-    )
-
-    dlog_fugacity_dlogits = torch.func.jacrev(lambda value: apply_logits(log_fugacity_at, value))(
-        logits
-    )
-    dlog_fugacity_dindependent = torch.func.jacrev(
-        lambda value: apply_independent(log_fugacity_at, value)
-    )(independent)
-    dlog_fugacity_dmoles = torch.func.jacrev(lambda value: apply_moles(log_fugacity_at, value))(
-        unit_moles
-    )
-    dlog_fugacity_dt = torch.func.jacrev(
-        lambda t: log_fugacity_at(state.composition, t, state.pressure)
-    )(state.temperature)
-    dlog_fugacity_dp = torch.func.jacrev(
-        lambda p: log_fugacity_at(state.composition, state.temperature, p)
-    )(state.pressure)
-
-    dmu_dlogits = torch.func.jacrev(lambda value: apply_logits(mu_at, value))(logits)
-    dmu_dindependent = torch.func.jacrev(lambda value: apply_independent(mu_at, value))(independent)
-    dmu_dmoles = torch.func.jacrev(lambda value: apply_moles(mu_at, value))(unit_moles)
-    dmu_dt = torch.func.jacrev(lambda t: mu_at(state.composition, t, state.pressure))(
-        state.temperature
-    )
-    dmu_dp = torch.func.jacrev(lambda p: mu_at(state.composition, state.temperature, p))(
-        state.pressure
-    )
-
-    dvolume_dlogits = torch.func.jacrev(lambda value: apply_logits(volume_at, value))(logits)
-    dvolume_dindependent = torch.func.jacrev(lambda value: apply_independent(volume_at, value))(
-        independent
-    )
-    dvolume_dmoles = torch.func.jacrev(lambda value: apply_moles(volume_at, value))(unit_moles)
-    dvolume_dt = torch.func.jacrev(lambda t: volume_at(state.composition, t, state.pressure))(
-        state.temperature
-    )
-    dvolume_dp = torch.func.jacrev(lambda p: volume_at(state.composition, state.temperature, p))(
-        state.pressure
-    )
-
-    def gibbs(t: Tensor, p: Tensor) -> Tensor:
-        mu = mu_at(state.composition, t, p)
-        return torch.sum(state.composition * mu)
-
-    dg_dt = torch.func.grad(lambda t: gibbs(t, state.pressure))(state.temperature)
-    dg_dp = torch.func.grad(lambda p: gibbs(state.temperature, p))(state.pressure)
-
-    log_fugacity = _log_fugacities(
-        model,
-        state.temperature,
-        state.pressure,
-        state.composition,
-        phase,
-    )
     fugacity = STANDARD_PRESSURE * torch.exp(log_fugacity)
-    log_phi = log_phi_at(state.composition, state.temperature, state.pressure)
     phi = torch.exp(log_phi)
     dphi_dlogits = phi[:, None] * dlog_phi_dlogits
     dphi_dindependent = phi[:, None] * dlog_phi_dindependent
@@ -655,19 +602,11 @@ def state_derivatives(
     dfugacity_dt = fugacity * dlog_fugacity_dt
     dfugacity_dp = fugacity * dlog_fugacity_dp
 
-    chemical_potential = _chemical_potentials(
-        model,
-        state.temperature,
-        state.pressure,
-        state.composition,
-        phase,
-        standard_state,
-    )
-    rt = R * state.temperature
+    rt = gas_constant * state.temperature
     dreduced_mu_dlogits = dmu_dlogits / rt
     dreduced_mu_dindependent = dmu_dindependent / rt
     dreduced_mu_dmoles = dmu_dmoles / rt
-    dreduced_mu_dt = dmu_dt / rt - chemical_potential / (R * state.temperature.square())
+    dreduced_mu_dt = dmu_dt / rt - chemical_potential / (gas_constant * state.temperature.square())
     dreduced_mu_dp = dmu_dp / rt
 
     return ThermodynamicDerivatives(

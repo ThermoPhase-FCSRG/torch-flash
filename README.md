@@ -38,6 +38,12 @@ The default package is also available from PyPI:
 python -m pip install torch-flash
 ```
 
+Platform wheels built from this source include the cubic and Helmholtz
+CPU kernels. The library selects the compatible implementation at runtime.
+Ordinary use requires no compiler or extra installation. See the
+[build notes](src/native/README.md) for source installs and the
+[performance guide](docs/performance.md) for measured coverage.
+
 The Conda-Forge package currently provides the default capability. Optional
 package capabilities are available from PyPI through the `groups`, `intel`,
 and `gpu` extras:

@@ -266,6 +266,15 @@ More generally, for any response \(F(T,V,\mathbf{x})\),
 These identities are the common calculation behind the two response
 derivatives and the Venkatarathnam–Oellrich parameter.
 
+Given the molar volume, each call to `phase_response_derivatives` or
+`phase_identification_parameter` evaluates the explicit pressure once for
+the entire batch. Each pressure depends only on
+the corresponding \(T,V,\mathbf{x}\). Differentiating the sum of pressures
+with respect to the temperature and volume arrays therefore gives \(P_T\)
+and \(P_V\) for each state. `torch.func.grad` computes both arrays in one
+reverse pass. Further differentiation preserves the dependence on the
+selected root, the state variables and trainable model parameters.
+
 ## Li pseudo-critical temperature
 
 The pseudo-critical mixing rule was proposed by
@@ -450,11 +459,14 @@ The same quantity can be evaluated without expanding the fraction:
 \dot V.
 \]
 
-`torch-flash` uses this second form with nested forward-mode
-`torch.func.jvp` evaluations. It avoids finite-difference steps and preserves
-the graph through \(T\), \(P\), composition, the selected molar volume, and
-trainable model parameters. The criterion has units
-\(\mathrm{Pa^{-1}\,K^{-1}}\):
+`phase_response_derivatives` uses this chain rule for both isothermal
+compressibility and thermal expansion. It sums each response over the batch,
+then uses `torch.func.jacrev` to differentiate the two sums with respect to
+temperature and volume. Because the states are independent, each row of
+the Jacobian gives the partial derivatives of one response at every state.
+
+The following decision rule uses the constant-pressure derivative of
+isothermal compressibility in \(\mathrm{Pa^{-1}\,K^{-1}}\).
 
 \[
 \begin{cases}
@@ -510,8 +522,9 @@ P_{TT}+2P_{VT}\dot V+P_{VV}\dot V^2
 -\alpha_P^2.
 \]
 
-`torch-flash` again evaluates the response chain rule with nested forward-mode
-JVPs. The score has units \(\mathrm{K^{-2}}\), and Bennett's decision is
+The second row of the response Jacobian supplies the partial derivatives
+of \(\alpha_P\) for the chain rule. The resulting score has units
+\(\mathrm{K^{-2}}\), and Bennett's decision is
 
 \[
 \begin{cases}
@@ -559,11 +572,11 @@ decision boundary. If \(P_T<0\), the sign relation reverses; if \(P_T=0\),
 \(\Pi\) is undefined. The published criterion assumes the conventional
 positive-\(P_T\) states for which the equivalence is used.
 
-The implementation evaluates \(P_T\), \(P_V\), \(P_{VT}\), and \(P_{VV}\)
-with nested `torch.func.jvp` calls. For a leading state batch, every pressure
-output depends only on the corresponding \(T,V,\mathbf{x}\) input. Directional
-derivatives along all-one \(T\) or \(V\) tangents therefore recover the
-independent Jacobian diagonals without constructing a dense batch Jacobian.
+`phase_identification_parameter` retains \(P_T\) and \(P_V\) from the first
+reverse pass. A second call to `torch.func.grad` differentiates the sum of
+\(P_V\) over the batch with respect to temperature and volume. This gives
+\(P_{VT}\) and \(P_{VV}\) for each state without forming a dense Jacobian
+across states.
 
 The calculation rejects \(P_V\geq0\) as mechanically unstable. It also guards
 the two denominators using

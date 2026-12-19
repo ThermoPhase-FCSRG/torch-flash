@@ -445,3 +445,20 @@ def test_dense_trust_region_subproblem_covers_hard_and_shifted_cases():
         max_subproblem_iterations=80,
     )
     assert torch.linalg.vector_norm(shifted_step) <= 0.25000001
+
+
+def test_trust_region_retains_minimum_norm_solution_along_a_flat_direction():
+    # The quadratic depends only on s1+s2. Its minimum is attained along
+    # s1+s2=0.5, and the unique minimum-norm step is (0.25, 0.25).
+    gradient = torch.full((2,), -0.5, dtype=torch.float64)
+    curvature = torch.ones((2, 2), dtype=torch.float64)
+    for radius in (1.0, 3.0):
+        step = trust_region_module._dense_trust_region_step(
+            gradient,
+            curvature,
+            gradient.new_tensor(radius),
+            subproblem_tolerance=1.0e-12,
+            max_subproblem_iterations=80,
+        )
+        torch.testing.assert_close(step, torch.full_like(step, 0.25), rtol=1e-15, atol=0.0)
+        torch.testing.assert_close(curvature @ step, -gradient, rtol=1e-15, atol=0.0)

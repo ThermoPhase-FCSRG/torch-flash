@@ -538,54 +538,46 @@ class CPAEOS(nn.Module):
         molar_density = torch.broadcast_to(molar_density, batch_shape)
         x = torch.broadcast_to(x, (*batch_shape, self.ncomponents))
         strength = self.association_strength(temperature, molar_density, x)
-        active = self.site_types >= 0
-        site_fraction = torch.ones(
-            (*batch_shape, self.ncomponents, self.site_types.shape[-1]),
-            dtype=x.dtype,
-            device=x.device,
-        )
-        for _ in range(self.association_iterations):
-            bonded_sum = torch.einsum(
-                "...j,...jb,...iajb->...ia",
-                x,
-                site_fraction,
-                strength,
-            )
-            update = 1.0 / (1.0 + molar_density[..., None, None] * bonded_sum)
-            update = torch.where(active, update, torch.ones_like(update))
-            site_fraction = 0.5 * site_fraction + 0.5 * update
-
-        # Newton refinement uses the analytic mass-action Jacobian. A
-        # positivity-limited step replaces dozens of slowly convergent Picard
-        # iterations in strongly associating liquids while retaining a fixed,
-        # differentiable workload suitable for torch.compile and accelerators.
         nsites = self.site_types.shape[-1]
         system_size = self.ncomponents * nsites
-        flattened_strength = strength.reshape(*batch_shape, system_size, system_size)
+        active = (self.site_types >= 0).reshape(system_size)
         site_weights = (
             x[..., :, None]
             .expand(*batch_shape, self.ncomponents, nsites)
             .reshape(*batch_shape, system_size)
         )
-        flattened_active = active.reshape(system_size)
+        # Kontogeorgis and Folas, Thermodynamic Models for Industrial Applications
+        # (2010), Eq. (9.2). Each site pair contributes rho * x_j * Delta_AiBj
+        # to every mass-action update and its Jacobian at fixed (T, rho, x).
+        coupling = (
+            molar_density[..., None, None]
+            * strength.reshape(*batch_shape, system_size, system_size)
+            * site_weights[..., None, :]
+        )
+
+        def bonded(sites: Tensor) -> Tensor:
+            return (coupling @ sites.unsqueeze(-1)).squeeze(-1)
+
+        ones = torch.ones_like(site_weights)
+        site_fraction = ones
+        for _ in range(self.association_iterations):
+            update = (1.0 + bonded(site_fraction)).reciprocal()
+            site_fraction = 0.5 * site_fraction + 0.5 * torch.where(active, update, ones)
+
+        # Newton refinement uses the analytic mass-action Jacobian. A
+        # positivity-limited step replaces dozens of slowly convergent Picard
+        # iterations in strongly associating liquids while retaining a fixed,
+        # differentiable workload suitable for torch.compile and accelerators.
         identity = torch.eye(system_size, dtype=x.dtype, device=x.device)
         for _ in range(self.association_newton_iterations):
-            flattened_sites = site_fraction.reshape(*batch_shape, system_size)
-            bonded_sum = torch.einsum(
-                "...j,...jb,...iajb->...ia",
-                x,
-                site_fraction,
-                strength,
-            ).reshape(*batch_shape, system_size)
-            residual = flattened_sites.reciprocal() - 1.0 - molar_density[..., None] * bonded_sum
-            jacobian = -torch.diag_embed(flattened_sites.reciprocal().square())
-            jacobian = jacobian - (
-                molar_density[..., None, None] * flattened_strength * site_weights[..., None, :]
-            )
-            residual = torch.where(flattened_active, residual, flattened_sites - 1.0)
-            jacobian = torch.where(flattened_active[:, None], jacobian, identity)
+            # Rearranging Eq. (9.2) gives F(X) = 1/X - 1 - coupling @ X.
+            reciprocal = site_fraction.reciprocal()
+            residual = reciprocal - 1.0 - bonded(site_fraction)
+            jacobian = -torch.diag_embed(reciprocal.square()) - coupling
+            residual = torch.where(active, residual, site_fraction - 1.0)
+            jacobian = torch.where(active[:, None], jacobian, identity)
             step = torch.linalg.solve(jacobian, -residual)
-            decreases_site_fraction = (step < 0.0) & flattened_active
+            decreases_site_fraction = (step < 0.0) & active
             safe_step = torch.where(
                 decreases_site_fraction,
                 step,
@@ -593,18 +585,15 @@ class CPAEOS(nn.Module):
             )
             positivity_limits = torch.where(
                 decreases_site_fraction,
-                -0.9 * flattened_sites / safe_step,
+                -0.9 * site_fraction / safe_step,
                 torch.full_like(step, torch.inf),
             )
             step_scale = torch.minimum(
                 torch.ones_like(positivity_limits[..., 0]),
                 positivity_limits.amin(dim=-1),
             )
-            site_fraction = (flattened_sites + step_scale[..., None] * step).reshape(
-                *batch_shape, self.ncomponents, nsites
-            )
-            site_fraction = torch.where(active, site_fraction, torch.ones_like(site_fraction))
-        return site_fraction
+            site_fraction = torch.where(active, site_fraction + step_scale[..., None] * step, ones)
+        return site_fraction.reshape(*batch_shape, self.ncomponents, nsites)
 
     def residual_helmholtz_rt(self, temperature: Tensor, volume: Tensor, moles: Tensor) -> Tensor:
         """Return extensive reduced residual Helmholtz energy.
@@ -704,34 +693,35 @@ class CPAEOS(nn.Module):
         finite = torch.isfinite(values[:-1]) & torch.isfinite(values[1:])
         changes_sign = torch.signbit(values[:-1]) != torch.signbit(values[1:])
         exact = (values[:-1] == 0.0) | (values[1:] == 0.0)
-        bracket_indices = torch.nonzero(finite & (changes_sign | exact)).flatten().tolist()
-        brackets = [(grid[index], grid[index + 1]) for index in bracket_indices]
-        if not brackets:
+        bracket = finite & (changes_sign | exact)
+        left, right = grid[:-1][bracket], grid[1:][bracket]
+        if not left.numel():
             raise ConvergenceError("CPA volume scan found no pressure root")
 
-        roots: list[Tensor] = []
-        for left, right in brackets:
-            left_value = residual(left)
-            for _ in range(80):
-                midpoint = 0.5 * (left + right)
-                midpoint_value = residual(midpoint)
-                if float((midpoint_value.abs() / pressure).detach()) <= 1.0e-12:
-                    break
-                if bool(torch.signbit(left_value) != torch.signbit(midpoint_value)):
-                    right = midpoint
-                else:
-                    left = midpoint
-                    left_value = midpoint_value
+        # Refine all brackets in one batch, freezing each converged interval.
+        left_value = values[:-1][bracket]
+        for _ in range(80):
+            midpoint = 0.5 * (left + right)
+            midpoint_value = residual(midpoint)
+            converged = (midpoint_value.abs() / pressure).detach() <= 1.0e-12
+            if bool(converged.all()):
+                break
+            same_sign = torch.signbit(left_value) == torch.signbit(midpoint_value)
+            left = torch.where(~converged & same_sign, midpoint, left)
+            left_value = torch.where(~converged & same_sign, midpoint_value, left_value)
+            right = torch.where(~converged & ~same_sign, midpoint, right)
 
-            # Bisection is used only for robust root selection. Newton polishing
-            # restores the implicit parameter derivatives of p(T, v, x)=P.
-            volume = midpoint
-            for _ in range(4):
-                value = residual(volume)
-                slope = torch.func.grad(residual)(volume)
-                volume = volume - value / slope
-            roots.append(volume)
-        return tuple(roots)
+        # Bisection selects the branches. Newton polishing restores the implicit
+        # parameter derivatives of p(T, v, x)=P. Each root is independent.
+        def residual_sum(volumes: Tensor) -> tuple[Tensor, Tensor]:
+            values = residual(volumes)
+            return values.sum(), values
+
+        volume = midpoint
+        for _ in range(4):
+            slope, value = torch.func.grad(residual_sum, has_aux=True)(volume)
+            volume = volume - value / slope
+        return volume.unbind()
 
     def _phase_volume_newton(
         self,
@@ -753,10 +743,10 @@ class CPAEOS(nn.Module):
             return (self.pressure(temperature, volume, composition) - pressure) / pressure
 
         for _ in range(40):
-            value = residual(log_volume)
+            value, pullback = torch.func.vjp(residual, log_volume)[:2]
             if float(value.detach().abs()) <= 1.0e-10:
                 return torch.exp(log_volume)
-            slope: Tensor = torch.func.grad(residual)(log_volume)
+            (slope,) = pullback(torch.ones_like(value))
             step = torch.clamp(-value / slope, -0.5, 0.5)
             if not bool(torch.isfinite(step)):
                 return None
@@ -876,6 +866,12 @@ class CPAEOS(nn.Module):
         Component residual chemical potentials are obtained by differentiating
         the extensive CPA residual Helmholtz energy at fixed volume.
         """
+        return self._phase_values(temperature, pressure, composition, phase)[2]
+
+    def _phase_values(
+        self, temperature: Tensor, pressure: Tensor, composition: Tensor, phase: PhaseKind
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Use one density root for Z, molar volume and the fixed-volume derivative."""
         x = normalize_composition(composition)
         volume = self.molar_volume(temperature, pressure, x, phase)
 
@@ -884,7 +880,7 @@ class CPAEOS(nn.Module):
 
         residual_mu_rt: Tensor = torch.func.grad(at_fixed_volume)(x)
         z = pressure * volume / (R * temperature)
-        return residual_mu_rt - torch.log(z)
+        return z, volume, residual_mu_rt - torch.log(z)
 
 
 def _cpa_component(record_name: str, record: Mapping[str, object]) -> CPAComponent:

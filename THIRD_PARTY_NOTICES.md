@@ -6,6 +6,45 @@ parameter/data sources used by bundled runtime databases, and one optional
 integration. External thermodynamic programs used only to generate repository
 comparison results are not bundled.
 
+## CPU extensions
+
+The native build uses pybind11 3.0.3 and the MPL-2.0 subset of
+[Eigen 3.4.1](https://gitlab.com/libeigen/eigen/-/tree/3.4.1).
+The build retrieves unmodified headers through cmeel-eigen. The
+main distribution includes `src/native/PYBIND11-LICENSE` and
+`src/native/EIGEN-LICENSE`. The Python and C++ implementation of
+torch-flash share the project's LGPL-2.1-only license. Builds with
+the LibTorch bridge link to the installed PyTorch libraries. These
+libraries are supplied by PyTorch.
+
+## External scalar benchmarks
+
+`scripts/benchmark_thermopack.py`, `scripts/benchmark_scalar_flash.py`
+and `scripts/verify_binary_pr_flash.py` query
+[ThermoPack 2.2.3](https://github.com/thermotools/thermopack) for the
+methane and n-butane PR78 parameters, binary interaction coefficients and
+reference solutions used in notebooks 31 and 33. The saved JSON files record these
+inputs, numerical comparisons and timings. The fixed-equilibrium-ratio
+comparison uses `chemicals` 1.5.2, credited below.
+
+Study 34 uses the same ThermoPack version for mixtures of three, five
+and eight alkanes. Study 35 adds binary mixtures and compares PR76, PR78
+and SRK through `scripts/benchmark_cubic_families.py`.
+`scripts/benchmark_multicomponent.py` reads pure
+parameters and interactions and records timings and equilibrium results.
+`scripts/thermopack_stability.py` calls a native routine in a separate
+[build from source](https://github.com/thermotools/thermopack/tree/c8f9c11db1986538f395b9925f6f390227022ccb)
+with one additional exported symbol. Neither that library nor any
+ThermoPack source code is distributed with `torch-flash`.
+
+Study 49 uses numerical results from ThermoPack 2.2.3 and
+[NeqSim 3.16.0](https://github.com/equinor/neqsim/tree/v3.16.0)
+to verify GERG-2008 reference conventions. NeqSim is distributed under the
+[Apache License 2.0](https://github.com/equinor/neqsim/blob/v3.16.0/LICENSE).
+`scripts/verify_gerg_ideal_reference.py` runs the installed libraries.
+`scripts/GergReferenceProbe.java` is a project-written caller of the
+NeqSim methods. No NeqSim source or bytecode is bundled.
+
 ## Institutional marks
 
 The LNCC and UDESC names and logos are included solely to identify the

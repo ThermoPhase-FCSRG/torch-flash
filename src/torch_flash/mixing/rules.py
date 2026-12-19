@@ -26,7 +26,56 @@ class ActivityModel(Protocol):
         """Return ``gE/(RT)``."""
 
 
-class QuadraticMixing(nn.Module):
+class _QuadraticCovolume(nn.Module):
+    """Share linear and quadratic covolume contractions across attraction models."""
+
+    _omitted_lij: bool
+    raw_lij: Tensor
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_load_state_dict_post_hook(self._check_loaded_covolumes)
+
+    def _check_loaded_covolumes(self, module: nn.Module, keys: object) -> None:
+        # A checkpoint can supply unlike covolumes omitted by the constructor.
+        if self._omitted_lij and bool(torch.count_nonzero(self.raw_lij)):
+            self._omitted_lij = False
+
+    @property
+    def _linear_covolume(self) -> bool:
+        # Explicit zeros can still carry a forward tangent or an adjoint.
+        return self._omitted_lij and not self.raw_lij.requires_grad
+
+    @property
+    def lij(self) -> Tensor:
+        """Symmetrized covolume interaction matrix with zero diagonal."""
+        return self._symmetric_zero_diagonal(self.raw_lij)
+
+    @staticmethod
+    def _symmetric_zero_diagonal(values: Tensor) -> Tensor:
+        symmetric = 0.5 * (values + values.mT)
+        return symmetric - torch.diag_embed(torch.diagonal(symmetric))
+
+    def _covolume_terms(self, x: Tensor, pure_b: Tensor) -> tuple[Tensor, Tensor]:
+        """Return b and its partial molar values for normalized compositions."""
+        if self._linear_covolume:
+            return torch.sum(x * pure_b, dim=-1), pure_b
+        rows = torch.einsum("...ij,...j->...i", self.cross_b(pure_b), x)
+        covolume = torch.sum(x * rows, dim=-1)
+        return covolume, 2.0 * rows - covolume[..., None]
+
+    def cross_b(self, pure_b: Tensor) -> Tensor:
+        """Return unlike covolumes ``bij = (bi+bj)*(1-lij)/2``."""
+        return 0.5 * (pure_b[..., :, None] + pure_b[..., None, :]) * (1.0 - self.lij)
+
+    def partial_b(self, composition: Tensor, pure_b: Tensor) -> Tensor:
+        """Return partial molar covolumes ``d(n*b_mix)/d(n_i)``."""
+        x = normalize_composition(composition)
+        _, partial = self._covolume_terms(x, pure_b)
+        return partial.expand(torch.broadcast_shapes(partial.shape, x.shape))
+
+
+class QuadraticMixing(_QuadraticCovolume):
     """van der Waals one-fluid mixing with ``kij`` and ``lij`` parameters.
 
     The unlike attraction and covolume parameters are
@@ -64,6 +113,7 @@ class QuadraticMixing(nn.Module):
             raise ValueError("kij must contain only finite values")
         if not torch.allclose(kij, kij.mT):
             raise ValueError("kij must be symmetric")
+        self._omitted_lij = lij is None and not trainable_lij
         if lij is None:
             lij = torch.zeros_like(kij)
         elif lij.shape != kij.shape:
@@ -80,22 +130,11 @@ class QuadraticMixing(nn.Module):
             self.raw_lij = nn.Parameter(lij.clone())
         else:
             self.register_buffer("raw_lij", lij.clone())
-        self._linear_covolume = not trainable_lij and not bool(torch.count_nonzero(lij))
-
-    @staticmethod
-    def _symmetric_zero_diagonal(values: Tensor) -> Tensor:
-        symmetric = 0.5 * (values + values.mT)
-        return symmetric - torch.diag_embed(torch.diagonal(symmetric))
 
     @property
     def kij(self) -> Tensor:
         """Symmetrized interaction matrix with an exactly zero diagonal."""
         return self._symmetric_zero_diagonal(self.raw_kij)
-
-    @property
-    def lij(self) -> Tensor:
-        """Symmetrized covolume interaction matrix with zero diagonal."""
-        return self._symmetric_zero_diagonal(self.raw_lij)
 
     def forward(
         self,
@@ -105,35 +144,29 @@ class QuadraticMixing(nn.Module):
         pure_b: Tensor,
     ) -> tuple[Tensor, Tensor]:
         """Return mixture ``a`` and ``b`` parameters."""
-        del temperature
         x = normalize_composition(composition)
-        aij = self.cross_a(pure_a)
-        am = torch.einsum("...i,...ij,...j->...", x, aij, x)
-        if self._linear_covolume:
-            bm = torch.sum(x * pure_b, dim=-1)
-        else:
-            bm = torch.einsum("...i,...ij,...j->...", x, self.cross_b(pure_b), x)
-        return am, bm
+        attraction_rows = self._attraction_rows(temperature, x, pure_a)
+        covolume, _ = self._covolume_terms(x, pure_b)
+        return torch.sum(x * attraction_rows, dim=-1), covolume
+
+    def _attraction_rows(self, temperature: Tensor, x: Tensor, pure_a: Tensor) -> Tensor:
+        """Return sum_j x_j a_ij for normalized compositions."""
+        # Peng and Robinson (1976), Eqs. (20) and (22), doi:10.1021/i160057a011.
+        # Factor sqrt(a_i a_j) to share the same interaction matrix across all
+        # temperatures. No per-state component-by-component matrix is needed.
+        del temperature
+        # Preserve custom cross terms and the dense expression's dtype promotion.
+        if type(self) is not QuadraticMixing or self.raw_kij.dtype != pure_a.dtype:
+            return torch.einsum("...ij,...j->...i", self.cross_a(pure_a), x)
+        root_a = torch.sqrt(pure_a)
+        return root_a * ((x * root_a) @ (1.0 - self.kij))
 
     def cross_a(self, pure_a: Tensor) -> Tensor:
         """Return the matrix of unlike energy parameters ``aij``."""
         return torch.sqrt(pure_a[..., :, None] * pure_a[..., None, :]) * (1.0 - self.kij)
 
-    def cross_b(self, pure_b: Tensor) -> Tensor:
-        """Return unlike covolumes ``bij = (bi+bj)*(1-lij)/2``."""
-        return 0.5 * (pure_b[..., :, None] + pure_b[..., None, :]) * (1.0 - self.lij)
 
-    def partial_b(self, composition: Tensor, pure_b: Tensor) -> Tensor:
-        """Return partial molar covolumes ``d(n*b_mix)/d(n_i)``."""
-        x = normalize_composition(composition)
-        if self._linear_covolume:
-            return pure_b + torch.zeros_like(x)
-        bij = self.cross_b(pure_b)
-        bm = torch.einsum("...i,...ij,...j->...", x, bij, x)
-        return 2.0 * torch.einsum("...j,...ij->...i", x, bij) - bm[..., None]
-
-
-class TemperatureDependentQuadraticMixing(nn.Module):
+class TemperatureDependentQuadraticMixing(_QuadraticCovolume):
     """van der Waals mixing with ``kij(T) = Aij + Bij/T``.
 
     ``Aij`` is dimensionless and ``Bij`` is in kelvin. This form is used by
@@ -171,6 +204,7 @@ class TemperatureDependentQuadraticMixing(nn.Module):
             raise ValueError("temperature-dependent kij A and B matrices must be finite")
         if not torch.allclose(a, a.mT) or not torch.allclose(b, b.mT):
             raise ValueError("temperature-dependent kij A and B matrices must be symmetric")
+        self._omitted_lij = lij is None and not trainable_lij
         if lij is None:
             lij = torch.zeros_like(a)
         elif lij.shape != a.shape:
@@ -189,12 +223,6 @@ class TemperatureDependentQuadraticMixing(nn.Module):
             self.raw_lij = nn.Parameter(lij.clone())
         else:
             self.register_buffer("raw_lij", lij.clone())
-        self._linear_covolume = not trainable_lij and not bool(torch.count_nonzero(lij))
-
-    @staticmethod
-    def _symmetric_zero_diagonal(values: Tensor) -> Tensor:
-        symmetric = 0.5 * (values + values.mT)
-        return symmetric - torch.diag_embed(torch.diagonal(symmetric))
 
     @property
     def a(self) -> Tensor:
@@ -205,11 +233,6 @@ class TemperatureDependentQuadraticMixing(nn.Module):
     def b(self) -> Tensor:
         """Return the symmetric ``Bij`` matrix in kelvin."""
         return self._symmetric_zero_diagonal(self.raw_b)
-
-    @property
-    def lij(self) -> Tensor:
-        """Return the symmetric dimensionless covolume interaction matrix."""
-        return self._symmetric_zero_diagonal(self.raw_lij)
 
     def kij(self, temperature: Tensor) -> Tensor:
         """Evaluate the interaction matrix at temperature in kelvin."""
@@ -226,34 +249,19 @@ class TemperatureDependentQuadraticMixing(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         """Return mixture ``a`` and ``b`` parameters."""
         x = normalize_composition(composition)
-        aij = torch.sqrt(pure_a[..., :, None] * pure_a[..., None, :]) * (
-            1.0 - self.kij(temperature)
-        )
-        am = torch.einsum("...i,...ij,...j->...", x, aij, x)
-        if self._linear_covolume:
-            bm = torch.sum(x * pure_b, dim=-1)
-        else:
-            bm = torch.einsum("...i,...ij,...j->...", x, self.cross_b(pure_b), x)
-        return am, bm
+        attraction_rows = self._attraction_rows(temperature, x, pure_a)
+        covolume, _ = self._covolume_terms(x, pure_b)
+        return torch.sum(x * attraction_rows, dim=-1), covolume
+
+    def _attraction_rows(self, temperature: Tensor, x: Tensor, pure_a: Tensor) -> Tensor:
+        """Return sum_j x_j a_ij for normalized compositions."""
+        return torch.einsum("...ij,...j->...i", self.cross_a(temperature, pure_a), x)
 
     def cross_a(self, temperature: Tensor, pure_a: Tensor) -> Tensor:
         """Return temperature-dependent unlike energy parameters."""
         return torch.sqrt(pure_a[..., :, None] * pure_a[..., None, :]) * (
             1.0 - self.kij(temperature)
         )
-
-    def cross_b(self, pure_b: Tensor) -> Tensor:
-        """Return unlike covolumes ``bij = (bi+bj)*(1-lij)/2``."""
-        return 0.5 * (pure_b[..., :, None] + pure_b[..., None, :]) * (1.0 - self.lij)
-
-    def partial_b(self, composition: Tensor, pure_b: Tensor) -> Tensor:
-        """Return partial molar covolumes ``d(n*b_mix)/d(n_i)``."""
-        x = normalize_composition(composition)
-        if self._linear_covolume:
-            return pure_b + torch.zeros_like(x)
-        bij = self.cross_b(pure_b)
-        bm = torch.einsum("...i,...ij,...j->...", x, bij, x)
-        return 2.0 * torch.einsum("...j,...ij->...i", x, bij) - bm[..., None]
 
 
 class PPR78Mixing(nn.Module):

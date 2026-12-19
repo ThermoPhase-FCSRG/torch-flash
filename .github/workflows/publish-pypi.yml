@@ -14,70 +14,149 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build distribution
+  sdist:
+    name: Check release and build source distribution
     runs-on: ubuntu-latest
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: "3.13"
 
       - name: Install build tooling
         run: python -m pip install --upgrade build pyyaml twine
 
       - name: Check release metadata and data rights
-        shell: bash
         run: |
           python scripts/sync_deps.py --check
           python scripts/check_data_rights.py
 
       - name: Validate tag matches pyproject version
         if: github.event_name == 'push'
-        shell: bash
         run: |
           python - <<'PY'
+          import os
           import tomllib
           from pathlib import Path
 
           version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-          tag = "${{ github.ref_name }}"
+          tag = os.environ["GITHUB_REF_NAME"]
           expected = f"v{version}"
           if tag != expected:
               raise SystemExit(f"Tag/version mismatch: got {tag!r}, expected {expected!r}")
           print(f"Validated release tag {tag} against pyproject version {version}")
           PY
 
-      - name: Build sdist and wheel
-        run: python -m build
-
-      - name: Check distribution metadata
-        run: python -m twine check dist/*
-
-      - name: Check distribution boundary
-        run: python scripts/check_distribution.py dist/*
-
-      - name: Smoke-test wheel install
-        shell: bash
+      - name: Build and audit the source archive
         run: |
-          python -m venv .venv-smoke
-          source .venv-smoke/bin/activate
-          python -m pip install --upgrade pip
-          python -m pip install dist/*.whl
-          python -c "import torch_flash; print(torch_flash.__version__)"
+          python -m build --sdist
+          python -m twine check dist/*
+          python scripts/check_distribution.py dist/*
 
-      - name: Upload distribution artifacts
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  wheels:
+    name: Build and test wheels (${{ matrix.os }})
+    needs: sdist
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-sdist
+          path: dist/
+
+      - name: Build from the audited source and test every installed wheel
+        shell: bash
+        env:
+          CIBW_BUILD: "cp3{11,12,13}-{manylinux_x86_64,macosx_arm64,win_amd64}"
+          CIBW_ARCHS_LINUX: x86_64
+          CIBW_ARCHS_MACOS: arm64
+          CIBW_ARCHS_WINDOWS: AMD64
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          # Windows uses an isolated build with only the portable modules.
+          CIBW_ENVIRONMENT: "TORCH_FLASH_BUILD_NATIVE=1"
+          CIBW_ENVIRONMENT_LINUX: "TORCH_FLASH_BUILD_NATIVE=1 TORCH_FLASH_REQUIRE_BRIDGE=1"
+          CIBW_ENVIRONMENT_MACOS: >-
+            TORCH_FLASH_BUILD_NATIVE=1 TORCH_FLASH_REQUIRE_BRIDGE=1 MACOSX_DEPLOYMENT_TARGET=14.0
+          # Linked builds need PyTorch headers in the backend environment.
+          CIBW_BUILD_FRONTEND_LINUX: "pip; args: --no-build-isolation"
+          CIBW_BUILD_FRONTEND_MACOS: "pip; args: --no-build-isolation"
+          CIBW_BEFORE_BUILD_LINUX: >-
+            python -c "import subprocess, sys, tomllib;
+            deps = tomllib.load(open('{package}/pyproject.toml', 'rb'))['build-system']['requires'];
+            subprocess.check_call([sys.executable, '-m', 'pip', 'install', *deps])" &&
+            python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.12.1+cpu
+          CIBW_BEFORE_BUILD_MACOS: >-
+            python -c "import subprocess, sys, tomllib;
+            deps = tomllib.load(open('{package}/pyproject.toml', 'rb'))['build-system']['requires'];
+            subprocess.check_call([sys.executable, '-m', 'pip', 'install', *deps, 'torch==2.12.1'])"
+          CIBW_REPAIR_WHEEL_COMMAND_LINUX: >-
+            auditwheel repair --plat manylinux_2_28_x86_64
+            --exclude libtorch_cpu.so --exclude libtorch_python.so --exclude libc10.so
+            -w {dest_dir} {wheel}
+          # Resolve @rpath while inspecting the wheel. The installed PyTorch
+          # supplies these libraries at runtime, outside the wheel.
+          CIBW_REPAIR_WHEEL_COMMAND_MACOS: >-
+            DYLD_LIBRARY_PATH="$(python -c 'import pathlib, torch; print(pathlib.Path(torch.__file__).parent / "lib")')"
+            delocate-wheel --require-archs {delocate_archs}
+            --exclude libtorch_cpu.dylib --exclude libtorch_python.dylib --exclude libc10.dylib
+            -w {dest_dir} -v {wheel}
+          CIBW_BEFORE_TEST_LINUX: >-
+            python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.12.1+cpu
+          CIBW_BEFORE_TEST_MACOS: python -m pip install torch==2.12.1
+          CIBW_TEST_COMMAND: 'python "{project}/scripts/check_installed_wheel.py" --require-bridge'
+          CIBW_TEST_COMMAND_WINDOWS: 'python "{project}/scripts/check_installed_wheel.py"'
+        run: |
+          python -m pip install cibuildwheel==3.3.1
+          python -m tarfile -e dist/*.tar.gz source --filter data
+          python -m cibuildwheel source/torch_flash-* --output-dir wheelhouse
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.os }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  audit:
+    name: Check complete release
+    needs: [sdist, wheels]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist/
+      - name: Check the complete wheel matrix, metadata and distribution boundary
+        run: |
+          python -m pip install --upgrade twine
+          python -m twine check dist/*
+          python scripts/check_distribution.py --release dist/*
+      - uses: actions/upload-artifact@v7
         with:
           name: python-dist
           path: dist/
+          if-no-files-found: error
 
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: audit
     runs-on: ubuntu-latest
     if: github.event_name == 'push'
     permissions:
@@ -87,8 +166,7 @@ jobs:
       name: pypi
       url: https://pypi.org/project/torch-flash/
     steps:
-      - name: Download distribution artifacts
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8
         with:
           name: python-dist
           path: dist/

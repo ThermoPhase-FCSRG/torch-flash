@@ -305,10 +305,12 @@ environments:
       - pypi: ./
       - pypi: https://files.pythonhosted.org/packages/16/e2/64dae8ca4cd2318a49428222646618318def328d2ebe7d64d77aeb12be26/thermo-0.6.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/2c/e9/2a376976b771928501918f68ccf8dad05c2247cbff1a51934d6df054608d/neqsim-3.16.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/6e/c3/c2d3630212d31677ac17b917a12014fb0efdfd3e4494a62f38fc40c530e2/coolprop-8.0.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/86/34/1a45d77fc164daef989b650254144c323462ba00895cedfcb794a7a5dbab/jpype1-1.7.1-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b2/ee/952c1b9ba2c50ec741c4ec2fe399fc4752a2db190212ba9793a11787ba5b/teqp-0.23.2-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/d2/cd/1d06358777d5ea89142c655d3c4026a537432e22282dd848a2f39d7c65e9/thermopack-2.2.3-py3-none-manylinux_2_28_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
       osx-arm64:
       - conda: https://conda.anaconda.org/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/anyio-4.14.2-pyhcf101f3_0.conda
@@ -558,8 +560,10 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/2c/e9/2a376976b771928501918f68ccf8dad05c2247cbff1a51934d6df054608d/neqsim-3.16.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/33/d1/5eef80c184dc2ed99b01776ba0755f45248cddfd2e0d45e8accc025d6fd9/coolprop-8.0.0-cp312-abi3-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/50/9b/a6bb3ac31f9644e41203de65df2b8c8e54a59d371c5fcf563be8d8ffa280/thermopack-2.2.3-py3-none-macosx_11_0_arm64.whl
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b2/7b/b40d37ea99b498c945b3dc96f423df32b350485ec83b88ad44840a130e8d/teqp-0.23.2-cp313-cp313-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/b5/67/5caa0de30bcb1c8786cc988144a68908e0624de20cfed470a67b1dd1f60c/jpype1-1.7.1-1-cp313-cp313-macosx_11_0_universal2.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
       p1:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-7_kmp_llvm.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/alsa-lib-1.2.16.1-hb03c661_0.conda
@@ -855,10 +859,12 @@ environments:
       - pypi: ./
       - pypi: https://files.pythonhosted.org/packages/16/e2/64dae8ca4cd2318a49428222646618318def328d2ebe7d64d77aeb12be26/thermo-0.6.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/2c/e9/2a376976b771928501918f68ccf8dad05c2247cbff1a51934d6df054608d/neqsim-3.16.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/6e/c3/c2d3630212d31677ac17b917a12014fb0efdfd3e4494a62f38fc40c530e2/coolprop-8.0.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/86/34/1a45d77fc164daef989b650254144c323462ba00895cedfcb794a7a5dbab/jpype1-1.7.1-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b2/ee/952c1b9ba2c50ec741c4ec2fe399fc4752a2db190212ba9793a11787ba5b/teqp-0.23.2-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/d2/cd/1d06358777d5ea89142c655d3c4026a537432e22282dd848a2f39d7c65e9/thermopack-2.2.3-py3-none-manylinux_2_28_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
       p2:
       - conda: https://conda.anaconda.org/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/anyio-4.14.2-pyhcf101f3_0.conda
@@ -1122,8 +1128,10 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/1f/30/306870398632ab7114403f357a64172691030cab201f334f4f589dd2823b/teqp-0.23.2-cp313-cp313-win_amd64.whl
       - pypi: https://files.pythonhosted.org/packages/2c/e9/2a376976b771928501918f68ccf8dad05c2247cbff1a51934d6df054608d/neqsim-3.16.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/3b/8b/e3741cc791868ade376a7c3b46965ce2b4b5cd1fa73550632be74f801e1d/coolprop-8.0.0-cp312-abi3-win_amd64.whl
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b5/e6/b1b3f56bccb61004f281f3f586d6edd970ebde94b6cf21dd857cf19fa5d4/thermopack-2.2.3-py3-none-win_amd64.whl
       - pypi: https://files.pythonhosted.org/packages/dd/10/1f47deb971c20519233577474d397255bbdc4717aa7f0192b0b505d7b47b/jpype1-1.7.1-cp313-cp313-win_amd64.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
       win-64:
       - conda: https://conda.anaconda.org/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/anyio-4.14.2-pyhcf101f3_0.conda
@@ -1373,8 +1381,10 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/1f/30/306870398632ab7114403f357a64172691030cab201f334f4f589dd2823b/teqp-0.23.2-cp313-cp313-win_amd64.whl
       - pypi: https://files.pythonhosted.org/packages/2c/e9/2a376976b771928501918f68ccf8dad05c2247cbff1a51934d6df054608d/neqsim-3.16.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/3b/8b/e3741cc791868ade376a7c3b46965ce2b4b5cd1fa73550632be74f801e1d/coolprop-8.0.0-cp312-abi3-win_amd64.whl
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b5/e6/b1b3f56bccb61004f281f3f586d6edd970ebde94b6cf21dd857cf19fa5d4/thermopack-2.2.3-py3-none-win_amd64.whl
       - pypi: https://files.pythonhosted.org/packages/dd/10/1f47deb971c20519233577474d397255bbdc4717aa7f0192b0b505d7b47b/jpype1-1.7.1-cp313-cp313-win_amd64.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
   default:
     channels:
     - url: https://conda.anaconda.org/conda-forge/
@@ -1541,6 +1551,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/virtualenv-21.7.0-pyhcf101f3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zipp-4.1.0-pyhcf101f3_0.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
       osx-arm64:
       - conda: https://conda.anaconda.org/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/backports-1.0-pyhd8ed1ab_5.conda
@@ -1683,6 +1695,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/yaml-0.2.5-h925e9cb_3.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.5.7-hbf9d68e_6.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
       p1:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-7_kmp_llvm.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/ast-serialize-0.6.0-py310hd8a072f_0.conda
@@ -1869,6 +1883,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/virtualenv-21.7.0-pyhcf101f3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zipp-4.1.0-pyhcf101f3_0.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
       p2:
       - conda: https://conda.anaconda.org/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/backports-1.0-pyhd8ed1ab_5.conda
@@ -2026,6 +2042,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/win-64/yaml-0.2.5-h6a83c73_3.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/zstd-1.5.7-h534d264_6.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
       win-64:
       - conda: https://conda.anaconda.org/conda-forge/noarch/_python_abi3_support-1.0-hd8ed1ab_3.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/backports-1.0-pyhd8ed1ab_5.conda
@@ -2169,6 +2187,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/win-64/yaml-0.2.5-h6a83c73_3.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/zstd-1.5.7-h534d264_6.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
   docs:
     channels:
     - url: https://conda.anaconda.org/conda-forge/
@@ -5041,6 +5061,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/typing_extensions-4.16.0-pyhcf101f3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026c-h151e31d_0.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
       osx-arm64:
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.7.22-hbd8a1cb_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/chemicals-1.5.2-pyhd8ed1ab_0.conda
@@ -5129,6 +5151,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/tk-8.6.13-hd3d0363_3.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/yaml-0.2.5-h925e9cb_3.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
       p1:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-7_kmp_llvm.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/bzip2-1.0.8-hda65f42_9.conda
@@ -5256,6 +5280,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/typing_extensions-4.16.0-pyhcf101f3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026c-h151e31d_0.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
       p2:
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.7.22-h4c7d964_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/chemicals-1.5.2-pyhd8ed1ab_0.conda
@@ -5356,6 +5382,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/win-64/vcomp14-14.51.36231-h1b9f54f_39.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/yaml-0.2.5-h6a83c73_3.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
       win-64:
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.7.22-h4c7d964_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/chemicals-1.5.2-pyhd8ed1ab_0.conda
@@ -5442,6 +5470,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/win-64/vcomp14-14.51.36231-h1b9f54f_39.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/yaml-0.2.5-h6a83c73_3.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
 packages:
 - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
   build_number: 20
@@ -17745,6 +17775,18 @@ packages:
   name: tcmlib
   version: 1.5.0
   sha256: f7b62787214083d490b39d7650f1e477eeacc875e7f86799feb9aa1fd34460d4
+- pypi: https://files.pythonhosted.org/packages/67/c7/14f169c632bfc5e6f0c419e960a1e932da3a891318aa7a4a6e9aeaa2d126/cmeel-0.62.0-py3-none-any.whl
+  name: cmeel
+  version: 0.62.0
+  sha256: 9f6e3e04fb94175f032e09c3dcc09cd9f9dbcc1e2ea1373b304794b28ce2f24a
+  requires_dist:
+  - tomli>=2.1.0 ; python_full_version < '3.11'
+  - cmake>=3.31.2 ; extra == 'build'
+  - git-archive-all ; extra == 'build'
+  - packaging>=24.2 ; extra == 'build'
+  - wheel>=0.45.1 ; extra == 'build'
+  - argcomplete>=3.6.3 ; extra == 'cli'
+  requires_python: '>=3.10'
 - pypi: https://files.pythonhosted.org/packages/6b/e3/2c887645f21b94d992a16775bcf81cdf6dcc36cf1606782cb2a3c86e9a35/pubchempy-1.0.5-py3-none-any.whl
   name: pubchempy
   version: 1.0.5
@@ -18144,6 +18186,13 @@ packages:
   version: 10.3.10.19
   sha256: e8129e6ac40dc123bd948e33d3e11b4aa617d87a583fa2f21b3210e90c743cde
   requires_python: '>=3'
+- pypi: https://files.pythonhosted.org/packages/e8/05/b4adbc7d8eb8d7fa8bdf8ee25ad59b30752b5b117fb8caa099f2d23def54/cmeel_eigen-3.4.1-0-py3-none-any.whl
+  name: cmeel-eigen
+  version: 3.4.1
+  sha256: 0ccd7b73fe8a72e2729784253c982e75d1790e0a8c71f302eb5a1fb1dd3a8a90
+  requires_dist:
+  - cmeel
+  requires_python: '>=3.9'
 - pypi: https://files.pythonhosted.org/packages/ec/a0/46778424035ad3fc920d49471f079687a054f74d179142e9520014c2514e/cupy_cuda12x-14.1.1-cp313-cp313-win_amd64.whl
   name: cupy-cuda12x
   version: 14.1.1

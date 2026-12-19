@@ -27,6 +27,9 @@ ParameterDocument: TypeAlias = Mapping[str, Any]
 
 _MODEL_FORMAT = "torch-flash-model-parameters"
 _INDEX_FORMAT = "torch-flash-parameter-index"
+# Use the optional libyaml parser only for the packaged tables. User files
+# retain the Python parser's syntax and diagnostics on every platform.
+_BUNDLED_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _SCHEMA_VERSION = 1
 _IDENTIFIER_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 _MODEL_KINDS = frozenset(
@@ -63,9 +66,9 @@ def _thaw(value: Any) -> Any:
     return deepcopy(value)
 
 
-def _parse_yaml(text: str, source: str) -> dict[str, Any]:
+def _parse_yaml(text: str, source: str, *, bundled: bool = False) -> dict[str, Any]:
     try:
-        document = yaml.safe_load(text)
+        document = yaml.load(text, Loader=_BUNDLED_LOADER) if bundled else yaml.safe_load(text)
     except yaml.YAMLError as exc:
         raise ParameterDatabaseError(f"invalid YAML in {source}: {exc}") from exc
     if not isinstance(document, dict):
@@ -251,7 +254,7 @@ def _model_root() -> Any:
 def _index() -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
     resource = _model_root().joinpath("index.yaml")
     source = "bundled:data/models/index.yaml"
-    document = _parse_yaml(resource.read_text(encoding="utf-8"), source)
+    document = _parse_yaml(resource.read_text(encoding="utf-8"), source, bundled=True)
     _validate_header(document, _INDEX_FORMAT, source)
     entries = document.get("parameter_sets")
     if not isinstance(entries, dict) or not entries:
@@ -283,7 +286,7 @@ def _load_builtin(identifier: str) -> ModelParameterSet:
     resource = _model_root().joinpath(*resource_path.split("/"))
     source = f"bundled:data/models/{resource_path}"
     parameter_set = ModelParameterSet.from_document(
-        _parse_yaml(resource.read_text(encoding="utf-8"), source),
+        _parse_yaml(resource.read_text(encoding="utf-8"), source, bundled=True),
         source=source,
     )
     if parameter_set.identifier != identifier:

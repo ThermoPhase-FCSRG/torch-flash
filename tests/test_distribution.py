@@ -1,0 +1,83 @@
+"""Check release boundaries with archive fixtures, without requiring a compiler."""
+
+import io
+import tarfile
+import zipfile
+from pathlib import Path
+from runpy import run_path
+from types import SimpleNamespace
+
+import pytest
+
+_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check_distribution.py"
+check = SimpleNamespace(**run_path(str(_SCRIPT)))
+_PREFIX = "torch_flash-0.2.0"
+
+
+def _wheel(path, *members):
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("torch_flash/__init__.py", "")
+        for name in check.REQUIRED_LEGAL_FILES:
+            archive.writestr(f"{_PREFIX}.dist-info/licenses/{name}", "")
+        for name in members:
+            archive.writestr(str(name), "")
+    return path
+
+
+def test_release_requires_exactly_one_wheel_per_supported_target(tmp_path):
+    paths = [tmp_path / f"{_PREFIX}.tar.gz"]
+    for platform in (check.LINUX, "macosx_14_0_arm64", "win_amd64"):
+        suffix = ".pyd" if platform.startswith("win") else ".so"
+        members = [name + suffix for name in check.PORTABLE_MODULES]
+        if platform != "win_amd64":
+            members.extend((check.BRIDGE + suffix, str(check.GUARD)))
+        for tag in ("cp311", "cp312", "cp313"):
+            wheel = _wheel(tmp_path / f"{_PREFIX}-{tag}-{tag}-{platform}.whl", *members)
+            assert check.audit_distribution(wheel, release=True) == ()
+            paths.append(wheel)
+    assert check.audit_release(paths, "0.2.0") == ()
+    assert check.audit_release(paths[:-1], "0.2.0")
+    assert check.audit_release([*paths, paths[-1]], "0.2.0")
+    assert check.audit_release(paths, "0.2.1")
+    assert check.audit_release(
+        [*paths[:-1], Path(f"{_PREFIX}-cp313-cp313t-win_amd64.whl")], "0.2.0"
+    )
+
+
+@pytest.mark.parametrize(
+    "library",
+    ["torch_flash.libs/libtorch_cpu-3bc7.so", "libc10.so.1", "torch_python.dll", "libtorch.dylib"],
+)
+def test_wheel_rejects_bundled_dependencies(tmp_path, library):
+    wheel = _wheel(tmp_path / "local.whl", *(m + ".so" for m in check.PORTABLE_MODULES), library)
+    assert any(library in violation for violation in check.audit_distribution(wheel))
+
+
+def test_tensor_only_and_bridge_rules(tmp_path):
+    wheel = _wheel(tmp_path / f"{_PREFIX}-py3-none-any.whl")
+    assert not check.audit_distribution(wheel)
+    assert check.audit_distribution(wheel, release=True)
+    portable = [name + ".so" for name in check.PORTABLE_MODULES]
+    for missing in ([], [check.GUARD], [check.BRIDGE + ".so"]):
+        linux = _wheel(tmp_path / f"{_PREFIX}-cp311-cp311-{check.LINUX}.whl", *portable, *missing)
+        assert check.audit_distribution(linux, release=True)
+    windows = _wheel(tmp_path / "win_amd64.whl", *portable, check.GUARD, check.BRIDGE + ".so")
+    assert not check.audit_distribution(windows)
+    assert check.audit_distribution(windows, release=True)
+
+
+def test_source_requires_native_build_inputs_and_rejects_compiled_objects(tmp_path):
+    source = tmp_path / f"{_PREFIX}.tar.gz"
+    files = [*check.REQUIRED_LEGAL_FILES, "src/torch_flash/__init__.py"]
+    files.extend(f"src/native/{name}" for name in check.NATIVE_SOURCES)
+
+    def audit(names):
+        with tarfile.open(source, "w:gz") as archive:
+            for name in names:
+                archive.addfile(tarfile.TarInfo(f"{_PREFIX}/{name}"), io.BytesIO())
+        return check.audit_distribution(source)
+
+    assert not audit(files)
+    assert audit(files[:-1])
+    assert audit([*files, "src/_torch_flash_cubic_v1.so"])
+    assert audit([*files, "tests/sample.csv"])

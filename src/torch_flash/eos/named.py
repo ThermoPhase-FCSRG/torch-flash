@@ -11,8 +11,10 @@ from __future__ import annotations
 import math
 import warnings
 from collections.abc import Mapping, Sequence
+from operator import itemgetter
 from typing import Any
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -196,35 +198,7 @@ def _append_regular_terms(records: list[dict[str, float]], block: Mapping[str, A
         records.append(record)
 
 
-def _pad_records(
-    rows: list[list[dict[str, float]]],
-    leading_shape: tuple[int, ...],
-    *,
-    dtype: torch.dtype,
-    device: torch.device | str | None,
-) -> HelmholtzTerms:
-    width = max(1, *(len(row) for row in rows))
-    table = {key: torch.zeros((len(rows), width), dtype=dtype, device=device) for key in _TERM_KEYS}
-    for row_index, row in enumerate(rows):
-        for column_index, record in enumerate(row):
-            for key in _TERM_KEYS:
-                table[key][row_index, column_index] = record[key]
-    shaped = {key: value.reshape(*leading_shape, width) for key, value in table.items()}
-    return HelmholtzTerms(
-        shaped["n"],
-        shaped["d"],
-        shaped["t"],
-        shaped["decay"],
-        eta=shaped["eta"],
-        epsilon=shaped["epsilon"],
-        beta=shaped["beta"],
-        gamma=shaped["gamma"],
-        linear_density=shaped["linear_density"],
-        linear_shift=shaped["linear_shift"],
-    )
-
-
-def _pad_special(
+def _padded_columns(
     rows: list[list[dict[str, float]]],
     keys: tuple[str, ...],
     *,
@@ -232,16 +206,30 @@ def _pad_special(
     device: torch.device | str | None,
     safe_one: tuple[str, ...] = (),
 ) -> dict[str, Tensor]:
+    """Pack immutable source numbers on the host before one transfer per term group."""
     width = max(1, *(len(row) for row in rows))
-    result = {}
-    for key in keys:
-        fill = 1.0 if key in safe_one else 0.0
-        result[key] = torch.full((len(rows), width), fill, dtype=dtype, device=device)
-    for row_index, row in enumerate(rows):
-        for column_index, record in enumerate(row):
-            for key in keys:
-                result[key][row_index, column_index] = record[key]
-    return result
+    # Put coefficients first so every returned field is contiguous. No trained
+    # tensors enter this step. MultiparameterEOS owns its own copies.
+    columns = np.zeros((len(keys), len(rows), width), dtype=np.float64)
+    for key in safe_one:
+        columns[keys.index(key)].fill(1.0)
+    values = itemgetter(*keys)
+    for i, row in enumerate(rows):
+        for j, record in enumerate(row):
+            columns[:, i, j] = values(record)
+    packed = torch.as_tensor(columns, dtype=dtype, device=device)
+    return dict(zip(keys, packed.unbind(), strict=True))
+
+
+def _pad_records(
+    rows: list[list[dict[str, float]]],
+    leading_shape: tuple[int, ...],
+    *,
+    dtype: torch.dtype,
+    device: torch.device | str | None,
+) -> HelmholtzTerms:
+    columns = _padded_columns(rows, _TERM_KEYS, dtype=dtype, device=device)
+    return HelmholtzTerms(**{k: v.reshape(*leading_shape, -1) for k, v in columns.items()})
 
 
 def _canonical_ideal_blocks(
@@ -328,28 +316,25 @@ def _pad_ideal(
     dtype: torch.dtype,
     device: torch.device | str | None,
 ) -> IdealHelmholtzTerms:
-    count = len(leads)
-
-    def table(rows: list[list[dict[str, float]]], key: str, *, fill: float = 0.0) -> Tensor:
-        width = max(1, *(len(row) for row in rows))
-        result = torch.full((count, width), fill, dtype=dtype, device=device)
-        for row_index, row in enumerate(rows):
-            for column_index, record in enumerate(row):
-                result[row_index, column_index] = record[key]
-        return result
-
+    power = _padded_columns(power_rows, ("n", "t"), dtype=dtype, device=device)
+    planck = _padded_columns(
+        planck_rows, ("n", "theta"), dtype=dtype, device=device, safe_one=("theta",)
+    )
+    gerg = _padded_columns(
+        gerg_rows, ("n", "theta", "sign"), dtype=dtype, device=device, safe_one=("theta",)
+    )
     return IdealHelmholtzTerms(
         **{
             key: torch.tensor([lead[key] for lead in leads], dtype=dtype, device=device)
             for key in ("lead_constant", "lead_tau", "log_tau", "tau_log_tau")
         },
-        power_n=table(power_rows, "n"),
-        power_t=table(power_rows, "t"),
-        planck_n=table(planck_rows, "n"),
-        planck_theta=table(planck_rows, "theta", fill=1.0),
-        gerg_n=table(gerg_rows, "n"),
-        gerg_theta=table(gerg_rows, "theta", fill=1.0),
-        gerg_sign=table(gerg_rows, "sign"),
+        power_n=power["n"],
+        power_t=power["t"],
+        planck_n=planck["n"],
+        planck_theta=planck["theta"],
+        gerg_n=gerg["n"],
+        gerg_theta=gerg["theta"],
+        gerg_sign=gerg["sign"],
         gas_scale=torch.tensor(gas_scale, dtype=dtype, device=device),
     )
 
@@ -541,18 +526,6 @@ def _pure_rows_gerg(
     return regular_rows, gaob_rows, nonanalytic_rows
 
 
-def _pair_lookup(
-    data: Mapping[str, Any], to_canonical: dict[str, str] | None = None
-) -> dict[frozenset[str], Mapping[str, Any]]:
-    mapping = {} if to_canonical is None else to_canonical
-    result: dict[frozenset[str], Mapping[str, Any]] = {}
-    for pair in data["pairs"].values():
-        first = mapping.get(pair["first"], pair["first"])
-        second = mapping.get(pair["second"], pair["second"])
-        result[frozenset((first, second))] = {**pair, "first": first, "second": second}
-    return result
-
-
 def _mixture_tables(
     data: Mapping[str, Any],
     selected: tuple[str, ...],
@@ -562,52 +535,53 @@ def _mixture_tables(
     to_canonical: dict[str, str] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, HelmholtzTerms]:
     count = len(selected)
-    ones = torch.ones((count, count), dtype=dtype, device=device)
-    beta_temperature = ones.clone()
-    gamma_temperature = ones.clone()
-    beta_volume = ones.clone()
-    gamma_volume = ones.clone()
-    scale = torch.zeros_like(ones)
+    mapping = {} if to_canonical is None else to_canonical
+    positions = {name: i for i, name in enumerate(selected)}
+    matrices = np.ones((5, count, count), dtype=np.float64)
+    beta_temperature, beta_volume, gamma_temperature, gamma_volume, scale = matrices
+    scale.fill(0)
     departure_rows: list[list[dict[str, float]]] = [[] for _ in range(count * count)]
-    lookup = _pair_lookup(data, to_canonical)
-    for i, first in enumerate(selected):
-        for j in range(i + 1, count):
-            second = selected[j]
-            pair = lookup[frozenset((first, second))]
-            forward = first == pair["first"]
-            for target, key in (
-                (beta_temperature, "beta_temperature"),
-                (beta_volume, "beta_volume"),
-            ):
-                value = float(pair[key])
-                target[i, j] = value if forward else 1.0 / value
-                target[j, i] = 1.0 / target[i, j]
-            gamma_temperature[i, j] = gamma_temperature[j, i] = float(pair["gamma_temperature"])
-            gamma_volume[i, j] = gamma_volume[j, i] = float(pair["gamma_volume"])
-            scale[i, j] = scale[j, i] = float(pair["departure_scale"])
-            blocks = pair.get("departure", [])
-            if isinstance(blocks, Mapping):
-                blocks = (blocks,)
-            if not isinstance(blocks, Sequence):
-                raise ParameterDatabaseError("multiparameter departure terms must be a sequence")
-            records: list[dict[str, float]] = []
-            for block in blocks:
-                if not isinstance(block, Mapping):
-                    raise ParameterDatabaseError("multiparameter departure term must be a mapping")
-                if "type" not in block:
-                    block = {**block, "type": "ResidualHelmholtzGERG2008"}
-                _append_regular_terms(records, block)
-            departure_rows[i * count + j] = records
-            departure_rows[j * count + i] = records
+    seen: set[tuple[int, int]] = set()
+    for pair in data["pairs"].values():
+        first = positions.get(mapping.get(pair["first"], pair["first"]))
+        second = positions.get(mapping.get(pair["second"], pair["second"]))
+        if first is None or second is None:
+            continue
+        i, j = (first, second) if first < second else (second, first)
+        if i == j or (i, j) in seen:
+            raise ParameterDatabaseError("multiparameter interaction pairs must be distinct")
+        seen.add((i, j))
+        # Kunz and Wagner (2012), Eq. (36), and Neumann et al. (2023), Eq. (7).
+        # Reordering the components inverts beta and preserves gamma.
+        for target, key in ((beta_temperature, "beta_temperature"), (beta_volume, "beta_volume")):
+            value = float(pair[key])
+            target[i, j] = value if first == i else 1.0 / value
+        gamma_temperature[i, j] = gamma_temperature[j, i] = float(pair["gamma_temperature"])
+        gamma_volume[i, j] = gamma_volume[j, i] = float(pair["gamma_volume"])
+        scale[i, j] = scale[j, i] = float(pair["departure_scale"])
+        blocks = pair.get("departure", [])
+        if isinstance(blocks, Mapping):
+            blocks = (blocks,)
+        if not isinstance(blocks, Sequence):
+            raise ParameterDatabaseError("multiparameter departure terms must be a sequence")
+        records: list[dict[str, float]] = []
+        for block in blocks:
+            if not isinstance(block, Mapping):
+                raise ParameterDatabaseError("multiparameter departure term must be a mapping")
+            if "type" not in block:
+                block = {**block, "type": "ResidualHelmholtzGERG2008"}
+            _append_regular_terms(records, block)
+        departure_rows[i * count + j] = records
+        departure_rows[j * count + i] = records
+    if len(seen) != count * (count - 1) // 2:
+        raise ParameterDatabaseError("missing multiparameter interaction pair")
+    packed = torch.as_tensor(matrices, dtype=dtype, device=device)
+    # Apply the same reciprocity rule to the rounded forward value in the model dtype.
+    row, col = torch.triu_indices(count, count, offset=1, device=device)
+    packed[:2, col, row] = packed[:2, row, col].reciprocal()
+    beta_t, beta_v, gamma_t, gamma_v, departure_scale = packed.unbind()
     terms = _pad_records(departure_rows, (count, count), dtype=dtype, device=device)
-    return (
-        beta_temperature,
-        gamma_temperature,
-        beta_volume,
-        gamma_volume,
-        scale,
-        terms,
-    )
+    return beta_t, gamma_t, beta_v, gamma_v, departure_scale, terms
 
 
 def _component_tensors(
@@ -641,18 +615,20 @@ def _initialization_tensors(
     critical_pressure: Tensor,
 ) -> tuple[Tensor, Tensor]:
     """Fill Wilson-initialization constants from the auditable component table."""
-    pressure = critical_pressure.clone()
-    acentric_factor = torch.full_like(pressure, torch.nan)
-    for index, name in enumerate(selected):
+    fallback, acentric = [], []
+    for name in selected:
         try:
             record = component(name)
         except KeyError:
+            fallback.append(math.nan)
+            acentric.append(math.nan)
             continue
-        if not bool(torch.isfinite(pressure[index])):
-            pressure[index] = record.critical_pressure
-        if record.acentric_factor is not None:
-            acentric_factor[index] = record.acentric_factor
-    return pressure, acentric_factor
+        fallback.append(record.critical_pressure)
+        acentric.append(math.nan if record.acentric_factor is None else record.acentric_factor)
+    pressure = torch.where(
+        torch.isfinite(critical_pressure), critical_pressure, critical_pressure.new_tensor(fallback)
+    )
+    return pressure, critical_pressure.new_tensor(acentric)
 
 
 def _component_order(parameter_set: ModelParameterSet, data: Mapping[str, Any]) -> tuple[str, ...]:
@@ -667,12 +643,42 @@ def _component_order(parameter_set: ModelParameterSet, data: Mapping[str, Any]) 
     return canonical
 
 
-def _gerg_eos(
+def _pure_tables(
+    data: Mapping[str, Any],
+    selected: tuple[str, ...],
+    *,
+    gerg: bool,
+    dtype: torch.dtype,
+    device: torch.device | str | None,
+) -> tuple[HelmholtzTerms, GaoBTerms, NonAnalyticTerms]:
+    """Release temporary pure-fluid records before allocating pair tables."""
+    read_rows = _pure_rows_gerg if gerg else _pure_rows_eoscg
+    regular_rows, gaob_rows, nonanalytic_rows = read_rows(data, selected)
+    pure_terms = _pad_records(regular_rows, (len(selected),), dtype=dtype, device=device)
+    gaob_values = _padded_columns(
+        gaob_rows,
+        ("n", "d", "t", "eta", "epsilon", "beta", "gamma", "b"),
+        dtype=dtype,
+        device=device,
+        safe_one=("b",),
+    )
+    nonanalytic_values = _padded_columns(
+        nonanalytic_rows,
+        ("n", "capital_a", "capital_b", "capital_c", "capital_d", "a", "b", "beta"),
+        dtype=dtype,
+        device=device,
+        safe_one=("a", "b", "beta"),
+    )
+    return pure_terms, GaoBTerms(**gaob_values), NonAnalyticTerms(**nonanalytic_values)
+
+
+def _named_eos(
     parameter_set: ModelParameterSet,
     names: tuple[str, ...] | None,
     *,
     dtype: torch.dtype,
     device: torch.device | str | None,
+    gerg: bool,
     trainable: bool,
 ) -> MultiparameterEOS:
     data = _read_data(parameter_set)
@@ -687,35 +693,23 @@ def _gerg_eos(
     expected_pairs = len(supported) * (len(supported) - 1) // 2
     if len(components) != len(supported) or len(pairs) != expected_pairs:
         raise RuntimeError(f"{parameter_set.model} coefficient inventory is incomplete")
-    regular_rows, gaob_rows, nonanalytic_rows = _pure_rows_gerg(data, selected)
-    pure_terms = _pad_records(regular_rows, (len(selected),), dtype=dtype, device=device)
-    gaob_values = _pad_special(
-        gaob_rows,
-        ("n", "d", "t", "eta", "epsilon", "beta", "gamma", "b"),
-        dtype=dtype,
-        device=device,
-        safe_one=("b",),
+    pure_terms, gaob_terms, nonanalytic_terms = _pure_tables(
+        data, selected, gerg=gerg, dtype=dtype, device=device
     )
-    nonanalytic_values = _pad_special(
-        nonanalytic_rows,
-        ("n", "capital_a", "capital_b", "capital_c", "capital_d", "a", "b", "beta"),
-        dtype=dtype,
-        device=device,
-        safe_one=("a", "b", "beta"),
-    )
+    read_ideal = _ideal_terms_gerg if gerg else _ideal_terms_eoscg
     tables = _mixture_tables(
         data,
         selected,
         dtype=dtype,
         device=device,
-        to_canonical=_GERG_TO_CANONICAL,
+        to_canonical=_GERG_TO_CANONICAL if gerg else None,
     )
     critical_temperature, critical_density, molar_mass, critical_pressure = _component_tensors(
         data,
         selected,
         dtype=dtype,
         device=device,
-        from_canonical=_GERG_FROM_CANONICAL,
+        from_canonical=_GERG_FROM_CANONICAL if gerg else None,
     )
     critical_pressure, acentric_factor = _initialization_tensors(selected, critical_pressure)
     reference = data.get("reference")
@@ -742,11 +736,24 @@ def _gerg_eos(
         ),
         trainable=trainable,
         gas_constant=float(gas_constant),
-        pure_gaob_terms=GaoBTerms(**gaob_values),
-        pure_nonanalytic_terms=NonAnalyticTerms(**nonanalytic_values),
-        ideal_terms=_ideal_terms_gerg(data, selected, dtype=dtype, device=device),
+        pure_gaob_terms=gaob_terms,
+        pure_nonanalytic_terms=nonanalytic_terms,
+        ideal_terms=read_ideal(data, selected, dtype=dtype, device=device),
         critical_pressure=critical_pressure,
         acentric_factor=acentric_factor,
+    )
+
+
+def _gerg_eos(
+    parameter_set: ModelParameterSet,
+    names: tuple[str, ...] | None,
+    *,
+    dtype: torch.dtype,
+    device: torch.device | str | None,
+    trainable: bool,
+) -> MultiparameterEOS:
+    return _named_eos(
+        parameter_set, names, gerg=True, dtype=dtype, device=device, trainable=trainable
     )
 
 
@@ -758,68 +765,8 @@ def _eoscg_eos(
     device: torch.device | str | None,
     trainable: bool,
 ) -> MultiparameterEOS:
-    data = _read_data(parameter_set)
-    supported = _component_order(parameter_set, data)
-    selected = _validate_names(names, supported)
-    components = data.get("components")
-    pairs = data.get("pairs")
-    if not isinstance(components, Mapping) or not isinstance(pairs, Mapping):
-        raise ParameterDatabaseError(
-            f"{parameter_set.identifier!r} requires components and pairs mappings"
-        )
-    expected_pairs = len(supported) * (len(supported) - 1) // 2
-    if len(components) != len(supported) or len(pairs) != expected_pairs:
-        raise RuntimeError(f"{parameter_set.model} coefficient inventory is incomplete")
-    regular_rows, gaob_rows, nonanalytic_rows = _pure_rows_eoscg(data, selected)
-    pure_terms = _pad_records(regular_rows, (len(selected),), dtype=dtype, device=device)
-    gaob_values = _pad_special(
-        gaob_rows,
-        ("n", "d", "t", "eta", "epsilon", "beta", "gamma", "b"),
-        dtype=dtype,
-        device=device,
-        safe_one=("b",),
-    )
-    nonanalytic_values = _pad_special(
-        nonanalytic_rows,
-        ("n", "capital_a", "capital_b", "capital_c", "capital_d", "a", "b", "beta"),
-        dtype=dtype,
-        device=device,
-        safe_one=("a", "b", "beta"),
-    )
-    tables = _mixture_tables(data, selected, dtype=dtype, device=device)
-    critical_temperature, critical_density, molar_mass, critical_pressure = _component_tensors(
-        data, selected, dtype=dtype, device=device
-    )
-    critical_pressure, acentric_factor = _initialization_tensors(selected, critical_pressure)
-    reference = data.get("reference")
-    if not isinstance(reference, str):
-        reference = "; ".join(
-            str(item.get("doi", item.get("citation", ""))) for item in parameter_set.references
-        )
-    gas_constant = data.get("gas_constant")
-    if not isinstance(gas_constant, int | float):
-        raise ParameterDatabaseError(f"{parameter_set.identifier!r} requires gas_constant")
-    return MultiparameterEOS(
-        selected,
-        critical_temperature,
-        critical_density,
-        molar_mass,
-        pure_terms,
-        tables[5],
-        *tables[:5],
-        MultiparameterMetadata(
-            parameter_set.model,
-            reference,
-            parameter_set.version,
-            supported,
-        ),
-        trainable=trainable,
-        gas_constant=float(gas_constant),
-        pure_gaob_terms=GaoBTerms(**gaob_values),
-        pure_nonanalytic_terms=NonAnalyticTerms(**nonanalytic_values),
-        ideal_terms=_ideal_terms_eoscg(data, selected, dtype=dtype, device=device),
-        critical_pressure=critical_pressure,
-        acentric_factor=acentric_factor,
+    return _named_eos(
+        parameter_set, names, gerg=False, dtype=dtype, device=device, trainable=trainable
     )
 
 
@@ -950,14 +897,20 @@ def gerg2008(
     trainable
         Register supported coefficient tensors as trainable parameters.
     parameter_set
-        GERG-2008 parameter source, overridable for an explicitly versioned
-        compatible document.
+        The default uses Kunz and Wagner (2012), Table A1. Select
+        ``"GERG-2008-ISO"`` for zero molar enthalpy and entropy of each pure
+        ideal gas at 298.15 K and 101325 Pa (ISO 20765-2:2015, Annex B.1,
+        after Eq. (B.4)). A compatible versioned document is also accepted.
 
     Returns
     -------
     MultiparameterEOS
-        Native GERG-2008 model. The defining reference is Kunz and Wagner
-        (2012), doi:10.1021/je300655b.
+        Native GERG-2008 model. The default ideal-gas reference uses the
+        integration constants in Kunz and Wagner (2012), Eqs. (9), (12)-(13)
+        and Table A1, doi:10.1021/je300655b. These constants do not impose
+        zero ideal enthalpy and entropy at 298.15 K and 101325 Pa for every
+        pure component. Compare absolute caloric properties only when the
+        same reference is used.
     """
     dtype, device = resolve_tensor_options(dtype, device)
     loaded = load_model_parameters(parameter_set)

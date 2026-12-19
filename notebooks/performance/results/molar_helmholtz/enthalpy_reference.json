@@ -1,0 +1,1899 @@
+{
+  "generator": "verify_molar_enthalpy.py",
+  "mpmath": "1.4.1",
+  "torch": "2.12.1",
+  "torch_flash": "0.2.0",
+  "refinements": [
+    {
+      "decimal_digits": 70,
+      "step": "1e-18"
+    },
+    {
+      "decimal_digits": 100,
+      "step": "1e-28"
+    }
+  ],
+  "max_absolute_refinement_change_J_mol": 8.287748670096434e-33,
+  "checks": [
+    {
+      "case": 0,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen"
+      ],
+      "T_K": 260.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -1355.021832360265
+    },
+    {
+      "case": 1,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -283.42995800909176
+    },
+    {
+      "case": 2,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -167.55069354422605
+    },
+    {
+      "case": 3,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 6000.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 1543.8735813183323
+    },
+    {
+      "case": 4,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen"
+      ],
+      "T_K": 420.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 3008.9453905966425
+    },
+    {
+      "case": 5,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen"
+      ],
+      "T_K": 260.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.65,
+        0.35
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -1290.9404218520556
+    },
+    {
+      "case": 6,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.65,
+        0.35
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -221.08297320756185
+    },
+    {
+      "case": 7,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.65,
+        0.35
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -24.779377570066547
+    },
+    {
+      "case": 8,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 6000.0,
+      "composition": [
+        0.65,
+        0.35
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 1694.2435437282397
+    },
+    {
+      "case": 9,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen"
+      ],
+      "T_K": 420.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.65,
+        0.35
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 3126.9256432328425
+    },
+    {
+      "case": 10,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide"
+      ],
+      "T_K": 260.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.9,
+        0.04999999999999999,
+        0.04999999999999999
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -1372.00465078495
+    },
+    {
+      "case": 11,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.9,
+        0.04999999999999999,
+        0.04999999999999999
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -312.0242868651518
+    },
+    {
+      "case": 12,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.9,
+        0.04999999999999999,
+        0.04999999999999999
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -237.74683251540284
+    },
+    {
+      "case": 13,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 6000.0,
+      "composition": [
+        0.9,
+        0.04999999999999999,
+        0.04999999999999999
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 1448.188311544323
+    },
+    {
+      "case": 14,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide"
+      ],
+      "T_K": 420.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.9,
+        0.04999999999999999,
+        0.04999999999999999
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 2904.666786943244
+    },
+    {
+      "case": 15,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide"
+      ],
+      "T_K": 260.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.65,
+        0.175,
+        0.175
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -1350.920270034334
+    },
+    {
+      "case": 16,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.65,
+        0.175,
+        0.175
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -324.975685214659
+    },
+    {
+      "case": 17,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.65,
+        0.175,
+        0.175
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -280.8008443346718
+    },
+    {
+      "case": 18,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 6000.0,
+      "composition": [
+        0.65,
+        0.175,
+        0.175
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 1343.1915065873886
+    },
+    {
+      "case": 19,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide"
+      ],
+      "T_K": 420.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.65,
+        0.175,
+        0.175
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 2743.1240178546095
+    },
+    {
+      "case": 20,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane"
+      ],
+      "T_K": 260.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.9,
+        0.024999999999999994,
+        0.024999999999999994,
+        0.024999999999999994,
+        0.024999999999999994
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -1429.6677296830135
+    },
+    {
+      "case": 21,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.9,
+        0.024999999999999994,
+        0.024999999999999994,
+        0.024999999999999994,
+        0.024999999999999994
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -356.66644672280046
+    },
+    {
+      "case": 22,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.9,
+        0.024999999999999994,
+        0.024999999999999994,
+        0.024999999999999994,
+        0.024999999999999994
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -330.22766920171813
+    },
+    {
+      "case": 23,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 6000.0,
+      "composition": [
+        0.9,
+        0.024999999999999994,
+        0.024999999999999994,
+        0.024999999999999994,
+        0.024999999999999994
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 1391.17675533288
+    },
+    {
+      "case": 24,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane"
+      ],
+      "T_K": 420.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.9,
+        0.024999999999999994,
+        0.024999999999999994,
+        0.024999999999999994,
+        0.024999999999999994
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 2904.7481000867883
+    },
+    {
+      "case": 25,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane"
+      ],
+      "T_K": 260.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.65,
+        0.0875,
+        0.0875,
+        0.0875,
+        0.0875
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -1554.0326159848646
+    },
+    {
+      "case": 26,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.65,
+        0.0875,
+        0.0875,
+        0.0875,
+        0.0875
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -491.4775705848304
+    },
+    {
+      "case": 27,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.65,
+        0.0875,
+        0.0875,
+        0.0875,
+        0.0875
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -626.450798543238
+    },
+    {
+      "case": 28,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 6000.0,
+      "composition": [
+        0.65,
+        0.0875,
+        0.0875,
+        0.0875,
+        0.0875
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 1129.1683624873324
+    },
+    {
+      "case": 29,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane"
+      ],
+      "T_K": 420.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.65,
+        0.0875,
+        0.0875,
+        0.0875,
+        0.0875
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 2738.2792516381637
+    },
+    {
+      "case": 30,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane"
+      ],
+      "T_K": 260.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.9,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -1171.143438919957
+    },
+    {
+      "case": 31,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.9,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -67.28682362996071
+    },
+    {
+      "case": 32,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.9,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -102.01263663087147
+    },
+    {
+      "case": 33,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 6000.0,
+      "composition": [
+        0.9,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 1691.1298313359546
+    },
+    {
+      "case": 34,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane"
+      ],
+      "T_K": 420.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.9,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282,
+        0.014285714285714282
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 3301.846628293917
+    },
+    {
+      "case": 35,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane"
+      ],
+      "T_K": 260.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.65,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -658.4004839891832
+    },
+    {
+      "case": 36,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.65,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 448.44366311440933
+    },
+    {
+      "case": 37,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.65,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 6.381656244849786
+    },
+    {
+      "case": 38,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 6000.0,
+      "composition": [
+        0.65,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 1984.8418456343259
+    },
+    {
+      "case": 39,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane"
+      ],
+      "T_K": 420.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.65,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996,
+        0.049999999999999996
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 3931.687456186215
+    },
+    {
+      "case": 40,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane",
+        "isopentane",
+        "n_hexane",
+        "n_heptane",
+        "n_octane",
+        "hydrogen",
+        "oxygen",
+        "carbon_monoxide",
+        "water",
+        "helium",
+        "argon",
+        "hydrogen_sulfide",
+        "n_nonane",
+        "n_decane"
+      ],
+      "T_K": 260.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.9,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": -178.04493848714523
+    },
+    {
+      "case": 41,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane",
+        "isopentane",
+        "n_hexane",
+        "n_heptane",
+        "n_octane",
+        "hydrogen",
+        "oxygen",
+        "carbon_monoxide",
+        "water",
+        "helium",
+        "argon",
+        "hydrogen_sulfide",
+        "n_nonane",
+        "n_decane"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.9,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 964.5623297623649
+    },
+    {
+      "case": 42,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane",
+        "isopentane",
+        "n_hexane",
+        "n_heptane",
+        "n_octane",
+        "hydrogen",
+        "oxygen",
+        "carbon_monoxide",
+        "water",
+        "helium",
+        "argon",
+        "hydrogen_sulfide",
+        "n_nonane",
+        "n_decane"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.9,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 919.5320130037389
+    },
+    {
+      "case": 43,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane",
+        "isopentane",
+        "n_hexane",
+        "n_heptane",
+        "n_octane",
+        "hydrogen",
+        "oxygen",
+        "carbon_monoxide",
+        "water",
+        "helium",
+        "argon",
+        "hydrogen_sulfide",
+        "n_nonane",
+        "n_decane"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 6000.0,
+      "composition": [
+        0.9,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 2772.997570033327
+    },
+    {
+      "case": 44,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane",
+        "isopentane",
+        "n_hexane",
+        "n_heptane",
+        "n_octane",
+        "hydrogen",
+        "oxygen",
+        "carbon_monoxide",
+        "water",
+        "helium",
+        "argon",
+        "hydrogen_sulfide",
+        "n_nonane",
+        "n_decane"
+      ],
+      "T_K": 420.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.9,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999,
+        0.004999999999999999
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 4444.404782531066
+    },
+    {
+      "case": 45,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane",
+        "isopentane",
+        "n_hexane",
+        "n_heptane",
+        "n_octane",
+        "hydrogen",
+        "oxygen",
+        "carbon_monoxide",
+        "water",
+        "helium",
+        "argon",
+        "hydrogen_sulfide",
+        "n_nonane",
+        "n_decane"
+      ],
+      "T_K": 260.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.65,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 2814.6709439189476
+    },
+    {
+      "case": 46,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane",
+        "isopentane",
+        "n_hexane",
+        "n_heptane",
+        "n_octane",
+        "hydrogen",
+        "oxygen",
+        "carbon_monoxide",
+        "water",
+        "helium",
+        "argon",
+        "hydrogen_sulfide",
+        "n_nonane",
+        "n_decane"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.65,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 4043.3745384201834
+    },
+    {
+      "case": 47,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane",
+        "isopentane",
+        "n_hexane",
+        "n_heptane",
+        "n_octane",
+        "hydrogen",
+        "oxygen",
+        "carbon_monoxide",
+        "water",
+        "helium",
+        "argon",
+        "hydrogen_sulfide",
+        "n_nonane",
+        "n_decane"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.65,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 3548.1173605325666
+    },
+    {
+      "case": 48,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane",
+        "isopentane",
+        "n_hexane",
+        "n_heptane",
+        "n_octane",
+        "hydrogen",
+        "oxygen",
+        "carbon_monoxide",
+        "water",
+        "helium",
+        "argon",
+        "hydrogen_sulfide",
+        "n_nonane",
+        "n_decane"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 6000.0,
+      "composition": [
+        0.65,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 5744.260828400808
+    },
+    {
+      "case": 49,
+      "model": "GERG-2008",
+      "components": [
+        "methane",
+        "nitrogen",
+        "carbon_dioxide",
+        "ethane",
+        "propane",
+        "n_butane",
+        "isobutane",
+        "n_pentane",
+        "isopentane",
+        "n_hexane",
+        "n_heptane",
+        "n_octane",
+        "hydrogen",
+        "oxygen",
+        "carbon_monoxide",
+        "water",
+        "helium",
+        "argon",
+        "hydrogen_sulfide",
+        "n_nonane",
+        "n_decane"
+      ],
+      "T_K": 420.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.65,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998,
+        0.017499999999999998
+      ],
+      "R_J_mol_K": 8.314472,
+      "molar_enthalpy_J_mol": 7918.517257825542
+    },
+    {
+      "case": 50,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "water"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.98,
+        0.020000000000000018
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 22740.116037135373
+    },
+    {
+      "case": 51,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "water"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.98,
+        0.020000000000000018
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 22652.407650899753
+    },
+    {
+      "case": 52,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "water"
+      ],
+      "T_K": 350.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.98,
+        0.020000000000000018
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 22339.416833253777
+    },
+    {
+      "case": 53,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "water"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.98,
+        0.020000000000000018
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 20827.06212024619
+    },
+    {
+      "case": 54,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "water"
+      ],
+      "T_K": 390.0,
+      "rho_mol_m3": 14000.0,
+      "composition": [
+        0.98,
+        0.020000000000000018
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 18913.589542167178
+    },
+    {
+      "case": 55,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "water"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 24609.137713043074
+    },
+    {
+      "case": 56,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "water"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 24373.194707496776
+    },
+    {
+      "case": 57,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "water"
+      ],
+      "T_K": 350.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 23881.65789232625
+    },
+    {
+      "case": 58,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "water"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 22169.371953868467
+    },
+    {
+      "case": 59,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "water"
+      ],
+      "T_K": 390.0,
+      "rho_mol_m3": 14000.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 20098.708994544482
+    },
+    {
+      "case": 60,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.98,
+        0.020000000000000018
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 21986.529843404664
+    },
+    {
+      "case": 61,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.98,
+        0.020000000000000018
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 21948.05927111983
+    },
+    {
+      "case": 62,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen"
+      ],
+      "T_K": 350.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.98,
+        0.020000000000000018
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 21712.34338585216
+    },
+    {
+      "case": 63,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.98,
+        0.020000000000000018
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 20329.268369603804
+    },
+    {
+      "case": 64,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen"
+      ],
+      "T_K": 390.0,
+      "rho_mol_m3": 14000.0,
+      "composition": [
+        0.98,
+        0.020000000000000018
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 18545.74199430658
+    },
+    {
+      "case": 65,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 20845.20550095496
+    },
+    {
+      "case": 66,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 20882.221773084784
+    },
+    {
+      "case": 67,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen"
+      ],
+      "T_K": 350.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 20804.176261403594
+    },
+    {
+      "case": 68,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 19752.820784503332
+    },
+    {
+      "case": 69,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen"
+      ],
+      "T_K": 390.0,
+      "rho_mol_m3": 14000.0,
+      "composition": [
+        0.9,
+        0.09999999999999998
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 18311.733739252704
+    },
+    {
+      "case": 70,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen",
+        "water"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.98,
+        0.010000000000000009,
+        0.010000000000000009
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 22363.41882241976
+    },
+    {
+      "case": 71,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen",
+        "water"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.98,
+        0.010000000000000009,
+        0.010000000000000009
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 22301.05919139401
+    },
+    {
+      "case": 72,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen",
+        "water"
+      ],
+      "T_K": 350.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.98,
+        0.010000000000000009,
+        0.010000000000000009
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 22027.704864103456
+    },
+    {
+      "case": 73,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen",
+        "water"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.98,
+        0.010000000000000009,
+        0.010000000000000009
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 20581.31323210938
+    },
+    {
+      "case": 74,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen",
+        "water"
+      ],
+      "T_K": 390.0,
+      "rho_mol_m3": 14000.0,
+      "composition": [
+        0.98,
+        0.010000000000000009,
+        0.010000000000000009
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 18733.890154375178
+    },
+    {
+      "case": 75,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen",
+        "water"
+      ],
+      "T_K": 300.0,
+      "rho_mol_m3": 100.0,
+      "composition": [
+        0.9,
+        0.04999999999999999,
+        0.04999999999999999
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 22729.80431943228
+    },
+    {
+      "case": 76,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen",
+        "water"
+      ],
+      "T_K": 320.0,
+      "rho_mol_m3": 1000.0,
+      "composition": [
+        0.9,
+        0.04999999999999999,
+        0.04999999999999999
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 22650.301666046806
+    },
+    {
+      "case": 77,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen",
+        "water"
+      ],
+      "T_K": 350.0,
+      "rho_mol_m3": 3000.0,
+      "composition": [
+        0.9,
+        0.04999999999999999,
+        0.04999999999999999
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 22392.062118342186
+    },
+    {
+      "case": 78,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen",
+        "water"
+      ],
+      "T_K": 380.0,
+      "rho_mol_m3": 8000.0,
+      "composition": [
+        0.9,
+        0.04999999999999999,
+        0.04999999999999999
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 21042.957880929174
+    },
+    {
+      "case": 79,
+      "model": "EOS-CG-2021",
+      "components": [
+        "carbon_dioxide",
+        "hydrogen",
+        "water"
+      ],
+      "T_K": 390.0,
+      "rho_mol_m3": 14000.0,
+      "composition": [
+        0.9,
+        0.04999999999999999,
+        0.04999999999999999
+      ],
+      "R_J_mol_K": 8.31446261815324,
+      "molar_enthalpy_J_mol": 19310.77615617267
+    }
+  ]
+}

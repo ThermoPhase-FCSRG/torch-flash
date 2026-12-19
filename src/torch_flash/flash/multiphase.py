@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Callable
+from functools import partial
 from typing import cast
 
 import torch
@@ -15,6 +17,8 @@ from torch_flash.properties import identify_flash_phases, phase_properties
 from torch_flash.properties.state import StateModel
 from torch_flash.solvers import minimize_dense_trust_region
 from torch_flash.types import ChemicalState, FlashResult, PhaseKind
+
+from ._fugacity import _fixed_tp_log_phi
 
 
 def solve_generalized_rachford_rice(
@@ -133,34 +137,23 @@ def _default_multiphase_k(model: StateModel, state: ChemicalState) -> Tensor:
 
 
 def _equilibrium_residual(
-    model: StateModel,
-    state: ChemicalState,
+    log_phi: Callable[[Tensor, PhaseKind], Tensor],
+    feed: Tensor,
     log_k: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor, int, bool]:
     fractions, compositions, rr_iterations, rr_converged = solve_generalized_rachford_rice(
-        state.composition,
+        feed,
         torch.exp(log_k),
         tolerance=1.0e-12,
     )
     if not rr_converged:
         return torch.full_like(log_k, torch.inf), fractions, compositions, rr_iterations, False
     normalized = compositions / compositions.sum(dim=1, keepdim=True)
-    log_phi_reference = model.log_fugacity_coefficients(
-        state.temperature,
-        state.pressure,
-        normalized[0],
-        "liquid",
-    )
+    log_phi_reference = log_phi(normalized[0], "liquid")
     targets = []
     for phase_index in range(1, normalized.shape[0]):
         phase_kind: PhaseKind = "vapor" if phase_index == 1 else "liquid"
-        log_phi = model.log_fugacity_coefficients(
-            state.temperature,
-            state.pressure,
-            normalized[phase_index],
-            phase_kind,
-        )
-        targets.append(log_phi_reference - log_phi)
+        targets.append(log_phi_reference - log_phi(normalized[phase_index], phase_kind))
     residual = log_k - torch.stack(targets)
     return residual, fractions, normalized, rr_iterations, True
 
@@ -236,18 +229,16 @@ def multiphase_flash(
     compositions = torch.empty(0, dtype=log_k.dtype, device=log_k.device)
     rr_iterations = 0
     newton_steps = 0
+    log_phi = _fixed_tp_log_phi(model, state.temperature, state.pressure)
+    equilibrium_residual = partial(_equilibrium_residual, log_phi, state.composition)
 
     for iteration in range(1, max_iterations + 1):
-        residual, fractions, compositions, rr_iterations, rr_converged = _equilibrium_residual(
-            model,
-            state,
-            log_k,
-        )
+        residual, fractions, compositions, rr_iterations, rr_converged = equilibrium_residual(log_k)
         if not rr_converged:
             log_k *= 0.8
             continue
         residual_norm = residual.abs().max()
-        if float(residual_norm) <= tolerance:
+        if float(residual_norm.detach()) <= tolerance:
             converged = True
             break
 
@@ -257,13 +248,9 @@ def multiphase_flash(
         # principle without coding model-specific derivatives.
         if log_k.shape[0] > 1 and iteration >= 3:
             try:
-                jacobian = torch.func.jacrev(
-                    lambda current_log_k: _equilibrium_residual(
-                        model,
-                        state,
-                        current_log_k,
-                    )[0]
-                )(log_k)
+                jacobian = torch.func.jacrev(lambda current: equilibrium_residual(current)[0])(
+                    log_k
+                )
                 flattened = jacobian.reshape(log_k.numel(), log_k.numel())
                 step = torch.linalg.solve(flattened, -residual.reshape(-1)).reshape_as(log_k)
                 factor = 1.0
@@ -275,7 +262,7 @@ def multiphase_flash(
                         candidate_compositions,
                         candidate_rr_iterations,
                         candidate_rr_converged,
-                    ) = _equilibrium_residual(model, state, candidate)
+                    ) = equilibrium_residual(candidate)
                     candidate_norm = candidate_residual.detach().abs().max()
                     if (
                         candidate_rr_converged
@@ -480,6 +467,8 @@ def multiphase_trust_region_flash(
         num_classes=phase_count,
     ).mT.to(dtype=z.dtype)
 
+    fixed_log_phi = _fixed_tp_log_phi(model, state.temperature, state.pressure)
+
     def quantities(independent_moles: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         independent_by_phase = torch.einsum(
             "ci,cip->pc",
@@ -492,12 +481,7 @@ def multiphase_trust_region_flash(
         compositions = phase_moles / fractions[:, None]
         log_phi = torch.stack(
             tuple(
-                model.log_fugacity_coefficients(
-                    state.temperature,
-                    state.pressure,
-                    composition,
-                    phase_root,
-                )
+                fixed_log_phi(composition, phase_root)
                 for composition, phase_root in zip(
                     compositions,
                     selected_phase_roots,
@@ -562,7 +546,7 @@ def multiphase_trust_region_flash(
         message = (
             "multiphase trust-region flash did not produce a physical "
             f"residual-converged split in {result.iterations} iterations "
-            f"(chemical-potential residual {float(residual_norm):.3e})"
+            f"(chemical-potential residual {float(residual_norm.detach()):.3e})"
         )
         if raise_on_failure:
             raise RuntimeError(message)
@@ -578,10 +562,12 @@ def multiphase_trust_region_flash(
         converged,
         {
             "generalized_rachford_rice_iterations": material_balance_iterations,
-            "material_balance_residual": float(material_balance_residual),
+            "material_balance_residual": float(material_balance_residual.detach()),
             "trust_region_accepted_steps": result.accepted_steps,
             "trust_region_rejected_steps": result.rejected_steps,
-            "trust_region_gradient_norm": float(result.gradient_norm),
-            "trust_region_minimum_hessian_eigenvalue": float(result.minimum_hessian_eigenvalue),
+            "trust_region_gradient_norm": float(result.gradient_norm.detach()),
+            "trust_region_minimum_hessian_eigenvalue": float(
+                result.minimum_hessian_eigenvalue.detach()
+            ),
         },
     )

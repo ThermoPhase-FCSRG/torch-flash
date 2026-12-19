@@ -175,10 +175,66 @@ approximation; EOS-CG is described by its authors as a multiparameter mixture
 model. The shared `torch-flash` abstraction is named for the broader
 multiparameter Helmholtz EOS family.
 
+Use `model.molar_helmholtz_properties(t, rho, x)` for the molar Helmholtz,
+internal and Gibbs energies, molar enthalpy and entropy, pressure and its
+temperature and density slopes, both heat capacities and sound speed.
+The [joint calculation](performance.md#total-molar-properties-at-a-prescribed-density)
+uses the model's ideal reference and holds composition fixed in the state
+derivatives. It requires a positive temperature in K, a positive molar
+density in mol/m³ and a composition on the final axis. For a
+`PureFluidHelmholtzEOS` instance omit `x`. This calculation accepts a
+prescribed homogeneous state even when it fails local stability checks.
+A zero isothermal pressure slope makes the isobaric heat capacity singular.
+
 `gerg2008()` bundles the complete 21-component thermodynamic model: all pure
 ideal and residual equations, 210 binary reducing-parameter sets, and 15
 nonzero departure functions, as defined by
 [Kunz and Wagner (2012)](https://doi.org/10.1021/je300655b).
+The default ideal-gas reference follows Eqs. (9) and (12)-(13) and Table A1
+of [Kunz and Wagner (2012), pp. 3040-3041 and 3071-3072](https://doi.org/10.1021/je300655b).
+These constants define the origin for each pure component. For example,
+at 298.15 K and an ideal pressure of 101325 Pa, n-pentane has
+\(h^0=24782.368\) J/mol and \(s^0=116.824896\) J/(mol K).
+The reference in [ISO 20765-2:2015, Annex B.1, after Eq. (B.4)](https://www.iso.org/standard/59222.html)
+sets both quantities to zero for each pure ideal gas at that point.
+The ideal mixing entropy and residual contributions still enter the
+total properties of a mixture.
+
+Choose the reference when constructing the model. Both databases support the
+same component subsets and component order.
+
+```python
+import torch_flash as tf
+
+names = ("methane", "n_pentane", "carbon_dioxide")
+article = tf.gerg2008(names)  # Kunz and Wagner, Table A1
+iso = tf.gerg2008(names, parameter_set="GERG-2008-ISO")
+```
+
+The [ISO parameter set](parameters.md#gerg-2008-reference-states) changes
+only the two ideal integration constants per component. For a pure gas
+let \(\Delta h_i\) and \(\Delta s_i\) denote the ISO values minus the
+Table A1 values at a common state. In a mixture the molar Helmholtz energy
+changes by \(\sum_i x_i(\Delta h_i-T\Delta s_i)\). The chemical potential
+of component \(i\) changes by \(\Delta h_i-T\Delta s_i\) in every phase
+at that temperature. Pressure, heat capacities, speed of sound and fugacity
+coefficients are invariant. [Study 49](performance.md#reference-states-and-teqp-timings)
+compares the two conventions at 50 prescribed GERG states.
+
+**Reproducing an earlier calculation.** Earlier parameter documents
+used the first ideal coefficient from Table A3.1 of
+[Kunz et al. (2007)](https://www.gerg.eu/wp-content/uploads/2019/10/TM15.pdf#page=491)
+for 16 components. For example, the methane value was 19.597538587.
+Table A1 gives 19.597508817. The second coefficient is unchanged.
+For new minus old coefficients, let
+\(b=R^*\sum_i x_i\,\Delta n^0_{oi,1}\), with
+\(R^*=8.314510\) J/(mol K). Then
+\(\Delta s=-b\), \(\Delta a=\Delta g=Tb\) and
+\(\Delta\mu_i=T R^*\Delta n^0_{oi,1}\). Internal energy, enthalpy,
+pressure, both heat capacities and sound speed are unchanged.
+Use the original parameter document with the `parameter_set` argument
+to reproduce results that require the earlier entropy reference.
+
 `gerg2008_hydrogen_2021()` bundles the H2-tailored five-component model of
 [Beckmüller et al. (2021)](https://doi.org/10.1063/5.0040533). It uses the
 GERG-2008 pure-fluid equations for CH4, N2, CO, and CO2, the Leachman
@@ -187,12 +243,12 @@ departure functions. Its precise scope is the paper's main parameterization;
 the supplementary alternative fitted with newer reference pure fluids is a
 different parameter set.
 
-The H2-tailored implementation is checked against all 16 single-phase states
-in the paper's Table 12. Pressure, isobaric heat capacity, speed of sound, and
-enthalpy agree at the printed precision. Entropy and Helmholtz energy retain a
-small additive reference-zero difference associated with the pure-fluid
-gas-constant convention; their derivative properties are unchanged and no
-unpublished offset is fitted.
+The H2-tailored model inherits the same ideal reference for methane,
+nitrogen, carbon monoxide and carbon dioxide. The independent hydrogen
+equation retains its own reference. At all 16 states of Beckmüller
+et al., Table 12, pressure, isobaric heat capacity, speed of sound,
+enthalpy, entropy and Helmholtz energy agree within one unit of the
+last reported digit. No additional offset is applied.
 
 For binary Helmholtz models, `binary_helmholtz_bubble_point()` exposes a
 volume-based continuation path. The first state uses the conservative
@@ -214,6 +270,17 @@ Both run natively in PyTorch without an external runtime and expose total Helmho
 chemical potentials, entropy, internal energy, enthalpy, Gibbs energy,
 isochoric/isobaric heat capacity, and speed of sound in addition to pressure,
 density, compressibility, and fugacity.
+
+For a homogeneous mixture at temperature `T` and component densities
+`c` in mol/m³, `model.residual_helmholtz_properties(T, c)` returns a
+`HelmholtzProperties` tuple. Energy density and chemical potentials are
+residual quantities. Pressure and its temperature and density derivatives
+include the ideal gas term. The derivatives hold composition fixed.
+With amounts `n` in mol and total volume `V` in m³, use
+`model.residual_chemical_potentials(T, V, n)` and
+`model.residual_helmholtz_hvp(T, V, n, dn)` for the potentials and
+their change along `dn` at fixed temperature and volume. See the
+[operator performance study](performance.md#differentiable-helmholtz-operators).
 
 The coefficient inventories are complete for the thermodynamic Helmholtz
 mixture equations. They do not bundle every optional ancillary saturation or

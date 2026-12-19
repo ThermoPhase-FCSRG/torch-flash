@@ -210,6 +210,47 @@ def test_grid_continuation_recovers_north_ward_estes_llv_boundary_state():
     )
 
 
+def test_binary_invariant_shares_terms_across_three_phases(monkeypatch, num_regression):
+    model = _binary_model()
+    temperature = torch.tensor([180.0, 180.2], dtype=torch.float64, requires_grad=True)
+    pressure = temperature.new_full((2,), 2.73e6)
+    phases = temperature.new_tensor([[0.199, 0.801], [0.781, 0.219], [0.958, 0.042]])
+    pure_parameters = model.pure_parameters
+    calls = 0
+
+    def counted(t):
+        nonlocal calls
+        calls += 1
+        return pure_parameters(t)
+
+    def solve():
+        state = solve_batched_binary_three_phase_invariants(
+            model, temperature, pressure, phases.expand(2, 3, 2)
+        )
+        assert state.converged.all() and state.residual_norm.max() <= 1e-11
+        assert torch.diff(state.phase_compositions[..., 0], dim=-1).min() > 0.1
+        slope = torch.autograd.grad(state.pressure.sum(), temperature, create_graph=True)[0]
+        curvature = torch.autograd.grad(slope.sum(), temperature)[0]
+        return state.pressure, state.phase_compositions, slope, curvature
+
+    monkeypatch.setattr(model, "pure_parameters", counted)
+    actual = solve()
+    shared_calls = calls
+    # A user-supplied fugacity function evaluates each phase independently.
+    monkeypatch.setattr(model, "log_fugacity_coefficients", model.log_fugacity_coefficients)
+    calls = 0
+    torch.testing.assert_close(actual, solve(), rtol=2e-12, atol=5e-14)
+    assert shared_calls > 0 and calls == 3 * shared_calls
+    num_regression.check(
+        {
+            "P_Pa": actual[0].detach().numpy(),
+            "dP_dT_Pa_K": actual[2].detach().numpy(),
+            "d2P_dT2_Pa_K2": actual[3].detach().numpy(),
+        },
+        default_tolerance={"rtol": 1e-10, "atol": 1e-10},
+    )
+
+
 @pytest.mark.serial
 def test_binary_invariant_autodiff_newton_and_grid_lever_rule():
     model = _binary_model()

@@ -12,6 +12,7 @@ unclear.
 | Artifact class | Git repository | PyPI wheel and source distribution | Policy |
 |---|---:|---:|---|
 | `src/torch_flash/**/*.py` | Yes | Yes | Original package implementation under LGPL-2.1-only |
+| `src/native/` | Yes | C++ sources and build code in the source distribution, compiled modules in platform wheels | Same project license. Third-party header notices accompany both formats |
 | Runtime YAML under `src/torch_flash/data/` | Yes | Yes | Minimal model/component parameters, with primary scientific citations and applicable third-party notices |
 | Cleared literature-derived CSV under `tests/data/` | Yes, subject to the rights audit below | No | Repository validation fixture with a recorded reusable basis |
 | Unresolved research CSV under `tests/data/not-cleared/` | No | No | Local-only input; the entire subdirectory is ignored by Git |
@@ -28,7 +29,7 @@ The detailed per-file scientific provenance is in the repository's
 [`tests/data/README.md`](https://github.com/ThermoPhase-FCSRG/torch-flash/blob/main/tests/data/README.md).
 The machine-readable
 [`tests/data/rights.yaml`](https://github.com/ThermoPhase-FCSRG/torch-flash/blob/main/tests/data/rights.yaml)
-ledger covers all 41 declared CSV artifacts: 5 have a verified open basis, 12
+ledger covers all 42 declared CSV artifacts. Of these, 5 have a verified open basis, 13
 are project-generated, and 24 are marked `not-cleared`. CI rejects an
 unclassified CSV and enforces that locally present `not-cleared` inputs are
 confined to the ignored `tests/data/not-cleared/` subdirectory. Tests that

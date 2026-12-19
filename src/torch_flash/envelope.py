@@ -16,6 +16,7 @@ from torch import Tensor
 
 from torch_flash.components import ComponentSet
 from torch_flash.exceptions import InvalidStateError
+from torch_flash.flash._fugacity import _fixed_tp_log_phi, _log_fugacity_residual
 from torch_flash.flash.grid import (
     solve_batched_binary_three_phase_invariants,
     solve_binary_three_phase_invariant,
@@ -703,24 +704,15 @@ def saturation_point(
         log_k = current[:-1]
         pressure = torch.exp(current[-1])
         k = torch.exp(log_k)
+        log_phi = _fixed_tp_log_phi(model, temperature, pressure)
+        unnormalized = z * k if kind == "bubble" else z / k
+        total = unnormalized.sum()
+        incipient = unnormalized / total
+        closure = total - 1.0
         if kind == "bubble":
-            incipient = z * k
-            incipient = incipient / incipient.sum()
-            log_phi_feed = model.log_fugacity_coefficients(temperature, pressure, z, "liquid")
-            log_phi_incipient = model.log_fugacity_coefficients(
-                temperature, pressure, incipient, "vapor"
-            )
-            closure = torch.sum(z * k) - 1.0
-            target_log_k = log_phi_feed - log_phi_incipient
+            target_log_k = log_phi(z, "liquid") - log_phi(incipient, "vapor")
         else:
-            incipient = z / k
-            incipient = incipient / incipient.sum()
-            log_phi_feed = model.log_fugacity_coefficients(temperature, pressure, z, "vapor")
-            log_phi_incipient = model.log_fugacity_coefficients(
-                temperature, pressure, incipient, "liquid"
-            )
-            closure = torch.sum(z / k) - 1.0
-            target_log_k = log_phi_incipient - log_phi_feed
+            target_log_k = log_phi(incipient, "liquid") - log_phi(z, "vapor")
         equilibrium = log_k - target_log_k
         return torch.cat((equilibrium, closure.reshape(1)))
 
@@ -960,19 +952,8 @@ def phase_transition_pressure(
     def residual(current: Tensor) -> Tensor:
         incipient = composition_from_logits(current[:-1])
         pressure = torch.exp(current[-1])
-        parent_log_phi = model.log_fugacity_coefficients(
-            temperature,
-            pressure,
-            parent,
-            phase_kinds[0],
-        )
-        incipient_log_phi = model.log_fugacity_coefficients(
-            temperature,
-            pressure,
-            incipient,
-            phase_kinds[1],
-        )
-        return torch.log(parent) + parent_log_phi - torch.log(incipient) - incipient_log_phi
+        log_phi = _fixed_tp_log_phi(model, temperature, pressure)
+        return _log_fugacity_residual(log_phi, parent, incipient, phase_kinds)
 
     result = damped_newton(
         residual,
@@ -1152,19 +1133,8 @@ def solve_batched_phase_transition_pressures(
             dim=-1,
         )
         pressure = torch.exp(current[:, -1])
-        parent_log_phi = model.log_fugacity_coefficients(
-            state_temperature,
-            pressure,
-            state_parent,
-            phase_kinds[0],
-        )
-        incipient_log_phi = model.log_fugacity_coefficients(
-            state_temperature,
-            pressure,
-            incipient,
-            phase_kinds[1],
-        )
-        return torch.log(state_parent) + parent_log_phi - torch.log(incipient) - incipient_log_phi
+        log_phi = _fixed_tp_log_phi(model, state_temperature, pressure)
+        return _log_fugacity_residual(log_phi, state_parent, incipient, phase_kinds)
 
     result = batched_damped_newton(
         residual,
@@ -2496,21 +2466,8 @@ def continue_saturation_branch(
                 vapor = z
                 liquid = normalize_composition(z / k_values)
                 closure = torch.sum(z / k_values) - 1.0
-            equilibrium = (
-                log_k
-                - model.log_fugacity_coefficients(
-                    temperature,
-                    pressure,
-                    liquid,
-                    "liquid",
-                )
-                + model.log_fugacity_coefficients(
-                    temperature,
-                    pressure,
-                    vapor,
-                    "vapor",
-                )
-            )
+            log_phi = _fixed_tp_log_phi(model, temperature, pressure)
+            equilibrium = log_k - log_phi(liquid, "liquid") + log_phi(vapor, "vapor")
             coordinate = log_k[controlled_component] - target_value
             return torch.cat(
                 (
@@ -2752,21 +2709,11 @@ def binary_phase_equilibrium_point(
 
     variables = torch.stack((logit(phase1_initial[0]), logit(phase2_initial[0])))
 
+    log_phi = _fixed_tp_log_phi(model, temperature, pressure)
+
     def residual(current: Tensor) -> Tensor:
         phase1, phase2 = unpack(current)
-        log_phi_phase1 = model.log_fugacity_coefficients(
-            temperature,
-            pressure,
-            phase1,
-            phase_kinds[0],
-        )
-        log_phi_phase2 = model.log_fugacity_coefficients(
-            temperature,
-            pressure,
-            phase2,
-            phase_kinds[1],
-        )
-        return torch.log(phase1) + log_phi_phase1 - torch.log(phase2) - log_phi_phase2
+        return _log_fugacity_residual(log_phi, phase1, phase2, phase_kinds)
 
     substitution_iterations = min(20, max_iterations)
     for iteration in range(1, substitution_iterations + 1):
@@ -3047,24 +2994,11 @@ def fixed_vapor_ratio_vle_point(
         device=dry_vapor_composition.device,
     )
 
+    log_phi = _fixed_tp_log_phi(model, solve_temperature, solve_pressure)
+
     def residual(current: Tensor) -> Tensor:
         liquid, vapor = unpack(current)
-        return (
-            torch.log(liquid)
-            + model.log_fugacity_coefficients(
-                solve_temperature,
-                solve_pressure,
-                liquid,
-                phase_kinds[0],
-            )
-            - torch.log(vapor)
-            - model.log_fugacity_coefficients(
-                solve_temperature,
-                solve_pressure,
-                vapor,
-                phase_kinds[1],
-            )
-        )
+        return _log_fugacity_residual(log_phi, liquid, vapor, phase_kinds)
 
     result = damped_newton(
         residual,
@@ -3523,12 +3457,8 @@ def binary_bubble_point(
         y1 = torch.sigmoid(current[0])
         y = torch.stack((y1, 1.0 - y1))
         pressure = torch.exp(current[1])
-        return (
-            torch.log(x)
-            + model.log_fugacity_coefficients(temperature, pressure, x, "liquid")
-            - torch.log(y)
-            - model.log_fugacity_coefficients(temperature, pressure, y, "vapor")
-        )
+        log_phi = _fixed_tp_log_phi(model, temperature, pressure)
+        return _log_fugacity_residual(log_phi, x, y, ("liquid", "vapor"))
 
     lower_pressure_log = variables.new_tensor(-torch.inf) if minimum is None else torch.log(minimum)
     upper_pressure_log = variables.new_tensor(torch.inf) if maximum is None else torch.log(maximum)
@@ -3700,12 +3630,8 @@ def binary_bubble_temperature(
         y1 = torch.sigmoid(current[0])
         y = torch.stack((y1, 1.0 - y1))
         temperature = torch.exp(current[1])
-        return (
-            torch.log(x)
-            + model.log_fugacity_coefficients(temperature, solve_pressure, x, "liquid")
-            - torch.log(y)
-            - model.log_fugacity_coefficients(temperature, solve_pressure, y, "vapor")
-        )
+        log_phi = _fixed_tp_log_phi(model, temperature, solve_pressure)
+        return _log_fugacity_residual(log_phi, x, y, ("liquid", "vapor"))
 
     lower_temperature_log = (
         variables.new_tensor(-torch.inf) if minimum is None else torch.log(minimum)

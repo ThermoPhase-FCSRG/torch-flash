@@ -25,6 +25,9 @@ typing_extensions = ">=4.10"
 [feature.core.pypi-dependencies]
 torch-flash = { path = ".", editable = true }
 
+[feature.native.pypi-dependencies]
+cmeel-eigen = "==3.4.1"
+
 [feature.test.dependencies]
 hypothesis = ">=6.116"
 pytest = ">=8"
@@ -99,6 +102,7 @@ PYTHONPATH = "$PIXI_PROJECT_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 PYTHONPATH = "%PIXI_PROJECT_ROOT%\\src;%PYTHONPATH%"
 
 [tasks]
+build-native = { cmd = "python build.py build_ext --build-lib .. --force --with-torch", cwd = "src/native" }
 lint = "ruff check ."
 format = "ruff format ."
 format-check = "ruff format --check ."
@@ -122,10 +126,10 @@ sync-deps-check = "python scripts/sync_deps.py --check"
 api-docs-check = "python scripts/check_api_docs.py"
 
 [environments]
-default = { features = ["core", "dev", "test"], solve-group = "core" }
-test = { features = ["core", "test"], solve-group = "core" }
+default = { features = ["core", "dev", "test", "native"], solve-group = "core" }
+test = { features = ["core", "test", "native"], solve-group = "core" }
 notebooks = { features = ["core", "notebooks", "external"], solve-group = "notebooks" }
-benchmarks = { features = ["core", "notebooks", "external", "benchmarks"], solve-group = "benchmarks" }
+benchmarks = { features = ["core", "notebooks", "external", "benchmarks", "native"], solve-group = "benchmarks" }
 groups = { features = ["core", "groups"], solve-group = "groups" }
 docs = { features = ["docs"], solve-group = "docs" }
 intel = { features = ["core", "dev", "test", "intel"] }

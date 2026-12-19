@@ -50,6 +50,14 @@ and the corresponding residual Helmholtz departure is
 These relationships follow the partial-molar-property and fugacity treatment
 in Michelsen and Mollerup, chapter 1.
 
+The gas constant must match the equation of state. Native multiparameter
+models supply their own value for pressure, fugacities, departures and
+reduced potentials. For example, the bundled GERG-2008 parameters use
+\(R=8.314472\ \mathrm{J\,mol^{-1}\,K^{-1}}\). Substituting the package
+default of \(8.31446261815324\) in only the property calculation changes
+the relation between the pressure and volume formulations. For this reason,
+the same model constant enters both calculations.
+
 ## Derivative coordinates
 
 `state_derivatives` returns first derivatives at one scalar-\(T\), scalar-\(P\)
@@ -65,6 +73,30 @@ Temperature and pressure derivatives hold composition fixed. Mole-number
 derivatives hold \(T\) and \(P\) fixed. Because the differentiated properties
 are intensive, a mole-number derivative at another total amount is the
 one-mole-basis result divided by that amount in mol.
+
+One differentiation of the homogeneous properties with respect to
+\((\boldsymbol n,T,P)\) supplies all three sets of composition derivatives.
+Let \(J_j=\partial q/\partial n_j\) denote column \(j\) for an intensive
+quantity \(q\), and let \(n_\mathrm{tot}=\sum_i n_i\). Evaluate the
+derivatives at \(n_\mathrm{tot}=1\ \mathrm{mol}\) and \(u_j=\ln x_j\).
+The chain rule for \(n_j=\exp(u_j)\ \mathrm{mol}\), followed by
+normalization, gives
+
+\[
+\frac{\partial q}{\partial u_j}=n_\mathrm{tot}x_j J_j. \tag{1}
+\]
+
+For an independent mole fraction, increasing \(x_j\) decreases the last
+mole fraction by the same amount. Thus, for \(j<C\) and \(C\) components,
+
+\[
+\frac{\partial q}{\partial x_j}\bigg|_{\sum_i x_i=1}
+=n_\mathrm{tot}(J_j-J_C). \tag{2}
+\]
+
+Both transformations use the normalization already included in the
+mole-number Jacobian. Multiplying it by another normalization Jacobian
+is unnecessary.
 
 The returned families include derivatives of:
 
@@ -98,6 +130,13 @@ energy. Absolute enthalpy, entropy, heat capacity, speed of sound, and
 Joule-Thomson quantities require an ideal-gas reference model and are exposed
 through `thermal_properties`.
 
+For a native cubic, CPA or multiparameter model, the temperature
+derivative of residual Gibbs energy retains the root, volume and log
+fugacity coefficients from the same evaluation. Thermal properties
+use a joint Jacobian of enthalpy and volume with respect to temperature
+and pressure. Reuse stays within a call so gradients follow the current
+model parameters and the selected root.
+
 ```python
 from torch_flash import poling_ideal_gas, thermal_properties
 
@@ -114,6 +153,10 @@ residual equation of state. See the [parameter guide](../parameters.md) and
 
 ## Numerical cautions
 
+- For native multiparameter models, the density search selects the root
+  outside the differentiation graph. Two differentiable Newton corrections
+  at a converged simple root recover its local slope and curvature. One
+  correction can leave a second-order error that affects heat capacity.
 - A derivative of a selected root is local to that branch; it is not a
   derivative through a phase switch.
 - Root coalescence and critical conditions can make response functions

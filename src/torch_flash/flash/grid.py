@@ -17,6 +17,7 @@ import torch
 from torch import Tensor
 
 from torch_flash.components import ComponentSet
+from torch_flash.flash._fugacity import _fixed_tp_log_phi
 from torch_flash.flash.batched import (
     batched_tangent_plane_stability,
     batched_two_phase_flash,
@@ -1761,6 +1762,25 @@ def _fugacity_residual(
     return (chemical_potential[1:] - chemical_potential[0]).abs().amax()
 
 
+def _binary_invariant_residual(
+    model: StateModel,
+    temperature: Tensor,
+    variables: Tensor,
+    phase_roots: tuple[PhaseKind, PhaseKind, PhaseKind],
+) -> Tensor:
+    """Compare three phases at each trial pressure, with optional leading batch axes."""
+    first = torch.sigmoid(variables[..., :MAX_PHASES])
+    compositions = torch.stack((first, 1.0 - first), dim=-1)
+    pressure = torch.exp(variables[..., MAX_PHASES])
+    log_phi = _fixed_tp_log_phi(model, temperature, pressure)
+    # The common log-pressure term cancels between coexisting phases.
+    reference, second, third = (
+        torch.log(x) + log_phi(x, root)
+        for x, root in zip(compositions.unbind(-2), phase_roots, strict=True)
+    )
+    return torch.cat((second - reference, third - reference), dim=-1)
+
+
 def solve_binary_three_phase_invariant(
     model: StateModel,
     temperature: Tensor,
@@ -1854,30 +1874,7 @@ def solve_binary_three_phase_invariant(
         raise ValueError("binary invariant phase guesses must be strictly interior")
 
     def residual(variables: Tensor) -> Tensor:
-        component_fractions = torch.sigmoid(variables[:MAX_PHASES])
-        compositions = torch.stack(
-            (component_fractions, 1.0 - component_fractions),
-            dim=-1,
-        )
-        pressure = torch.exp(variables[MAX_PHASES])
-        chemical_potentials = torch.stack(
-            tuple(
-                torch.log(compositions[index])
-                + model.log_fugacity_coefficients(
-                    temperature,
-                    pressure,
-                    compositions[index],
-                    phase_roots[index],
-                )
-                for index in range(MAX_PHASES)
-            )
-        )
-        return torch.cat(
-            (
-                chemical_potentials[1] - chemical_potentials[0],
-                chemical_potentials[2] - chemical_potentials[0],
-            )
-        )
+        return _binary_invariant_residual(model, temperature, variables, phase_roots)
 
     variables = torch.cat((torch.logit(first_fractions), torch.log(initial_pressure).reshape(1)))
     if method == "trust-region":
@@ -2018,36 +2015,8 @@ def solve_batched_binary_three_phase_invariants(
     ):
         raise ValueError("batched binary invariant states must be finite and interior")
 
-    def residual(
-        variables: Tensor,
-        state_temperature: Tensor,
-    ) -> Tensor:
-        component_fractions = torch.sigmoid(variables[:, :MAX_PHASES])
-        phase_compositions = torch.stack(
-            (component_fractions, 1.0 - component_fractions),
-            dim=-1,
-        )
-        state_pressure = torch.exp(variables[:, MAX_PHASES])
-        chemical_potentials = torch.stack(
-            tuple(
-                torch.log(phase_compositions[:, index])
-                + model.log_fugacity_coefficients(
-                    state_temperature,
-                    state_pressure,
-                    phase_compositions[:, index],
-                    phase_roots[index],
-                )
-                for index in range(MAX_PHASES)
-            ),
-            dim=1,
-        )
-        return torch.cat(
-            (
-                chemical_potentials[:, 1] - chemical_potentials[:, 0],
-                chemical_potentials[:, 2] - chemical_potentials[:, 0],
-            ),
-            dim=-1,
-        )
+    def residual(variables: Tensor, state_temperature: Tensor) -> Tensor:
+        return _binary_invariant_residual(model, state_temperature, variables, phase_roots)
 
     variables = torch.cat(
         (
