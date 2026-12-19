@@ -159,6 +159,17 @@ def main() -> None:
     assert split.diagnostics["solver"] == "multicomponent-pr78"
     assert split.nphases == 2 and split.converged and split.residual_norm <= 1e-8
 
+    temperatures = feed.new_tensor([260.0, 265.0, 270.0])
+    with _require_dispatch("saturation"):
+        bubble = tf.saturation_point(model, temperatures[0], feed, "bubble")
+    assert bubble.converged and bubble.residual_norm <= 1e-8
+    track = tf.phase_envelope(model, temperatures, feed)
+    torch.testing.assert_close(track["bubble"][0].pressure, bubble.pressure, rtol=1e-11, atol=0)
+    for points in track.values():
+        assert len(points) == 3
+        assert all(p.converged and p.residual_norm <= 1e-8 for p in points)
+        assert all((p.incipient_composition - feed).abs().max() > 0.1 for p in points)
+
     _check_helmholtz("GERG-2008", tf.gerg2008(names), feed, args.require_bridge)
     _check_helmholtz(
         "EOS-CG-2021",
