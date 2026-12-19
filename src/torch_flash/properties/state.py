@@ -346,6 +346,17 @@ def _caloric_phase_values(
     phase: PhaseKind,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Return Z, volume, log phi and residual enthalpy from one scalar root."""
+    if isinstance(model, MultiparameterEOS):
+        z_factor, volume, log_phi = model._phase_values(temperature, pressure, composition, phase)
+        _, dalpha_dt, _ = model.alpha_residual_and_derivatives(
+            temperature, volume.reciprocal(), composition
+        )
+        # Kunz and Wagner (2012), Eqs. (18)-(19), after subtracting the ideal gas.
+        # At fixed density, tau * alpha^r_tau = -T * alpha^r_T. This avoids
+        # differentiating the implicit density root an extra time through Gibbs.
+        enthalpy = model.gas_constant * temperature * (z_factor - 1 - temperature * dalpha_dt)
+        return z_factor, volume, log_phi, enthalpy
+
     gas_constant = _gas_constant(model)
 
     def gibbs_over_t(t: Tensor) -> tuple[Tensor, tuple[Tensor, Tensor, Tensor]]:
@@ -399,8 +410,12 @@ def phase_properties(
     generally defined for a dimensional, reference-dependent quantity that
     may be negative.
 
-    Absolute caloric reference terms are deliberately not invented; returned
-    enthalpy and entropy are residual quantities.
+    The caloric outputs are residual enthalpy and entropy. Native
+    multiparameter models evaluate ``h^R/(R*T) = Z - 1 - T*(d alpha^r/dT)_{rho,x}``
+    at the selected density, where ``alpha^r`` is the reduced residual
+    Helmholtz energy. See Kunz and Wagner, The GERG-2008 Wide-Range Equation
+    of State (2012), Eqs. (18)-(19), doi:10.1021/je300655b. Derivatives
+    follow the selected simple root and may jump when the branch changes.
 
     The reduced molar free energies are
     ``reduced_gibbs_energy = g/(R*T)`` and
