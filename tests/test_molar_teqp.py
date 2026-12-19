@@ -8,26 +8,39 @@ import pytest
 import torch
 
 from torch_flash import MolarHelmholtzProperties
-from torch_flash.eos import _helmholtz_cpu as cpu
 from torch_flash.eos import eoscg2021, gerg2008
 
 _LIMITS = {"rtol": 2e-12, "atol": 5e-14}
 _DATA = Path(__file__).parents[1] / "notebooks/performance/results"
 
 
-def test_matched_molar_properties(num_regression):
-    # No external package or timing assertion is needed for verification.
+@pytest.fixture(scope="module")
+def molar_report():
+    """Read the frozen 80-state teqp grid without importing external software."""
     report = json.loads((_DATA / "molar_teqp/after.json").read_text(encoding="utf-8"))
+    assert tuple(report["protocol"]["fields"]) == MolarHelmholtzProperties._fields
+    assert report["versions"]["teqp"] == "0.23.2"
+    assert len(report["checks"]) == 80
+    return report
+
+
+@pytest.fixture(scope="module")
+def gerg_rows(molar_report):
+    rows = [row for row in molar_report["checks"] if row["model"] == "GERG-2008"]
+    assert len(rows) == 50
+    return rows
+
+
+def test_matched_molar_properties(num_regression, molar_report):
     reference = json.loads(
         (_DATA / "molar_helmholtz/enthalpy_reference.json").read_text(encoding="utf-8")
     )
     fields = MolarHelmholtzProperties._fields
-    assert tuple(report["protocol"]["fields"]) == fields
-    assert report["versions"]["teqp"] == "0.23.2"
-    assert len(report["checks"]) == 80
     rows = []
     models = {}
-    for case, (row, point) in enumerate(zip(report["checks"], reference["checks"], strict=True)):
+    for case, (row, point) in enumerate(
+        zip(molar_report["checks"], reference["checks"], strict=True)
+    ):
         assert case == row["case"]
         for key in ("case", "model", "components", "T_K", "rho_mol_m3", "composition", "R_J_mol_K"):
             assert row[key] == point[key]
@@ -58,9 +71,8 @@ def test_matched_molar_properties(num_regression):
     )
 
 
-def test_gerg_reference_offsets_explain_stock_outputs():
-    report = json.loads((_DATA / "molar_teqp/after.json").read_text(encoding="utf-8"))
-    reference = report["gerg_ideal_reference"]
+def test_gerg_reference_offsets_explain_stock_outputs(molar_report, gerg_rows):
+    reference = molar_report["gerg_ideal_reference"]
     assert (reference["T_K"], reference["P_Pa"]) == (298.15, 101325.0)
     offsets = reference["matched_minus_stock"]
     assert len(offsets) == 21
@@ -80,9 +92,7 @@ def test_gerg_reference_offsets_explain_stock_outputs():
     torch.testing.assert_close(-t * slope, a10, **_LIMITS)
     torch.testing.assert_close(alpha, a10 - s / model.gas_constant, **_LIMITS)
 
-    rows = [row for row in report["checks"] if row["model"] == "GERG-2008"]
-    assert len(rows) == 50
-    for row in rows:
+    for row in gerg_rows:
         pure = [offsets[name] for name in row["components"]]
         dh, ds = np.array(row["composition"]) @ [[c["h_J_mol"], c["s_J_mol_K"]] for c in pure]
         # Kunz and Wagner (2012), Table B1. Only the first five fields
@@ -95,14 +105,14 @@ def test_gerg_reference_offsets_explain_stock_outputs():
         )
 
 
-def test_gerg_ideal_mixtures_against_thermopack():
+def test_gerg_ideal_mixtures_against_thermopack(molar_report):
     # The external engines run only in scripts/verify_gerg_ideal_reference.py.
     report = json.loads((_DATA / "molar_teqp/ideal_reference.json").read_text(encoding="utf-8"))
     assert report["versions"]["thermopack"] == "2.2.3"
     assert report["versions"]["neqsim"] == "3.16.0"
     assert len(report["pure"]) == 21
     assert [row["case"] for row in report["mixtures"]] == list(range(50))
-    grid = json.loads((_DATA / "molar_teqp/after.json").read_text(encoding="utf-8"))["checks"]
+    grid = molar_report["checks"]
     for start in range(0, 50, 10):
         rows = grid[start : start + 10]
         points = report["mixtures"][start : start + 10]
@@ -128,40 +138,33 @@ def test_gerg_ideal_mixtures_against_thermopack():
         )
 
 
-@pytest.mark.skipif(not hasattr(cpu.Kernel, "operators"), reason="Requires native tensor bridge")
-def test_cached_scalar_values_use_tensor_bridge(monkeypatch):
-    model = eoscg2021(("carbon_dioxide", "hydrogen", "water"), device="cpu", dtype=torch.float64)
-    tensor = model.gas_constant.new_tensor
-    t, rho = tensor(425.0), tensor(1200.0)
-    # Strided amounts must retain their logical values.
-    x = tensor([0.8, 7.0, 0.15, 7.0, 0.05])[::2]
-    v = rho.reciprocal()
-
-    def values():
-        return (
-            model.pressure(t, v, x),
-            model.alpha_residual(t, rho, x),
-            model.alpha_residual_delta(t, rho, x),
-            model.residual_helmholtz_rt(t, v, x),
-            model.residual_helmholtz_density(t, rho * x),
-        )
-
-    with monkeypatch.context() as patch:
-        patch.setattr(cpu, "Kernel", None)
-        reference = values()
-    model.molar_helmholtz_properties(t, rho, x)
-
-    def unexpected_conversion(*args):
-        pytest.fail("A cached scalar crossed the bridge as a Python number")
-
-    monkeypatch.setattr(cpu, "_cpu_tensor", unexpected_conversion)
-    t.requires_grad_()
-    with torch.no_grad():
-        result = values()
-        assert all(not item.requires_grad for item in result)
-        torch.testing.assert_close(result, reference, **_LIMITS)
-    for value, expected in zip(values(), reference, strict=True):
-        torch.testing.assert_close(value, expected, **_LIMITS)
-        (slope,) = torch.autograd.grad(value, t, create_graph=True)
-        (curvature,) = torch.autograd.grad(slope, t)
-        assert torch.isfinite(curvature)
+def test_gerg_iso_molar_properties(num_regression, gerg_rows):
+    fields = MolarHelmholtzProperties._fields
+    results = []
+    for size in (2, 3, 5, 8, 21):
+        group = [row for row in gerg_rows if len(row["components"]) == size]
+        names = tuple(group[0]["components"])
+        assert len(group) == 10 and all(tuple(row["components"]) == names for row in group)
+        options = dict(dtype=torch.float64, device="cpu")
+        iso = gerg2008(names, parameter_set="GERG-2008-ISO", **options)
+        article = gerg2008(names, **options)
+        tensor = iso.gas_constant.new_tensor
+        inputs = [
+            tensor([row[key] for row in group]) for key in ("T_K", "rho_mol_m3", "composition")
+        ]
+        expected = tensor([row["stock_gerg"] for row in group])
+        batch = torch.stack(iso.molar_helmholtz_properties(*inputs), dim=-1)
+        torch.testing.assert_close(batch, expected, **_LIMITS)
+        original = torch.stack(article.molar_helmholtz_properties(*inputs), dim=-1)
+        # Pressure and its derivatives depend only on the residual terms.
+        torch.testing.assert_close(batch[:, 5:8], original[:, 5:8], rtol=0, atol=0)
+        # Heat capacities and sound speed can round differently when
+        # derivatives of the affine terms cancel in the thermal expression.
+        torch.testing.assert_close(batch[:, 8:], original[:, 8:], **_LIMITS)
+        for state, target in zip(zip(*inputs, strict=True), expected, strict=True):
+            values = torch.stack(iso.molar_helmholtz_properties(*state))
+            torch.testing.assert_close(values, target, **_LIMITS)
+            results.append(values)
+    num_regression.check(
+        dict(zip(fields, torch.stack(results).T.numpy(), strict=True)), default_tolerance=_LIMITS
+    )

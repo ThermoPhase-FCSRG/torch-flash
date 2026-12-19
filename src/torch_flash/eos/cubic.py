@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal
 
 import torch
@@ -548,10 +549,25 @@ class CubicEOS(nn.Module):
         self,
         a: Tensor,
         b: Tensor,
-        phase: PhaseKind,
+        phase: PhaseKind | tuple[PhaseKind, ...],
     ) -> Tensor:
         """Select a physical cubic root from precomputed ``A`` and ``B``."""
         roots = self._z_factors_from_dimensionless(a, b)
+        if isinstance(phase, tuple):
+            # The phase axis precedes the root slots. Each composition has its
+            # own cubic polynomial and may request a different physical root.
+            return torch.stack(
+                [
+                    self._select_admissible_root(roots[..., i, :], a[..., i], b[..., i], kind)
+                    for i, kind in enumerate(phase)
+                ],
+                dim=-1,
+            )
+        return self._select_admissible_root(roots, a, b, phase)
+
+    def _select_admissible_root(
+        self, roots: Tensor, a: Tensor, b: Tensor, phase: PhaseKind
+    ) -> Tensor:
         valid = roots > b[..., None] * (1.0 + 32.0 * torch.finfo(roots.dtype).eps)
         if phase == "liquid":
             selected = torch.where(valid, roots, torch.inf).amin(dim=-1)
@@ -718,6 +734,12 @@ class CubicEOS(nn.Module):
         self, temperature: Tensor, pressure: Tensor
     ) -> Callable[[Tensor, PhaseKind], Tensor]:
         """Keep differentiable terms local to one fixed-T,P solve."""
+        return partial(self._isothermal_log_phi(temperature), pressure)
+
+    def _isothermal_log_phi(
+        self, temperature: Tensor
+    ) -> Callable[[Tensor, Tensor, PhaseKind | tuple[PhaseKind, ...]], Tensor]:
+        """Prepare pressure-independent terms once in the current autograd graph."""
         pure_a, pure_b = self.pure_parameters(temperature)
         # Constant kij uses factored row sums, avoiding a dense matrix per state.
         cross_a = None
@@ -728,7 +750,9 @@ class CubicEOS(nn.Module):
         translation = self.component_volume_translation(temperature)
         fixed = (pure_a, pure_b, translation, cross_a)
 
-        def log_phi(composition: Tensor, phase: PhaseKind) -> Tensor:
+        def log_phi(
+            pressure: Tensor, composition: Tensor, phase: PhaseKind | tuple[PhaseKind, ...]
+        ) -> Tensor:
             return self._root_and_log_phi(
                 temperature,
                 pressure,
@@ -744,7 +768,7 @@ class CubicEOS(nn.Module):
         temperature: Tensor,
         pressure: Tensor,
         x: Tensor,
-        phase: PhaseKind,
+        phase: PhaseKind | tuple[PhaseKind, ...],
         *,
         fixed: tuple[Tensor, Tensor, Tensor, Tensor | None] | None = None,
     ) -> tuple[Tensor, Tensor]:

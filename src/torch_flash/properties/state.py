@@ -223,6 +223,18 @@ def _chemical_potentials_from_log_fugacities(
     return standard_state.chemical_potential(temperature) + departure
 
 
+def _reduced_residual_chemical_potentials(
+    model: HelmholtzStateModel, temperature: Tensor, volume: Tensor, moles: Tensor
+) -> Tensor:
+    """Return the mole derivatives of A^r/(RT) at fixed temperature and volume."""
+    if isinstance(model, MultiparameterEOS):
+        return model._reduced_chemical_potentials(temperature, volume, moles)
+    gradient: Tensor = torch.func.grad(
+        lambda n: model.residual_helmholtz_rt(temperature, volume, n).sum()
+    )(moles)
+    return gradient
+
+
 def log_fugacities_tv(
     model: HelmholtzStateModel,
     temperature: Tensor,
@@ -272,12 +284,7 @@ def log_fugacities_tv(
     if bool((~torch.isfinite(moles)).any() | (moles <= 0.0).any()):
         raise ValueError("moles must be finite and strictly positive")
 
-    if isinstance(model, MultiparameterEOS):
-        residual_mu_rt = model._reduced_chemical_potentials(temperature, volume, moles)
-    else:
-        residual_mu_rt = torch.func.jacrev(
-            lambda n: model.residual_helmholtz_rt(temperature, volume, n)
-        )(moles)
+    residual_mu_rt = _reduced_residual_chemical_potentials(model, temperature, volume, moles)
     ideal_log_fugacity = torch.log(
         moles * _gas_constant(model) * temperature / (volume * STANDARD_PRESSURE)
     )

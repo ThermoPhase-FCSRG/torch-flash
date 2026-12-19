@@ -26,7 +26,11 @@ from torch_flash.types import (
     RachfordRiceResult,
 )
 
-from ._fugacity import _equilibrium_residual, _fixed_tp_log_phi, _uses_cubic_fugacity
+from ._fugacity import (
+    _equilibrium_residual,
+    _fixed_tp_log_phi,
+    _uses_cubic_fugacity,
+)
 from ._implicit import _attach_roots, _blocks, _tracked
 
 
@@ -57,7 +61,8 @@ def _batch_inputs(state: ChemicalState) -> tuple[Tensor, Tensor, Tensor]:
 
 
 def _straddles_unity(log_k: Tensor) -> Tensor:
-    k_values = torch.exp(_bounded_log_k(log_k))
+    # Inputs are already bounded. Test K itself since exp(log K) can round to 1.
+    k_values = torch.exp(log_k)
     return (k_values.amin(dim=-1) < 1.0) & (k_values.amax(dim=-1) > 1.0)
 
 
@@ -68,14 +73,15 @@ def _bounded_log_k(log_k: Tensor) -> Tensor:
 
 def _admissible_update(current: Tensor, target: Tensor) -> Tensor:
     """Backtrack only rows that would lose their finite RR root."""
+    update = target - current
     factor = torch.ones(current.shape[:-1], dtype=current.dtype, device=current.device)
     for _ in range(16):
-        candidate = _bounded_log_k(current + factor[..., None] * (target - current))
+        candidate = _bounded_log_k(current + factor[..., None] * update)
         valid = _straddles_unity(candidate)
         if bool(valid.all()):
             return candidate
         factor = torch.where(valid, factor, 0.5 * factor)
-    candidate = _bounded_log_k(current + factor[..., None] * (target - current))
+    candidate = _bounded_log_k(current + factor[..., None] * update)
     valid = _straddles_unity(candidate)
     return torch.where(valid[..., None], candidate, current)
 
@@ -343,7 +349,14 @@ def batched_two_phase_flash(
         raise ValueError("every batched state requires Kmin < 1 < Kmax")
 
     log_phi = _fixed_tp_log_phi(model, temperature, pressure)
-    equilibrium_residual = partial(_equilibrium_residual, log_phi, composition, phase_roots)
+
+    def coefficients(phases: tuple[Tensor, ...]) -> tuple[Tensor, Tensor]:
+        # Keep the original state axis for both calls. Combining it with
+        # the phase axis changes floating-point reductions in some batches.
+        first, second = phases
+        return log_phi(first, phase_roots[0]), log_phi(second, phase_roots[1])
+
+    equilibrium_residual = partial(_equilibrium_residual, coefficients, composition)
 
     def substitute(log_k: Tensor) -> tuple[Tensor, int, bool]:
         for index in range(substitution_iterations):

@@ -24,7 +24,8 @@ from torch_flash.constants import R
 from torch_flash.flash.batched import _admissible_update
 
 
-def _thermopack_pr78_model():
+@pytest.fixture(scope="module")
+def co2_n2_pr78():
     """PR78 inputs used by ThermoPack 2.2.3 for the external CO2/N2 study."""
     dtype = torch.float64
     components = ComponentSet(
@@ -48,8 +49,8 @@ def _thermopack_pr78_model():
     )
 
 
-def test_translated_pr78_matches_frozen_thermopack_state_and_derivatives():
-    model = _thermopack_pr78_model()
+def test_translated_pr78_matches_frozen_thermopack_state_and_derivatives(co2_n2_pr78):
+    model = co2_n2_pr78
     state = ChemicalState(
         torch.tensor(283.15, dtype=torch.float64),
         torch.tensor(6.0e6, dtype=torch.float64),
@@ -155,8 +156,8 @@ def test_translated_pr78_matches_frozen_thermopack_state_and_derivatives():
         )
 
 
-def test_translated_pr78_tp_tv_fugacity_and_free_energy_consistency():
-    model = _thermopack_pr78_model()
+def test_translated_pr78_tp_tv_fugacity_and_free_energy_consistency(co2_n2_pr78):
+    model = co2_n2_pr78
     temperature = torch.tensor(283.15, dtype=torch.float64)
     pressure = torch.tensor(6.0e6, dtype=torch.float64)
     composition = torch.tensor(
@@ -211,8 +212,8 @@ def test_translated_pr78_tp_tv_fugacity_and_free_energy_consistency():
 
 
 @pytest.mark.serial
-def test_binary_critical_point_matches_frozen_thermopack_reference():
-    model = _thermopack_pr78_model()
+def test_binary_critical_point_matches_frozen_thermopack_reference(co2_n2_pr78):
+    model = co2_n2_pr78
     result = binary_critical_point(
         model,
         torch.tensor([0.9, 0.1], dtype=torch.float64),
@@ -226,9 +227,30 @@ def test_binary_critical_point_matches_frozen_thermopack_reference():
         rel=4.0e-7,
     )
 
+    # The protocol adapter forces direct differentiation of the full Gibbs
+    # energy at the critical point obtained from the Gibbs-Duhem relation.
+    class WrappedModel:
+        critical_temperature = model.critical_temperature
+        critical_pressure = model.critical_pressure
+        acentric_factor = model.acentric_factor
+        log_fugacity_coefficients = model.log_fugacity_coefficients
+        molar_volume = model.molar_volume
+        select_z = model.select_z
 
-def test_batched_two_phase_flash_matches_scalar_grid():
-    model = _thermopack_pr78_model()
+    direct = binary_critical_point(
+        WrappedModel(),
+        result.composition,
+        initial_temperature=result.temperature,
+        initial_pressure=result.pressure,
+        tolerance=1.0e-10,
+    )
+    assert direct.converged and direct.residual_norm <= 1.0e-10
+    torch.testing.assert_close(result.temperature, direct.temperature, rtol=1.0e-12, atol=0)
+    torch.testing.assert_close(result.pressure, direct.pressure, rtol=1.0e-12, atol=0)
+
+
+def test_batched_two_phase_flash_matches_scalar_grid(co2_n2_pr78):
+    model = co2_n2_pr78
     z = torch.tensor([0.9, 0.1], dtype=torch.float64)
     temperatures = torch.tensor([260.0, 270.0, 283.15, 290.0], dtype=torch.float64)
     envelope = phase_envelope(model, temperatures, z)
@@ -278,8 +300,8 @@ def test_batched_two_phase_flash_matches_scalar_grid():
 
 
 @pytest.mark.serial
-def test_log_k_continuation_reaches_retrograde_cricondentherm():
-    model = _thermopack_pr78_model()
+def test_log_k_continuation_reaches_retrograde_cricondentherm(co2_n2_pr78):
+    model = co2_n2_pr78
     z = torch.tensor([0.9, 0.1], dtype=torch.float64)
     branch = phase_envelope(
         model,
@@ -312,8 +334,8 @@ def test_log_k_continuation_reaches_retrograde_cricondentherm():
 
 
 @pytest.mark.serial
-def test_accelerated_envelope_matches_legacy_continuation():
-    model = _thermopack_pr78_model()
+def test_accelerated_envelope_matches_legacy_continuation(co2_n2_pr78):
+    model = co2_n2_pr78
     z = torch.tensor([0.9, 0.1], dtype=torch.float64)
     temperatures = torch.linspace(250.0, 296.4, 16, dtype=torch.float64)
     accelerated = phase_envelope(
@@ -386,54 +408,24 @@ def test_accelerated_envelope_matches_legacy_continuation():
         )
 
 
-@pytest.mark.parametrize(
-    ("call", "message"),
-    [
-        (
-            lambda model: log_fugacities_tv(
-                model,
-                torch.tensor([300.0]),
-                torch.tensor(1.0),
-                torch.tensor([0.5, 0.5]),
-            ),
-            "scalar temperature",
-        ),
-        (
-            lambda model: log_fugacities_tv(
-                model,
-                torch.tensor(300.0),
-                torch.tensor(1.0),
-                torch.tensor([[0.5, 0.5]]),
-            ),
-            "mole-number vector",
-        ),
-        (
-            lambda model: log_fugacities_tv(
-                model,
-                torch.tensor(300.0),
-                torch.tensor(-1.0),
-                torch.tensor([0.5, 0.5]),
-            ),
-            "must be positive",
-        ),
-        (
-            lambda model: log_fugacities_tv(
-                model,
-                torch.tensor(300.0),
-                torch.tensor(1.0),
-                torch.tensor([0.5, 0.0]),
-            ),
-            "strictly positive",
-        ),
-    ],
-)
-def test_tv_fugacity_validation(call, message):
-    with pytest.raises(ValueError, match=message):
-        call(_thermopack_pr78_model())
+def test_tv_fugacity_validation(subtests, co2_n2_pr78):
+    model = co2_n2_pr78
+    temperature = torch.tensor(300.0)
+    volume = torch.tensor(1.0)
+    moles = torch.tensor([0.5, 0.5])
+    invalid_states = (
+        (temperature[None], volume, moles, "scalar temperature"),
+        (temperature, volume, moles[None], "mole-number vector"),
+        (temperature, -volume, moles, "must be positive"),
+        (temperature, volume, torch.tensor([0.5, 0.0]), "strictly positive"),
+    )
+    for t, v, n, message in invalid_states:
+        with subtests.test(msg=message), pytest.raises(ValueError, match=message):
+            log_fugacities_tv(model, t, v, n)
 
 
-def test_binary_critical_and_batched_flash_validation():
-    model = _thermopack_pr78_model()
+def test_binary_critical_and_batched_flash_validation(co2_n2_pr78):
+    model = co2_n2_pr78
     with pytest.raises(ValueError, match="substitution_iterations"):
         saturation_point(
             model,
@@ -573,8 +565,8 @@ def test_binary_critical_and_batched_flash_validation():
         )
 
 
-def test_batched_flash_secondary_paths_and_dew_continuation(monkeypatch):
-    model = _thermopack_pr78_model()
+def test_batched_flash_secondary_paths_and_dew_continuation(monkeypatch, co2_n2_pr78):
+    model = co2_n2_pr78
     z = torch.tensor([0.9, 0.1], dtype=torch.float64)
     temperatures = torch.tensor([275.0, 283.15], dtype=torch.float64)
     pressures = torch.tensor([5.0e6, 6.0e6], dtype=torch.float64)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Literal, cast
@@ -17,7 +18,13 @@ import torch
 from torch import Tensor
 
 from torch_flash.components import ComponentSet
-from torch_flash.flash._fugacity import _fixed_tp_log_phi
+from torch_flash.exceptions import InvalidStateError
+from torch_flash.flash._fugacity import (
+    _fixed_tp_log_phi,
+    _isothermal_phases,
+    _PhaseEvaluator,
+    _uses_standard_cubic_phases,
+)
 from torch_flash.flash.batched import (
     batched_tangent_plane_stability,
     batched_two_phase_flash,
@@ -1199,13 +1206,29 @@ def _allocation_initial_logits(
     return torch.stack(starts, dim=1)
 
 
-def _allocation_quantities(
+def _allocation_log_phi(
     model: StateModel,
     temperatures: Tensor,
     pressures: Tensor,
+    logits: Tensor,
+) -> Callable[[Tensor, PhaseKind], Tensor]:
+    """Prepare fixed state terms for a set of allocation starts and phases."""
+    if _uses_standard_cubic_phases(model):
+        return _fixed_tp_log_phi(model, temperatures[:, None, None], pressures[:, None, None])
+    shape = logits.shape[:-1]
+    return _fixed_tp_log_phi(
+        model, temperatures[:, None, None].expand(shape), pressures[:, None, None].expand(shape)
+    )
+
+
+def _allocation_quantities(
+    log_phi: Callable[[Tensor, PhaseKind], Tensor],
     feeds: Tensor,
     logits: Tensor,
+    *,
+    first_order_logits_only: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor]:
+    """Return the Gibbs objective and phase split, retaining full autodiff by default."""
     bounded_logits = torch.clamp(
         torch.nan_to_num(logits, nan=0.0, posinf=60.0, neginf=-60.0),
         -60.0,
@@ -1216,22 +1239,19 @@ def _allocation_quantities(
     phase_fractions = torch.clamp_min(phase_moles.sum(dim=-1), 1.0e-30)
     phase_compositions = phase_moles / phase_fractions[..., None]
     phase_compositions = torch.clamp_min(phase_compositions, 1.0e-30)
+    # Gibbs-Duhem at fixed T, P (Matsoukas, CHE 524, 2019, Eq. 1.54):
+    # dG = sum(mu_i dn_i). L-BFGS needs only the first derivative in
+    # allocation logits. Differentiate the full objective at any active floor.
+    hold_potentials = first_order_logits_only and bool(
+        (phase_fractions > 1.0e-30).all() & (phase_compositions > 1.0e-30).all()
+    )
     phase_compositions = phase_compositions / phase_compositions.sum(
         dim=-1,
         keepdim=True,
     )
-    expanded_temperature = temperatures[:, None, None].expand_as(phase_fractions)
-    expanded_pressure = pressures[:, None, None].expand_as(phase_fractions)
-    log_phi = model.log_fugacity_coefficients(
-        expanded_temperature,
-        expanded_pressure,
-        phase_compositions,
-        "stable",
-    )
-    gibbs = torch.sum(
-        phase_moles * (torch.log(phase_compositions) + log_phi),
-        dim=(-1, -2),
-    )
+    with torch.set_grad_enabled(torch.is_grad_enabled() and not hold_potentials):
+        chemical_potentials = torch.log(phase_compositions) + log_phi(phase_compositions, "stable")
+    gibbs = torch.sum(phase_moles * chemical_potentials, dim=(-1, -2))
     return gibbs, phase_fractions, phase_compositions
 
 
@@ -1287,20 +1307,19 @@ def _refine_state_allocation(
         line_search_fn="strong_wolfe",
     )
 
+    log_phi = _allocation_log_phi(model, temperature[None], pressure[None], logits[None, None])
+    use_gibbs_duhem = _uses_standard_cubic_phases(model)
+
     def quantities() -> tuple[Tensor, Tensor, Tensor]:
         gibbs, fractions, compositions = _allocation_quantities(
-            model,
-            temperature[None],
-            pressure[None],
-            feed[None, :],
-            logits[None, None, :, :],
+            log_phi, feed[None], logits[None, None], first_order_logits_only=use_gibbs_duhem
         )
         return gibbs[0, 0], fractions[0, 0], compositions[0, 0]
 
     def closure() -> Tensor:
         optimizer.zero_grad(set_to_none=True)
         gibbs, _, _ = quantities()
-        gibbs.backward()
+        gibbs.backward(inputs=(logits,))
         return gibbs
 
     optimizer.step(closure)
@@ -1321,95 +1340,86 @@ def _logits_from_phases(
 
 
 def _flash_quantities(
-    model: StateModel,
-    temperature: Tensor,
-    pressure: Tensor,
+    log_phi: Callable[[Tensor, PhaseKind], Tensor],
     feed: Tensor,
     variables: Tensor,
     phase_count: int,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Return residual, fractions, compositions, and Gibbs energy for a PT flash."""
-    component_count = feed.numel()
+    """Evaluate one or more PT flashes with phase 0 as the reference phase."""
+    component_count = feed.shape[-1]
     log_k_size = (phase_count - 1) * component_count
-    log_k = variables[:log_k_size].reshape(phase_count - 1, component_count)
-    fraction_coordinates = variables[log_k_size:]
+    log_k = variables[..., :log_k_size].unflatten(-1, (phase_count - 1, component_count))
+    fraction_coordinates = variables[..., log_k_size:]
     fractions = torch.softmax(
-        torch.cat((variables.new_zeros(1), fraction_coordinates)),
-        dim=0,
-    )
-    ratios = torch.cat((torch.ones_like(log_k[:1]), torch.exp(log_k)), dim=0)
-    denominator = torch.sum(fractions[:, None] * ratios, dim=0)
-    raw_compositions = ratios * feed[None, :] / denominator[None, :]
-    compositions = raw_compositions / raw_compositions.sum(dim=1, keepdim=True)
-
-    phase_temperature = temperature.expand(phase_count)
-    phase_pressure = pressure.expand(phase_count)
-    chemical_potentials = torch.log(compositions) + model.log_fugacity_coefficients(
-        phase_temperature,
-        phase_pressure,
-        compositions,
-        "stable",
-    )
-    fugacity_residuals = (chemical_potentials[1:] - chemical_potentials[0]).reshape(-1)
-    normalization_residuals = raw_compositions[1:].sum(dim=1) - 1.0
-    residual = torch.cat((fugacity_residuals, normalization_residuals))
-    phase_moles = fractions[:, None] * compositions
-    gibbs = torch.sum(phase_moles * chemical_potentials)
-    return residual, fractions, compositions, gibbs
-
-
-def _batched_three_phase_quantities(
-    model: StateModel,
-    temperatures: Tensor,
-    pressures: Tensor,
-    feeds: Tensor,
-    variables: Tensor,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Evaluate independent three-phase PT residuals in one tensor batch."""
-    state_count, component_count = feeds.shape
-    log_k_size = 2 * component_count
-    log_k = variables[:, :log_k_size].reshape(state_count, 2, component_count)
-    fraction_coordinates = variables[:, log_k_size:]
-    fractions = torch.softmax(
-        torch.cat(
-            (
-                variables.new_zeros((state_count, 1)),
-                fraction_coordinates,
-            ),
-            dim=-1,
-        ),
+        torch.cat((torch.zeros_like(variables[..., :1]), fraction_coordinates), dim=-1),
         dim=-1,
     )
-    ratios = torch.cat(
-        (
-            torch.ones_like(log_k[:, :1]),
-            torch.exp(log_k),
-        ),
-        dim=1,
-    )
-    denominator = torch.sum(fractions[..., None] * ratios, dim=1)
-    raw_compositions = ratios * feeds[:, None, :] / denominator[:, None, :]
+    ratios = torch.cat((torch.ones_like(log_k[..., :1, :]), torch.exp(log_k)), dim=-2)
+    denominator = torch.sum(fractions[..., None] * ratios, dim=-2)
+    raw_compositions = ratios * feed[..., None, :] / denominator[..., None, :]
     compositions = raw_compositions / raw_compositions.sum(dim=-1, keepdim=True)
-    chemical_potentials = torch.log(compositions) + model.log_fugacity_coefficients(
-        temperatures[:, None],
-        pressures[:, None],
-        compositions,
-        "stable",
-    )
-    fugacity_residuals = (chemical_potentials[:, 1:] - chemical_potentials[:, :1]).reshape(
-        state_count, -1
-    )
-    normalization_residuals = raw_compositions[:, 1:].sum(dim=-1) - 1.0
-    residual = torch.cat(
-        (
-            fugacity_residuals,
-            normalization_residuals,
-        ),
-        dim=-1,
-    )
+    chemical_potentials = torch.log(compositions) + log_phi(compositions, "stable")
+    fugacity_residuals = (
+        chemical_potentials[..., 1:, :] - chemical_potentials[..., :1, :]
+    ).flatten(-2)
+    normalization_residuals = raw_compositions[..., 1:, :].sum(dim=-1) - 1.0
+    residual = torch.cat((fugacity_residuals, normalization_residuals), dim=-1)
     phase_moles = fractions[..., None] * compositions
     gibbs = torch.sum(phase_moles * chemical_potentials, dim=(-1, -2))
     return residual, fractions, compositions, gibbs
+
+
+@torch.no_grad()
+def _backtrack_three_phase(
+    log_phi: Callable[[Tensor, PhaseKind], Tensor],
+    feeds: Tensor,
+    current: Tensor,
+    direction: Tensor,
+    norm: Tensor,
+    active: Tensor,
+    half_steps: Tensor | None,
+) -> Tensor:
+    """Choose the first residual decrease for each state, starting at a full step."""
+    log_k_size = 2 * feeds.shape[-1]
+
+    def trial(factor: Tensor) -> tuple[Tensor, Tensor]:
+        candidate = current + factor[..., None] * direction
+        candidate = torch.cat(
+            (
+                torch.clamp(candidate[..., :log_k_size], -200.0, 200.0),
+                torch.clamp(candidate[..., log_k_size:], -50.0, 50.0),
+            ),
+            dim=-1,
+        )
+        residual = _flash_quantities(log_phi, feeds, candidate, 3)[0]
+        trial_norm = residual.abs().amax(dim=-1)
+        return candidate, torch.isfinite(trial_norm) & (trial_norm < norm)
+
+    accepted = ~active
+    next_variables = current
+    factor = torch.ones_like(norm)
+    for step in range(16):
+        if step == 1 and half_steps is not None:
+            # Evaluate all remaining halvings together. An unused trial can
+            # hit an inadmissible cubic root, so retry in order in that case.
+            try:
+                candidates, improves = trial(half_steps)
+            except InvalidStateError:
+                pass
+            else:
+                first = improves.to(torch.long).argmax(dim=0)
+                states = torch.arange(feeds.shape[0], device=feeds.device)
+                move = ~accepted & improves.any(dim=0)
+                return torch.where(move[:, None], candidates[first, states], next_variables)
+
+        candidate, improves = trial(factor)
+        move = ~accepted & improves
+        next_variables = torch.where(move[:, None], candidate, next_variables)
+        accepted = accepted | move
+        if bool(accepted.all()):
+            break
+        factor = torch.where(accepted, factor, 0.5 * factor)
+    return next_variables
 
 
 def _batched_refine_three_phase(
@@ -1422,7 +1432,6 @@ def _batched_refine_three_phase(
     options: GridFlashOptions,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Polish independent three-phase seeds with block-diagonal autodiff Newton."""
-    component_count = feeds.shape[-1]
     log_k = torch.log(
         torch.clamp_min(
             initial_compositions[:, 1:] / initial_compositions[:, :1],
@@ -1437,36 +1446,41 @@ def _batched_refine_three_phase(
     )
     variables = torch.cat((log_k, fraction_coordinates), dim=-1)
     variable_count = variables.shape[-1]
-    log_k_size = 2 * component_count
     identity = torch.eye(
         variable_count,
         dtype=variables.dtype,
         device=variables.device,
     )
 
+    log_phi = _fixed_tp_log_phi(model, temperatures[:, None], pressures[:, None])
+    vectorize = _uses_standard_cubic_phases(model)
+    # Bound the simultaneous three-phase trial compositions to 45 * 1024 values.
+    half_steps = None
+    if vectorize and feeds.numel() <= 1024:
+        half_steps = feeds.new_tensor([0.5**i for i in range(1, 16)])[:, None]
     for _ in range(options.three_phase_newton_iterations):
         current = variables.detach().requires_grad_(True)
-        residual, _, _, _ = _batched_three_phase_quantities(
-            model,
-            temperatures,
-            pressures,
-            feeds,
-            current,
-        )
+        residual, _, _, _ = _flash_quantities(log_phi, feeds, current, 3)
         norm = residual.detach().abs().amax(dim=-1)
         active = norm > options.flash_newton_tolerance
         if not bool(active.any()):
             variables = current.detach()
             break
-        jacobian_rows = tuple(
-            torch.autograd.grad(
-                residual[:, residual_index].sum(),
-                current,
-                retain_graph=residual_index + 1 < variable_count,
-            )[0]
-            for residual_index in range(variable_count)
-        )
-        jacobian = torch.stack(jacobian_rows, dim=-2)
+        # State independence makes the gradient of each summed equation
+        # a row of every diagonal Jacobian block. Custom backward operators
+        # need not support batched vector-Jacobian products.
+        equations = residual.sum(dim=0)
+        if vectorize:
+            (rows,) = torch.autograd.grad(equations, current, identity, is_grads_batched=True)
+            jacobian = rows.transpose(0, 1)
+        else:
+            jacobian = torch.stack(
+                tuple(
+                    torch.autograd.grad(equation, current, retain_graph=i + 1 < variable_count)[0]
+                    for i, equation in enumerate(equations)
+                ),
+                dim=-2,
+            )
         direction, info = torch.linalg.solve_ex(
             jacobian + 1.0e-10 * identity,
             -residual[..., None],
@@ -1486,49 +1500,11 @@ def _batched_refine_three_phase(
             )[:, None]
         )
 
-        accepted = ~active
-        next_variables = current.detach()
-        factor = torch.ones_like(norm)
-        for _ in range(16):
-            candidate = current.detach() + factor[:, None] * direction.detach()
-            candidate = torch.cat(
-                (
-                    torch.clamp(candidate[:, :log_k_size], -200.0, 200.0),
-                    torch.clamp(candidate[:, log_k_size:], -50.0, 50.0),
-                ),
-                dim=-1,
-            )
-            candidate_norm = (
-                _batched_three_phase_quantities(
-                    model,
-                    temperatures,
-                    pressures,
-                    feeds,
-                    candidate,
-                )[0]
-                .detach()
-                .abs()
-                .amax(dim=-1)
-            )
-            improved = active & ~accepted & torch.isfinite(candidate_norm) & (candidate_norm < norm)
-            next_variables = torch.where(
-                improved[:, None],
-                candidate,
-                next_variables,
-            )
-            accepted = accepted | improved
-            if bool(accepted.all()):
-                break
-            factor = torch.where(accepted, factor, 0.5 * factor)
-        variables = next_variables
+        variables = _backtrack_three_phase(
+            log_phi, feeds, current.detach(), direction.detach(), norm, active, half_steps
+        )
 
-    residual, fractions, compositions, gibbs = _batched_three_phase_quantities(
-        model,
-        temperatures,
-        pressures,
-        feeds,
-        variables,
-    )
+    residual, fractions, compositions, gibbs = _flash_quantities(log_phi, feeds, variables, 3)
     return (
         fractions,
         compositions,
@@ -1549,13 +1525,8 @@ def _refine_phase_equilibrium(
     """Solve material balance and equal fugacity from a Gibbs phase seed."""
     phase_count, component_count = compositions.shape
     if phase_count == 1:
-        log_phi = model.log_fugacity_coefficients(
-            temperature,
-            pressure,
-            feed,
-            "stable",
-        )
-        gibbs = torch.sum(feed * (torch.log(feed) + log_phi))
+        feed_phi = model.log_fugacity_coefficients(temperature, pressure, feed, "stable")
+        gibbs = torch.sum(feed * (torch.log(feed) + feed_phi))
         return fractions, compositions, gibbs
 
     log_k = torch.log(compositions[1:] / compositions[0]).reshape(-1)
@@ -1563,29 +1534,20 @@ def _refine_phase_equilibrium(
     variables = torch.cat((log_k, fraction_coordinates))
     log_k_size = (phase_count - 1) * component_count
 
+    log_phi = _fixed_tp_log_phi(
+        model, temperature.expand(phase_count), pressure.expand(phase_count)
+    )
+
+    def quantities(current: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        return _flash_quantities(log_phi, feed, current, phase_count)
+
+    residual, fractions, compositions, gibbs = quantities(variables)
     for _ in range(80):
-        residual, current_fractions, current_compositions, gibbs = _flash_quantities(
-            model,
-            temperature,
-            pressure,
-            feed,
-            variables,
-            phase_count,
-        )
         residual_norm = residual.detach().abs().max()
         if float(residual_norm) <= options.flash_newton_tolerance:
-            return current_fractions, current_compositions, gibbs
+            break
 
-        jacobian = torch.func.jacrev(
-            lambda current: _flash_quantities(
-                model,
-                temperature,
-                pressure,
-                feed,
-                current,
-                phase_count,
-            )[0]
-        )(variables)
+        jacobian = torch.func.jacrev(lambda current: quantities(current)[0])(variables)
         try:
             direction = torch.linalg.solve(jacobian, -residual)
         except torch.linalg.LinAlgError:
@@ -1614,34 +1576,20 @@ def _refine_phase_equilibrium(
                     torch.clamp(candidate[log_k_size:], -50.0, 50.0),
                 )
             )
-            candidate_residual = _flash_quantities(
-                model,
-                temperature,
-                pressure,
-                feed,
-                candidate,
-                phase_count,
-            )[0]
-            candidate_norm = candidate_residual.detach().abs().max()
+            trial = quantities(candidate)
+            candidate_norm = trial[0].detach().abs().max()
             if bool(torch.isfinite(candidate_norm)) and float(candidate_norm) < float(
                 residual_norm
             ):
                 variables = candidate
+                residual, fractions, compositions, gibbs = trial
                 accepted = True
                 break
             factor *= 0.5
         if not accepted:
             break
 
-    _, current_fractions, current_compositions, gibbs = _flash_quantities(
-        model,
-        temperature,
-        pressure,
-        feed,
-        variables,
-        phase_count,
-    )
-    return current_fractions, current_compositions, gibbs
+    return fractions, compositions, gibbs
 
 
 def _refine_and_reduce_candidate(
@@ -1654,12 +1602,10 @@ def _refine_and_reduce_candidate(
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Newton-refine the globally optimized split and remove duplicate phases."""
     with torch.no_grad():
+        logits = initial_logits[None, None]
+        log_phi = _allocation_log_phi(model, temperature[None], pressure[None], logits)
         candidate_gibbs, candidate_fractions, candidate_compositions = _allocation_quantities(
-            model,
-            temperature[None],
-            pressure[None],
-            feed[None, :],
-            initial_logits[None, None, :, :],
+            log_phi, feed[None], logits
         )
         gibbs = candidate_gibbs[0, 0]
         fractions = candidate_fractions[0, 0]
@@ -1762,22 +1708,15 @@ def _fugacity_residual(
     return (chemical_potential[1:] - chemical_potential[0]).abs().amax()
 
 
-def _binary_invariant_residual(
-    model: StateModel,
-    temperature: Tensor,
-    variables: Tensor,
-    phase_roots: tuple[PhaseKind, PhaseKind, PhaseKind],
-) -> Tensor:
+def _binary_invariant_residual(log_phi: _PhaseEvaluator, variables: Tensor) -> Tensor:
     """Compare three phases at each trial pressure, with optional leading batch axes."""
     first = torch.sigmoid(variables[..., :MAX_PHASES])
     compositions = torch.stack((first, 1.0 - first), dim=-1)
     pressure = torch.exp(variables[..., MAX_PHASES])
-    log_phi = _fixed_tp_log_phi(model, temperature, pressure)
     # The common log-pressure term cancels between coexisting phases.
-    reference, second, third = (
-        torch.log(x) + log_phi(x, root)
-        for x, root in zip(compositions.unbind(-2), phase_roots, strict=True)
-    )
+    coefficients = log_phi(pressure, compositions.unbind(-2))
+    potentials = torch.log(compositions) + torch.stack(coefficients, dim=-2)
+    reference, second, third = potentials.unbind(-2)
     return torch.cat((second - reference, third - reference), dim=-1)
 
 
@@ -1873,8 +1812,10 @@ def solve_binary_three_phase_invariant(
     if bool(((first_fractions <= 0.0) | (first_fractions >= 1.0)).any()):
         raise ValueError("binary invariant phase guesses must be strictly interior")
 
+    log_phi = _isothermal_phases(model, temperature, phase_roots)
+
     def residual(variables: Tensor) -> Tensor:
-        return _binary_invariant_residual(model, temperature, variables, phase_roots)
+        return _binary_invariant_residual(log_phi, variables)
 
     variables = torch.cat((torch.logit(first_fractions), torch.log(initial_pressure).reshape(1)))
     if method == "trust-region":
@@ -2015,8 +1956,10 @@ def solve_batched_binary_three_phase_invariants(
     ):
         raise ValueError("batched binary invariant states must be finite and interior")
 
-    def residual(variables: Tensor, state_temperature: Tensor) -> Tensor:
-        return _binary_invariant_residual(model, state_temperature, variables, phase_roots)
+    log_phi = _isothermal_phases(model, temperature, phase_roots)
+
+    def residual(variables: Tensor) -> Tensor:
+        return _binary_invariant_residual(log_phi, variables)
 
     variables = torch.cat(
         (
@@ -2027,13 +1970,12 @@ def solve_batched_binary_three_phase_invariants(
     )
     if method == "trust-region":
 
-        def objective(current: Tensor, state_temperature: Tensor) -> Tensor:
-            return 0.5 * residual(current, state_temperature).square().sum(dim=-1)
+        def objective(current: Tensor) -> Tensor:
+            return 0.5 * residual(current).square().sum(dim=-1)
 
         trust_result = minimize_batched_dense_trust_region(
             objective,
             variables,
-            temperature,
             gradient_tolerance=max(1.0e-12, 0.01 * tolerance),
             max_iterations=max_iterations,
         )
@@ -2043,7 +1985,6 @@ def solve_batched_binary_three_phase_invariants(
         newton_result = batched_damped_newton(
             residual,
             variables,
-            temperature,
             tolerance=tolerance,
             max_iterations=max_iterations,
         )
@@ -2056,7 +1997,7 @@ def solve_batched_binary_three_phase_invariants(
         (sorted_fractions, 1.0 - sorted_fractions),
         dim=-1,
     )
-    final_residual_norm = residual(solved_variables, temperature).abs().amax(dim=-1)
+    final_residual_norm = residual(solved_variables).abs().amax(dim=-1)
     return BinaryThreePhaseInvariantBatch(
         temperature,
         torch.exp(solved_variables[:, MAX_PHASES]),
@@ -2315,12 +2256,11 @@ def _continuation_grid_states(
         )
         logits = torch.stack(tuple(seed_logits[index] for index in chunk_indices))
         with torch.no_grad():
+            log_phi = _allocation_log_phi(
+                model, temperatures[indices], pressures[indices], logits[:, None]
+            )
             _, initial_fractions, initial_compositions = _allocation_quantities(
-                model,
-                temperatures[indices],
-                pressures[indices],
-                feeds[indices],
-                logits[:, None],
+                log_phi, feeds[indices], logits[:, None]
             )
         fractions, compositions, split_gibbs, fugacity_residual = _batched_refine_three_phase(
             model,
@@ -2372,13 +2312,9 @@ def _independent_multistart_reflash(
 ) -> tuple[Tensor, Tensor, Tensor] | None:
     """Independently optimize the best starts for a suspicious one-phase cell."""
     with torch.no_grad():
-        candidate_gibbs, _, _ = _allocation_quantities(
-            model,
-            temperature[None],
-            pressure[None],
-            feed[None, :],
-            optimized_logits[None, :, :, :],
-        )
+        logits = optimized_logits[None]
+        log_phi = _allocation_log_phi(model, temperature[None], pressure[None], logits)
+        candidate_gibbs, _, _ = _allocation_quantities(log_phi, feed[None], logits)
         start_order = torch.argsort(candidate_gibbs[0])[: options.independent_reflash_starts]
 
     best_energy = one_phase_gibbs
@@ -2474,7 +2410,14 @@ def flash_grid_oracle(
     parameterization.
 
     Candidate minimization and equal-fugacity Newton Jacobians use PyTorch
-    autodiff. Phase selection and padding are discrete, so the returned record
+    autodiff. For built-in cubic mixing rules, L-BFGS uses the Gibbs-Duhem
+    relation to hold chemical potentials fixed when differentiating Gibbs
+    energy with respect to the allocation logits. At active numerical floors
+    it differentiates the full objective. See T. Matsoukas, CHE 524, Lecture
+    Notes on Statistical Thermodynamics (2019), Eq. (1.54),
+    https://bpb-us-e1.wpmucdn.com/sites.psu.edu/dist/6/53685/files/2019/09/che524-fa2019.pdf#page=32.
+
+    Phase selection and padding are discrete, so the returned record
     is not an end-to-end differentiable flash result.
     """
     resolved_options = GridFlashOptions() if options is None else options
@@ -2664,30 +2607,19 @@ def _gibbs_fallback_grid_states(
         (logits,),
         lr=0.08,
     )
+    log_phi = _allocation_log_phi(model, subset_temperature, subset_pressure, logits)
     for _ in range(options.gibbs_fallback_adam_iterations):
         optimizer.zero_grad(set_to_none=True)
-        candidate_gibbs, _, _ = _allocation_quantities(
-            model,
-            subset_temperature,
-            subset_pressure,
-            subset_feed,
-            logits,
-        )
+        candidate_gibbs, _, _ = _allocation_quantities(log_phi, subset_feed, logits)
         loss = candidate_gibbs.sum()
-        loss.backward()
+        loss.backward(inputs=(logits,))
         optimizer.step()
     with torch.no_grad():
         (
             candidate_gibbs,
             candidate_fractions,
             candidate_compositions,
-        ) = _allocation_quantities(
-            model,
-            subset_temperature,
-            subset_pressure,
-            subset_feed,
-            logits,
-        )
+        ) = _allocation_quantities(log_phi, subset_feed, logits)
         best_start = candidate_gibbs.argmin(dim=1)
         subset_index = torch.arange(indices.numel(), device=feeds.device)
         best_candidate_gibbs = candidate_gibbs[subset_index, best_start]

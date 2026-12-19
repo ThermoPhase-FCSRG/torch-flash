@@ -152,23 +152,19 @@ def batched_damped_newton(
     iterations = torch.zeros(batch_size, dtype=torch.int64, device=initial.device)
     residual_norm = value.abs().amax(dim=-1)
     converged = torch.isfinite(residual_norm) & (residual_norm <= tolerance)
+
+    def residual_sums(current: Tensor) -> Tensor:
+        return residual_function(current, *residual_arguments).sum(dim=0)
+
+    block_jacobian = torch.func.jacrev(residual_sums)
     for iteration in range(1, max_iterations + 1):
         active = ~converged
         if bool(torch.all(~active).detach()):
             break
 
-        jacobian = torch.stack(
-            tuple(
-                torch.func.jacrev(
-                    lambda current, index=residual_index: residual_function(
-                        current,
-                        *residual_arguments,
-                    )[:, index].sum()
-                )(variables)
-                for residual_index in range(initial.shape[1])
-            ),
-            dim=-2,
-        )
+        # Independent systems have no cross-row derivatives. A single jacrev
+        # gives (equation, system, variable), one block per system after transpose.
+        jacobian = block_jacobian(variables).transpose(0, 1)
         expected_jacobian_shape = (*initial.shape, initial.shape[1])
         if jacobian.shape != expected_jacobian_shape:
             raise ValueError("batched Newton Jacobian shape is inconsistent")
@@ -218,14 +214,19 @@ def batched_damped_newton(
             if bool(torch.all(accepted | ~active).detach()):
                 break
 
-        fallback_variables = project(variables + factor.unsqueeze(-1) * step)
-        next_variables = torch.where(
-            accepted.unsqueeze(-1),
-            accepted_variables,
-            fallback_variables,
-        )
-        variables = torch.where(active.unsqueeze(-1), next_variables, variables)
-        value = residual_function(variables, *residual_arguments)
+        if bool(improving.all()):
+            # Every row accepted this trial, so its residual is already available.
+            variables, value = candidate, candidate_value
+        else:
+            # Different rows may have accepted different damping factors.
+            fallback_variables = project(variables + factor.unsqueeze(-1) * step)
+            next_variables = torch.where(
+                accepted.unsqueeze(-1),
+                accepted_variables,
+                fallback_variables,
+            )
+            variables = torch.where(active.unsqueeze(-1), next_variables, variables)
+            value = residual_function(variables, *residual_arguments)
         iterations = torch.where(
             active,
             iterations.new_full((), iteration),
@@ -255,6 +256,7 @@ def damped_newton(
     lower_bound: Tensor | None = None,
     upper_bound: Tensor | None = None,
     jacobian_refresh_interval: int = 1,
+    jacobian_function: Callable[[Tensor], Tensor] | None = None,
 ) -> NewtonResult:
     """Solve a square nonlinear system with autodiff and backtracking.
 
@@ -274,9 +276,14 @@ def damped_newton(
     lower_bound, upper_bound
         Optional elementwise projection bounds broadcastable to ``initial``.
     jacobian_refresh_interval
-        Recompute the exact autodiff Jacobian after this many accepted
+        Recompute the exact Jacobian after this many accepted
         iterations. Values above one use rank-one Broyden updates between
-        refreshes; the default preserves full Newton behavior.
+        refreshes. The default preserves full Newton behavior.
+    jacobian_function
+        Optional exact derivative of the residual at the current iterate.
+        Entry (i, j) is the partial derivative of residual i with respect to
+        variable j. The square matrix must preserve dtype, device and all
+        required derivatives. By default PyTorch differentiates the residual.
 
     Returns
     -------
@@ -303,6 +310,8 @@ def damped_newton(
     variables = project(variables)
     converged = False
     value = residual_function(variables)
+    if jacobian_function is None:
+        jacobian_function = torch.func.jacrev(residual_function)
     jacobian: Tensor | None = None
     accepted_since_refresh = jacobian_refresh_interval
     for _iteration in range(1, max_iterations + 1):
@@ -311,7 +320,7 @@ def damped_newton(
             converged = True
             break
         if jacobian is None or accepted_since_refresh >= jacobian_refresh_interval:
-            jacobian = torch.func.jacrev(residual_function)(variables)
+            jacobian = jacobian_function(variables)
             accepted_since_refresh = 0
         try:
             step = torch.linalg.solve(jacobian, -value)
@@ -327,25 +336,19 @@ def damped_newton(
             if bool(torch.isfinite(candidate_value.detach()).all()) and float(
                 candidate_value.detach().abs().max()
             ) < float(residual_norm.detach()):
-                accepted_step = candidate - variables
-                residual_step = candidate_value - value
-                denominator = torch.dot(accepted_step, accepted_step)
-                if bool(
-                    torch.isfinite(denominator)
-                    & (denominator > torch.finfo(denominator.dtype).tiny)
-                ):
-                    jacobian = (
-                        jacobian
-                        + torch.outer(
-                            residual_step - jacobian @ accepted_step,
-                            accepted_step,
-                        )
-                        / denominator
-                    )
-                    accepted_since_refresh += 1
-                else:
-                    jacobian = None
-                    accepted_since_refresh = jacobian_refresh_interval
+                accepted_since_refresh += 1
+                if accepted_since_refresh < jacobian_refresh_interval:
+                    # A rank-one update is useful only if the next step will reuse it.
+                    displacement = candidate - variables
+                    denominator = torch.dot(displacement, displacement)
+                    if bool(
+                        torch.isfinite(denominator)
+                        & (denominator > torch.finfo(denominator.dtype).tiny)
+                    ):
+                        error = candidate_value - value - jacobian @ displacement
+                        jacobian = jacobian + torch.outer(error, displacement) / denominator
+                    else:
+                        jacobian = None
                 variables = candidate
                 value = candidate_value
                 accepted = True

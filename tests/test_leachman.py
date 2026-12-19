@@ -60,13 +60,9 @@ def test_leachman_normal_hydrogen_parameter_identity_and_terms():
         ),
     )
 
-
-def test_leachman_parameters_are_h2_tailored_source_of_truth():
-    leachman = load_model_parameters(DEFAULT_LEACHMAN_NORMAL_HYDROGEN)
     tailored = load_model_parameters("multiparameter.gerg-2008-hydrogen-2021")
-
     assert (
-        leachman.parameters["components"]["hydrogen"]
+        parameters.parameters["components"]["hydrogen"]
         == tailored.parameters["components"]["hydrogen"]
     )
 

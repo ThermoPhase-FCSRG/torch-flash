@@ -20,7 +20,7 @@ from torch_flash.envelope import (
 )
 from torch_flash.exceptions import InvalidStateError
 from torch_flash.flash import solve_batched_binary_three_phase_invariants
-from torch_flash.flash._fugacity import _fixed_tp_log_phi, _log_fugacity_residual
+from torch_flash.flash._fugacity import _isothermal_phases, _log_fugacity_residual
 from torch_flash.properties.state import StateModel
 from torch_flash.types import PhaseKind, normalize_composition
 
@@ -447,9 +447,11 @@ def _cubic_observed_state_fugacity_residuals(
             raw_composition,
             minimum_phase_separation=minimum_phase_separation,
         )
-        log_phi = _fixed_tp_log_phi(models[batch.system_index], batch.temperature, batch.pressure)
+        log_phi = _isothermal_phases(
+            models[batch.system_index], batch.temperature, batch.phase_kinds
+        )
         residuals.append(
-            _log_fugacity_residual(log_phi, batch.parent_composition, incipient, batch.phase_kinds)
+            _log_fugacity_residual(log_phi, batch.pressure, batch.parent_composition, incipient)
         )
     return tuple(residuals)
 
@@ -1279,8 +1281,8 @@ def phase_equilibrium_residual(
         & (phase2 > 0.0).all()
     ):
         raise ValueError("phase-equilibrium compositions must be finite and positive")
-    log_phi = _fixed_tp_log_phi(model, temperature, pressure)
-    return _log_fugacity_residual(log_phi, phase1, phase2, phase_kinds)
+    log_phi = _isothermal_phases(model, temperature, phase_kinds)
+    return _log_fugacity_residual(log_phi, pressure, phase1, phase2)
 
 
 def fit_parameters(

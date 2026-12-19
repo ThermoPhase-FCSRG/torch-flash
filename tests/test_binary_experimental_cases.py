@@ -1,3 +1,5 @@
+"""Binary equilibrium and density studies against independent experimental tables."""
+
 from __future__ import annotations
 
 import csv
@@ -12,7 +14,6 @@ from torch_flash import (
     binary_bubble_point,
     binary_vle_point,
     component_set,
-    saturation_point,
     soave_redlich_kwong,
 )
 from torch_flash.eos import eoscg2021
@@ -23,10 +24,14 @@ DATA = Path(__file__).parent / "data"
 DTYPE = torch.float64
 
 
-def test_jaubert_hv_bac5_tables_are_complete(not_cleared_data: Path):
+@pytest.fixture(scope="module")
+def jaubert_rows(not_cleared_data: Path):
     with (not_cleared_data / "jaubert_2020_hv_bac5_vle.csv").open() as stream:
-        rows = tuple(csv.DictReader(stream))
+        return tuple(csv.DictReader(stream))
 
+
+def test_jaubert_hv_bac5_tables_are_complete(jaubert_rows):
+    rows = jaubert_rows
     systems = {}
     for row in rows:
         key = (row["component1"], row["component2"])
@@ -48,6 +53,31 @@ def test_jaubert_hv_bac5_tables_are_complete(not_cleared_data: Path):
     assert not any(row["source_doi"] == "10.1021/je025604s" for row in rows)
     assert rows[0]["source_doi"] == "10.1021/ie50507a049"
     assert rows[-1]["source_doi"] == "10.1002/jctb.5010180402"
+
+
+def _holdout_rows(rows, system, temperatures):
+    return [
+        row
+        for row in rows
+        if (row["component1"], row["component2"]) == system
+        and float(row["temperature_K"]) in temperatures
+        and 0.0 < float(row["x1"]) < 1.0
+        and 0.0 < float(row["y1"]) < 1.0
+    ]
+
+
+def _srk_models(system, parameter_set):
+    components = component_set(system)
+    activity = activity_model(parameter_set, system)
+    hv_model = soave_redlich_kwong(
+        components,
+        mixing=HuronVidalMixing(
+            activity,
+            delta1=SRK.delta1,
+            delta2=SRK.delta2,
+        ),
+    )
+    return soave_redlich_kwong(components), hv_model
 
 
 @pytest.mark.serial
@@ -86,33 +116,14 @@ def test_bundled_hv_models_improve_complete_temperature_holdouts(
     maximum_pressure_bar,
     maximum_pressure_mape,
     maximum_vapor_mae,
-    not_cleared_data: Path,
+    jaubert_rows,
 ):
     """Regress each HV parameter set on complete, unseen experimental isotherms."""
-    with (not_cleared_data / "jaubert_2020_hv_bac5_vle.csv").open() as stream:
-        rows = [
-            row
-            for row in csv.DictReader(stream)
-            if (row["component1"], row["component2"]) == system
-            and float(row["temperature_K"]) in holdout_temperatures
-            and 0.0 < float(row["x1"]) < 1.0
-            and 0.0 < float(row["y1"]) < 1.0
-        ]
+    rows = _holdout_rows(jaubert_rows, system, holdout_temperatures)
     assert rows
 
-    components = component_set(system)
-    activity = activity_model(parameter_set, system)
-    hv_model = soave_redlich_kwong(
-        components,
-        mixing=HuronVidalMixing(
-            activity,
-            delta1=SRK.delta1,
-            delta2=SRK.delta2,
-        ),
-    )
-    models = (soave_redlich_kwong(components), hv_model)
     metrics = []
-    for model in models:
+    for model in _srk_models(system, parameter_set):
         pressure_errors = []
         vapor_errors = []
         for row in rows:
@@ -157,33 +168,15 @@ def test_bundled_hv_models_improve_complete_temperature_holdouts(
 
 
 @pytest.mark.serial
-def test_n_butane_water_hv_improves_fixed_tp_holdouts(not_cleared_data: Path):
+def test_n_butane_water_hv_improves_fixed_tp_holdouts(jaubert_rows):
     """Validate the rounded dilute table without inverting it as ``P(T, x)``."""
     system = ("n_butane", "water")
     holdout_temperatures = (410.93, 510.93)
-    with (not_cleared_data / "jaubert_2020_hv_bac5_vle.csv").open() as stream:
-        rows = [
-            row
-            for row in csv.DictReader(stream)
-            if (row["component1"], row["component2"]) == system
-            and float(row["temperature_K"]) in holdout_temperatures
-            and 0.0 < float(row["x1"]) < 1.0
-            and 0.0 < float(row["y1"]) < 1.0
-        ]
+    rows = _holdout_rows(jaubert_rows, system, holdout_temperatures)
     assert len(rows) == 20
 
-    components = component_set(system)
-    activity = activity_model("jaubert-hv-n-butane-water", system)
-    hv_model = soave_redlich_kwong(
-        components,
-        mixing=HuronVidalMixing(
-            activity,
-            delta1=SRK.delta1,
-            delta2=SRK.delta2,
-        ),
-    )
     metrics = []
-    for model in (soave_redlich_kwong(components), hv_model):
+    for model in _srk_models(system, "jaubert-hv-n-butane-water"):
         liquid_errors = []
         vapor_errors = []
         converged = 0
@@ -272,13 +265,10 @@ def test_co2_water_literature_tables_are_complete(not_cleared_data: Path):
     )
 
 
-def _density_rows(system: tuple[str, str]) -> list[dict[str, str]]:
+@pytest.fixture(scope="module")
+def hydrogen_density_rows():
     with (DATA / "nist_thermoml_h2_binary_density.csv").open() as stream:
-        return [
-            row
-            for row in csv.DictReader(stream)
-            if (row["component1"], row["component2"]) == system
-        ]
+        return tuple(csv.DictReader(stream))
 
 
 @pytest.mark.serial
@@ -293,11 +283,14 @@ def _density_rows(system: tuple[str, str]) -> list[dict[str, str]]:
 def test_eoscg_hydrogen_binary_density_against_experiment(
     system: tuple[str, str],
     maximum_aard_percent: float,
+    hydrogen_density_rows,
 ):
     """Regress three UHS-relevant binaries against primary density data."""
     model = eoscg2021(system)
     relative_deviations = []
-    rows = _density_rows(system)
+    rows = [
+        row for row in hydrogen_density_rows if (row["component1"], row["component2"]) == system
+    ]
     assert rows
     for row in rows:
         fraction = float(row["mole_fraction_component1"])
@@ -347,149 +340,3 @@ def test_eoscg_co2_methane_fixed_tp_vle_against_experiment(
 
     assert sum(liquid_errors) / len(liquid_errors) < 0.012
     assert sum(vapor_errors) / len(vapor_errors) < 0.002
-
-
-def test_binary_vle_rejects_nonbinary_compositions(binary_model):
-    with pytest.raises(ValueError, match="two-component"):
-        binary_vle_point(
-            binary_model,
-            torch.tensor(300.0, dtype=DTYPE),
-            torch.tensor(1.0e6, dtype=DTYPE),
-            torch.tensor([0.2, 0.3, 0.5], dtype=DTYPE),
-            torch.tensor([0.4, 0.6], dtype=DTYPE),
-        )
-
-
-def test_binary_bubble_point_matches_general_saturation_solver(binary_model):
-    temperature = torch.tensor(270.0, dtype=torch.float64)
-    liquid = torch.tensor([0.2, 0.8], dtype=torch.float64)
-    reference = saturation_point(
-        binary_model,
-        temperature,
-        liquid,
-        "bubble",
-    )
-    point = binary_bubble_point(
-        binary_model,
-        temperature,
-        liquid,
-        initial_pressure=reference.pressure,
-        initial_vapor_composition=reference.incipient_composition,
-    )
-
-    assert point.converged
-    torch.testing.assert_close(point.pressure, reference.pressure)
-    torch.testing.assert_close(point.vapor_composition, reference.incipient_composition)
-    torch.testing.assert_close(point.liquid_composition, liquid)
-
-
-def test_binary_bubble_point_validates_inputs(binary_model):
-    temperature = torch.tensor(270.0, dtype=torch.float64)
-    liquid = torch.tensor([0.2, 0.8], dtype=torch.float64)
-    with pytest.raises(ValueError, match="two-component"):
-        binary_bubble_point(
-            binary_model,
-            temperature,
-            torch.tensor([0.2, 0.3, 0.5], dtype=torch.float64),
-        )
-    with pytest.raises(ValueError, match="liquid composition"):
-        binary_bubble_point(
-            binary_model,
-            temperature,
-            torch.tensor([0.0, 1.0], dtype=torch.float64),
-        )
-    with pytest.raises(ValueError, match="pressure"):
-        binary_bubble_point(
-            binary_model,
-            temperature,
-            liquid,
-            initial_pressure=torch.tensor(-1.0, dtype=torch.float64),
-        )
-    with pytest.raises(ValueError, match="vapor composition"):
-        binary_bubble_point(
-            binary_model,
-            temperature,
-            liquid,
-            initial_vapor_composition=torch.tensor([0.0, 1.0], dtype=torch.float64),
-        )
-    with pytest.raises(ValueError, match="minimum binary bubble pressure"):
-        binary_bubble_point(
-            binary_model,
-            temperature,
-            liquid,
-            minimum_pressure=-1.0,
-        )
-    with pytest.raises(ValueError, match="below maximum"):
-        binary_bubble_point(
-            binary_model,
-            temperature,
-            liquid,
-            minimum_pressure=2.0e6,
-            maximum_pressure=1.0e6,
-        )
-
-
-def test_binary_vle_reports_unfinished_newton_polish(binary_model):
-    point = binary_vle_point(
-        binary_model,
-        torch.tensor(270.0, dtype=DTYPE),
-        torch.tensor(3.0e6, dtype=DTYPE),
-        torch.tensor([0.2, 0.8], dtype=DTYPE),
-        torch.tensor([0.8, 0.2], dtype=DTYPE),
-        tolerance=0.0,
-        max_iterations=1,
-    )
-    assert point.iterations == 1
-    assert not point.converged
-    assert point.residual_norm >= 0.0
-
-
-def test_binary_vle_rejects_trivial_single_phase_root(binary_model):
-    composition = torch.tensor([0.4, 0.6], dtype=DTYPE)
-    point = binary_vle_point(
-        binary_model,
-        torch.tensor(500.0, dtype=DTYPE),
-        torch.tensor(1.0e5, dtype=DTYPE),
-        composition,
-        composition,
-    )
-    assert point.residual_norm < 1.0e-8
-    assert torch.allclose(point.liquid_composition, point.vapor_composition)
-    assert not point.converged
-
-
-def test_binary_vle_rejects_negative_phase_separation(binary_model):
-    with pytest.raises(ValueError, match="phase separation"):
-        binary_vle_point(
-            binary_model,
-            torch.tensor(300.0, dtype=DTYPE),
-            torch.tensor(1.0e6, dtype=DTYPE),
-            torch.tensor([0.2, 0.8], dtype=DTYPE),
-            torch.tensor([0.8, 0.2], dtype=DTYPE),
-            minimum_phase_separation=-1.0,
-        )
-
-
-class _IdealFugacityModel:
-    def log_fugacity_coefficients(self, temperature, pressure, composition, phase="stable"):
-        return torch.zeros_like(composition)
-
-
-class _NoBinaryClosureModel(_IdealFugacityModel):
-    def log_fugacity_coefficients(self, temperature, pressure, composition, phase="stable"):
-        if phase == "liquid":
-            return torch.log(composition.new_tensor([2.0, 3.0]))
-        return torch.zeros_like(composition)
-
-
-@pytest.mark.parametrize("model", [_IdealFugacityModel(), _NoBinaryClosureModel()])
-def test_binary_vle_substitution_fallbacks(model):
-    point = binary_vle_point(
-        model,
-        torch.tensor(300.0, dtype=DTYPE),
-        torch.tensor(1.0e6, dtype=DTYPE),
-        torch.tensor([0.2, 0.8], dtype=DTYPE),
-        torch.tensor([0.8, 0.2], dtype=DTYPE),
-        max_iterations=1,
-    )
-    assert not point.converged

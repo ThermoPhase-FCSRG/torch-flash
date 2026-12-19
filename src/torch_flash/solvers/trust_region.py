@@ -84,6 +84,44 @@ class BatchedTrustRegionResult:
     trust_radius: Tensor
 
 
+@dataclass(frozen=True)
+class _QuadraticModel:
+    gradient: Tensor
+    hessian: Tensor
+    gradient_norm: Tensor
+    minimum_eigenvalue: Tensor
+    converged: Tensor
+
+
+def _quadratic_model(
+    gradient_at: Callable[[Tensor], Tensor], variables: Tensor, gradient_tolerance: float
+) -> _QuadraticModel:
+    """Differentiate one gradient evaluation, retaining the graph for higher derivatives."""
+    gradient, pullback = torch.func.vjp(gradient_at, variables)[:2]
+    dimension = variables.shape[-1]
+    basis = torch.eye(dimension, dtype=variables.dtype, device=variables.device)
+    if variables.ndim == 1:
+        hessian = torch.vmap(pullback)(basis)[0]
+    else:
+        # Rows are independent. Seed the same coordinate in every row to
+        # obtain one column of each block, avoiding a full batch Jacobian.
+        hessian = torch.stack(
+            [pullback(direction.expand_as(variables))[0] for direction in basis], dim=-2
+        )
+    hessian = 0.5 * (hessian + hessian.mT)
+    gradient_norm = gradient.abs().amax(dim=-1)
+    eigenvalues = torch.linalg.eigvalsh(hessian)
+    minimum = eigenvalues[..., 0]
+    scale = eigenvalues.detach().abs().amax(dim=-1).clamp_min(1.0)
+    curvature_tolerance = torch.finfo(eigenvalues.dtype).eps ** 0.5 * scale
+    converged = (
+        torch.isfinite(gradient_norm)
+        & (gradient_norm <= gradient_tolerance)
+        & (minimum >= -curvature_tolerance)
+    )
+    return _QuadraticModel(gradient, hessian, gradient_norm, minimum, converged)
+
+
 def _dense_trust_region_step(
     gradient: Tensor,
     hessian: Tensor,
@@ -281,29 +319,13 @@ def minimize_dense_trust_region(
         raise ValueError("dense trust-region objective must return one finite scalar")
     accepted_steps = 0
     rejected_steps = 0
-    converged = False
-    gradient = torch.func.grad(objective)(variables)
-    gradient_norm = gradient.abs().max()
-    minimum_hessian_eigenvalue = variables.new_tensor(torch.nan)
+    gradient_at = torch.func.grad(objective)
+    model = _quadratic_model(gradient_at, variables, gradient_tolerance)
 
     for _iteration in range(1, max_iterations + 1):
-        gradient = torch.func.grad(objective)(variables)
-        gradient_norm = gradient.abs().max()
-        hessian = torch.func.hessian(objective)(variables)
-        symmetric_hessian = 0.5 * (hessian + hessian.mT)
-        hessian_eigenvalues = torch.linalg.eigvalsh(symmetric_hessian)
-        minimum_hessian_eigenvalue = hessian_eigenvalues[0]
-        curvature_scale = torch.maximum(
-            hessian_eigenvalues.detach().abs().amax(),
-            hessian_eigenvalues.new_tensor(1.0),
-        )
-        curvature_tolerance = torch.finfo(hessian_eigenvalues.dtype).eps ** 0.5 * curvature_scale
-        if bool(
-            (gradient_norm.detach() <= gradient_tolerance)
-            & (minimum_hessian_eigenvalue.detach() >= -curvature_tolerance.detach())
-        ):
-            converged = True
+        if bool(model.converged):
             break
+        gradient, hessian = model.gradient, model.hessian
         step = _dense_trust_region_step(
             gradient,
             hessian,
@@ -341,10 +363,10 @@ def minimize_dense_trust_region(
             and bool(predicted_reduction.detach() <= reduction_resolution)
             and bool(actual_reduction.detach().abs() <= reduction_resolution)
         ):
-            candidate_gradient = torch.func.grad(objective)(candidate)
+            candidate_gradient = gradient_at(candidate)
             roundoff_stationary_step = bool(
                 torch.isfinite(candidate_gradient).all().detach()
-                & (candidate_gradient.detach().abs().max() < gradient_norm.detach())
+                & (candidate_gradient.detach().abs().max() < model.gradient_norm.detach())
             )
         if roundoff_stationary_step:
             pass
@@ -359,31 +381,17 @@ def minimize_dense_trust_region(
             variables = candidate
             value = candidate_value
             accepted_steps += 1
+            model = _quadratic_model(gradient_at, variables, gradient_tolerance)
         else:
+            # Rejection changes the radius but leaves the expansion point fixed.
             rejected_steps += 1
-    gradient = torch.func.grad(objective)(variables)
-    gradient_norm = gradient.abs().max()
-    final_hessian = torch.func.hessian(objective)(variables)
-    final_hessian_eigenvalues = torch.linalg.eigvalsh(0.5 * (final_hessian + final_hessian.mT))
-    minimum_hessian_eigenvalue = final_hessian_eigenvalues[0]
-    final_curvature_scale = torch.maximum(
-        final_hessian_eigenvalues.detach().abs().amax(),
-        final_hessian_eigenvalues.new_tensor(1.0),
-    )
-    final_curvature_tolerance = (
-        torch.finfo(final_hessian_eigenvalues.dtype).eps ** 0.5 * final_curvature_scale
-    )
-    converged = converged or bool(
-        (gradient_norm.detach() <= gradient_tolerance)
-        & (minimum_hessian_eigenvalue.detach() >= -final_curvature_tolerance.detach())
-    )
     return TrustRegionResult(
         variables,
-        objective(variables),
-        gradient_norm,
-        minimum_hessian_eigenvalue,
+        value,
+        model.gradient_norm,
+        model.minimum_eigenvalue,
         _iteration,
-        converged,
+        bool(model.converged),
         accepted_steps,
         rejected_steps,
         radius,
@@ -466,7 +474,7 @@ def minimize_batched_dense_trust_region(
     ):
         raise ValueError("batched trust-region controls are invalid")
 
-    batch_size, variable_count = initial.shape
+    batch_size = initial.shape[0]
     variables = initial.clone()
 
     def feasible(current: Tensor) -> Tensor:
@@ -510,47 +518,21 @@ def minimize_batched_dense_trust_region(
             raise ValueError("batched trust-region objective must return shape (batch,)")
         return result
 
-    def derivatives(current: Tensor) -> tuple[Tensor, Tensor]:
-        def total(candidate: Tensor) -> Tensor:
-            return values(candidate).sum()
+    def total(current: Tensor) -> Tensor:
+        return values(current).sum()
 
-        gradient_function = torch.func.grad(total)
-        gradient = gradient_function(current)
-        hessian = torch.stack(
-            tuple(
-                torch.func.grad(
-                    lambda candidate, index=index: gradient_function(candidate)[:, index].sum()
-                )(current)
-                for index in range(variable_count)
-            ),
-            dim=-2,
-        )
-        return gradient, 0.5 * (hessian + hessian.mT)
-
+    gradient_at = torch.func.grad(total)
     value = values(variables)
     if not bool(torch.isfinite(value).all()):
         raise ValueError("batched trust-region objective values must be finite")
     iterations = torch.zeros(batch_size, dtype=torch.int64, device=initial.device)
     accepted_steps = torch.zeros_like(iterations)
     rejected_steps = torch.zeros_like(iterations)
-    converged = torch.zeros(batch_size, dtype=torch.bool, device=initial.device)
+    model = _quadratic_model(gradient_at, variables, gradient_tolerance)
 
     for iteration in range(1, max_iterations + 1):
-        gradient, hessian = derivatives(variables)
-        gradient_norm = gradient.abs().amax(dim=-1)
-        hessian_eigenvalues = torch.linalg.eigvalsh(hessian)
-        minimum_hessian_eigenvalue = hessian_eigenvalues[:, 0]
-        curvature_scale = torch.maximum(
-            hessian_eigenvalues.detach().abs().amax(dim=-1),
-            hessian_eigenvalues.new_ones((batch_size,)),
-        )
-        curvature_tolerance = torch.finfo(initial.dtype).eps ** 0.5 * curvature_scale
-        converged = (
-            torch.isfinite(gradient_norm)
-            & (gradient_norm <= gradient_tolerance)
-            & (minimum_hessian_eigenvalue >= -curvature_tolerance)
-        )
-        active = ~converged
+        active = ~model.converged
+        gradient, hessian = model.gradient, model.hessian
         if not bool(active.any().detach()):
             break
 
@@ -609,11 +591,11 @@ def minimize_batched_dense_trust_region(
             & (actual_reduction.abs() <= reduction_resolution)
         )
         if bool(roundoff_candidate.any().detach()):
-            candidate_gradient, _ = derivatives(safe_candidate)
+            candidate_gradient = gradient_at(safe_candidate)
             roundoff_stationary_step = (
                 roundoff_candidate
                 & torch.isfinite(candidate_gradient).all(dim=-1)
-                & (candidate_gradient.detach().abs().amax(dim=-1) < gradient_norm.detach())
+                & (candidate_gradient.detach().abs().amax(dim=-1) < model.gradient_norm.detach())
             )
         else:
             roundoff_stationary_step = torch.zeros_like(active)
@@ -628,33 +610,21 @@ def minimize_batched_dense_trust_region(
         accepted = (
             active & valid_prediction & (roundoff_stationary_step | (ratio > acceptance_threshold))
         )
-        variables = torch.where(accepted.unsqueeze(-1), candidate, variables)
-        value = values(variables)
+        if bool(accepted.any()):
+            variables = torch.where(accepted.unsqueeze(-1), candidate, variables)
+            value = values(variables)
+            model = _quadratic_model(gradient_at, variables, gradient_tolerance)
         iterations = torch.where(active, iterations.new_full((), iteration), iterations)
         accepted_steps = accepted_steps + accepted.to(dtype=torch.int64)
         rejected_steps = rejected_steps + (active & ~accepted).to(dtype=torch.int64)
 
-    gradient, hessian = derivatives(variables)
-    gradient_norm = gradient.abs().amax(dim=-1)
-    hessian_eigenvalues = torch.linalg.eigvalsh(hessian)
-    minimum_hessian_eigenvalue = hessian_eigenvalues[:, 0]
-    curvature_scale = torch.maximum(
-        hessian_eigenvalues.detach().abs().amax(dim=-1),
-        hessian_eigenvalues.new_ones((batch_size,)),
-    )
-    curvature_tolerance = torch.finfo(initial.dtype).eps ** 0.5 * curvature_scale
-    converged = (
-        torch.isfinite(gradient_norm)
-        & (gradient_norm <= gradient_tolerance)
-        & (minimum_hessian_eigenvalue >= -curvature_tolerance)
-    )
     return BatchedTrustRegionResult(
         variables,
-        values(variables),
-        gradient_norm,
-        minimum_hessian_eigenvalue,
+        value,
+        model.gradient_norm,
+        model.minimum_eigenvalue,
         iterations,
-        converged,
+        model.converged,
         accepted_steps,
         rejected_steps,
         radius,

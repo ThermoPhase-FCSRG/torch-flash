@@ -28,6 +28,10 @@ pixi run check-dist
 pixi run -e benchmarks notebooks-sync
 ```
 
+Follow the [test organization and execution guide](docs/contributing.md#organizing-tests)
+when adding or consolidating cases. Keep unit, regression and routine
+integration tests together in the file for the module they exercise.
+
 Tests must retain at least 99% branch-aware coverage. Numerical tests should
 state why their tolerances are physically and computationally appropriate.
 External software should normally be used to generate a versioned, documented

@@ -32,6 +32,12 @@ DATA = Path(__file__).parent / "data"
 PPR78_ID = "group-contribution.ppr78-jaubert-mutelet-2004"
 
 
+@pytest.fixture(scope="module")
+def propane_butane():
+    """Read-only component data for PPR78 group definitions and pair checks."""
+    return component_set(("propane", "n_butane"), dtype=DTYPE)
+
+
 def test_ppr78_database_preserves_table_1_and_component_decompositions():
     components = component_set(
         ("methane", "ethane", "propane", "isobutane", "n_decane"),
@@ -188,50 +194,30 @@ def test_eppr78_rejects_an_unavailable_active_ccs_pair():
         )
 
 
-@pytest.mark.parametrize(
-    ("mutation", "message"),
-    [
-        (
-            lambda parameters: parameters.update(unavailable_interactions="H2S|O2"),
-            "must be a string list",
-        ),
-        (
-            lambda parameters: parameters["unavailable_interactions"].append("invalid"),
-            "keys must have the form",
-        ),
-        (
-            lambda parameters: parameters["unavailable_interactions"].append(
-                parameters["unavailable_interactions"][0]
-            ),
-            "duplicate unavailable interaction",
-        ),
-        (
-            lambda parameters: parameters["unavailable_interactions"].append("CH3|CH2"),
-            "both available and unavailable",
-        ),
-        (
-            lambda parameters: parameters["unavailable_interactions"].pop(),
-            "explicitly account for all",
-        ),
-    ],
-)
-def test_eppr78_rejects_malformed_availability_inventory(mutation, message):
+def test_eppr78_rejects_malformed_availability_inventory(subtests, propane_butane):
+    components = propane_butane
     bundled = load_model_parameters(DEFAULT_EPPR78_GROUP_CONTRIBUTION)
     parameters = bundled.as_dict()
-    mutation(parameters)
-    invalid = ModelParameterSet(
-        identifier="group-contribution.invalid-eppr78",
-        model_kind="group_contribution",
-        model="E-PPR78",
-        version="invalid",
-        parameters=parameters,
-        units=dict(bundled.units),
+    missing = parameters["unavailable_interactions"]
+    invalid_lists = (
+        ("H2S|O2", "must be a string list"),
+        ([*missing, "invalid"], "keys must have the form"),
+        ([*missing, missing[0]], "duplicate unavailable interaction"),
+        ([*missing, "CH3|CH2"], "both available and unavailable"),
+        (missing[:-1], "explicitly account for all"),
     )
-    with pytest.raises(ParameterDatabaseError, match=message):
-        ppr78_group_contribution_parameters(
-            component_set(("propane", "n_butane"), dtype=DTYPE),
-            invalid,
-        )
+    for entries, message in invalid_lists:
+        with subtests.test(msg=message):
+            invalid = ModelParameterSet(
+                identifier="group-contribution.invalid-eppr78",
+                model_kind="group_contribution",
+                model="E-PPR78",
+                version="invalid",
+                parameters={**parameters, "unavailable_interactions": entries},
+                units=bundled.units,
+            )
+            with pytest.raises(ParameterDatabaseError, match=message):
+                ppr78_group_contribution_parameters(components, invalid)
 
 
 def test_eppr78_single_active_group_is_a_valid_pure_component_model():
@@ -421,8 +407,8 @@ def test_ppr78_closed_form_fugacity_matches_helmholtz_autodiff():
     torch.testing.assert_close(closed_form, autodiff, rtol=2e-12, atol=2e-12)
 
 
-def test_ppr78_custom_group_counts_mapping_tensor_and_yaml(tmp_path):
-    components = component_set(("propane", "n_butane"), dtype=DTYPE)
+def test_ppr78_custom_group_counts_mapping_tensor_and_yaml(tmp_path, propane_butane):
+    components = propane_butane
     mapping = {
         "propane": {"CH3": 2.0, "CH2": 1.0},
         "n_butane": {"CH3": 2.0, "CH2": 2.0},
@@ -461,126 +447,68 @@ def test_ppr78_custom_group_counts_mapping_tensor_and_yaml(tmp_path):
     torch.testing.assert_close(custom.group_b, from_mapping.group_b)
 
 
-@pytest.mark.parametrize(
-    ("mutation", "error", "message"),
-    [
-        (
-            lambda document: document.update(model_kind="binary_interaction"),
-            ParameterDatabaseError,
-            "not 'group_contribution'",
-        ),
-        (
-            lambda document: document.update(model="not-PPR78"),
-            ParameterDatabaseError,
-            "model must be 'PPR78'",
-        ),
-        (
-            lambda document: document["units"].update(A="bar"),
-            ParameterDatabaseError,
-            "must declare PPR78",
-        ),
-        (
-            lambda document: document["parameters"].update(reference_temperature=0.0),
-            ParameterDatabaseError,
-            "must be positive",
-        ),
-        (
-            lambda document: document["parameters"]["interactions"].pop("CH3|CH2"),
-            ParameterDatabaseError,
-            "explicitly account for all",
-        ),
-    ],
-)
-def test_ppr78_parameter_document_errors(mutation, error, message):
+def test_ppr78_parameter_document_errors(subtests, propane_butane):
+    components = propane_butane
     bundled = load_model_parameters(PPR78_ID)
+    parameters = bundled.as_dict()
     document = {
         "identifier": "group-contribution.invalid",
         "model_kind": bundled.model_kind,
         "model": bundled.model,
         "version": "invalid",
-        "parameters": bundled.as_dict(),
-        "units": dict(bundled.units),
+        "parameters": parameters,
+        "units": bundled.units,
     }
-    mutation(document)
-    parameter_set = ModelParameterSet(
-        identifier=document["identifier"],
-        model_kind=document["model_kind"],
-        model=document["model"],
-        version=document["version"],
-        parameters=document["parameters"],
-        units=document["units"],
+    incomplete = dict(parameters["interactions"])
+    del incomplete["CH3|CH2"]
+    invalid = (
+        ({"model_kind": "binary_interaction"}, "not 'group_contribution'"),
+        ({"model": "not-PPR78"}, "model must be 'PPR78'"),
+        ({"units": {**bundled.units, "A": "bar"}}, "must declare PPR78"),
+        ({"parameters": {**parameters, "reference_temperature": 0.0}}, "must be positive"),
+        ({"parameters": {**parameters, "interactions": incomplete}}, "explicitly account for all"),
     )
-    with pytest.raises(error, match=message):
-        ppr78_group_contribution_parameters(
-            component_set(("propane", "n_butane"), dtype=DTYPE),
-            parameter_set,
-        )
+    for change, message in invalid:
+        with subtests.test(msg=message):
+            parameter_set = ModelParameterSet(**(document | change))
+            with pytest.raises(ParameterDatabaseError, match=message):
+                ppr78_group_contribution_parameters(components, parameter_set)
 
 
-@pytest.mark.parametrize(
-    ("mutation", "message"),
-    [
-        (
-            lambda parameters: parameters.update(groups=None),
-            "groups must be a string list",
-        ),
-        (
-            lambda parameters: parameters.update(groups=["CH3", 2]),
-            "groups must be a string list",
-        ),
-        (
-            lambda parameters: parameters.update(groups=["CH3", "CH3"]),
-            "groups must contain unique names",
-        ),
-        (
-            lambda parameters: parameters.update(reference_temperature=float("nan")),
-            "must be finite and numeric",
-        ),
-        (
-            lambda parameters: parameters.update(interactions=[]),
-            "interactions must be a mapping",
-        ),
-        (
-            lambda parameters: parameters["interactions"].update(
-                {"invalid-key": {"A": 1.0, "B": 1.0}}
-            ),
-            "interaction keys must have the form",
-        ),
-        (
-            lambda parameters: parameters["interactions"].update({"CH3|CH3": {"A": 1.0, "B": 1.0}}),
-            "invalid group interaction",
-        ),
-        (
-            lambda parameters: parameters["interactions"].update({"CH2|CH3": {"A": 1.0, "B": 1.0}}),
-            "duplicate interaction",
-        ),
-        (
-            lambda parameters: parameters["interactions"].update({"CH3|CH2": []}),
-            "must be a mapping",
-        ),
-        (
-            lambda parameters: parameters["interactions"].update({"CH3|CH2": {"A": 0.0, "B": 1.0}}),
-            "undefined B/A",
-        ),
-    ],
-)
-def test_ppr78_rejects_malformed_group_parameter_payloads(mutation, message):
+def test_ppr78_rejects_malformed_group_parameter_payloads(subtests, propane_butane):
+    components = propane_butane
     bundled = load_model_parameters(PPR78_ID)
     parameters = bundled.as_dict()
-    mutation(parameters)
-    invalid = ModelParameterSet(
-        identifier="group-contribution.invalid-payload",
-        model_kind="group_contribution",
-        model="PPR78",
-        version="invalid",
-        parameters=parameters,
-        units=dict(bundled.units),
+    interactions = parameters["interactions"]
+    pair = {"A": 1.0, "B": 1.0}
+    invalid_fields = (
+        ("groups", None, "groups must be a string list"),
+        ("groups", ["CH3", 2], "groups must be a string list"),
+        ("groups", ["CH3", "CH3"], "groups must contain unique names"),
+        ("reference_temperature", float("nan"), "must be finite and numeric"),
+        ("interactions", [], "interactions must be a mapping"),
+        (
+            "interactions",
+            {**interactions, "invalid-key": pair},
+            "interaction keys must have the form",
+        ),
+        ("interactions", {**interactions, "CH3|CH3": pair}, "invalid group interaction"),
+        ("interactions", {**interactions, "CH2|CH3": pair}, "duplicate interaction"),
+        ("interactions", {**interactions, "CH3|CH2": []}, "must be a mapping"),
+        ("interactions", {**interactions, "CH3|CH2": {"A": 0.0, "B": 1.0}}, "undefined B/A"),
     )
-    with pytest.raises(ParameterDatabaseError, match=message):
-        ppr78_group_contribution_parameters(
-            component_set(("propane", "n_butane"), dtype=DTYPE),
-            invalid,
-        )
+    for field, value, message in invalid_fields:
+        with subtests.test(msg=message, field=field, input_type=type(value).__name__):
+            invalid = ModelParameterSet(
+                identifier="group-contribution.invalid-payload",
+                model_kind="group_contribution",
+                model="PPR78",
+                version="invalid",
+                parameters={**parameters, field: value},
+                units=bundled.units,
+            )
+            with pytest.raises(ParameterDatabaseError, match=message):
+                ppr78_group_contribution_parameters(components, invalid)
 
 
 def test_ppr78_parameter_dataclass_validates_internal_tensor_shapes():
@@ -602,10 +530,10 @@ def test_ppr78_parameter_dataclass_validates_internal_tensor_shapes():
         )
 
 
-def test_ppr78_rejects_unsupported_or_invalid_group_decompositions():
+def test_ppr78_rejects_unsupported_or_invalid_group_decompositions(propane_butane):
     with pytest.raises(KeyError, match="no PPR78 decomposition"):
         predictive_peng_robinson_1978(component_set(("methane", "carbon_dioxide"), dtype=DTYPE))
-    components = component_set(("propane", "n_butane"), dtype=DTYPE)
+    components = propane_butane
     with pytest.raises(ValueError, match="shape"):
         ppr78_group_contribution_parameters(
             components,

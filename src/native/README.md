@@ -9,6 +9,16 @@ The cubic solver uses unmodified Eigen 3.4.1 headers from cmeel-eigen.
 
 ## Runtime selection
 
+- The cubic flash and both Rachford–Rice interfaces share a safeguarded
+  Newton search in [rachford_rice.hpp](rachford_rice.hpp). For contiguous
+  float64 CPU tensors, the binary kernel combines normalization, the
+  explicit vapor fraction, any necessary corrections and both phase
+  compositions. PyTorch handles differentiable binary calls. For three or
+  more components, PyTorch checks the final residual, repeats the search
+  only for rejected rows and computes the derivatives. The NumPy interface uses
+  a compensated correction for both fractions and compositions. It falls
+  back to double-double arithmetic when the correction is unreliable or
+  the compiled module is unavailable.
 - For eligible multicomponent cubic models, Eigen handles the reduced
   Hessian, Newton correction and lowest eigenvalue. Python handles model
   selection, diagnostics and implicit derivatives.
@@ -41,6 +51,25 @@ The cubic solver uses unmodified Eigen 3.4.1 headers from cmeel-eigen.
   other batches, transforms and higher derivatives. The library also
   uses these equations when a compatible binary is unavailable.
 
+## Installing a release
+
+Both `pixi run --locked -e default build` and the release workflow require
+wheels with both portable CPU modules.
+The cubic module also contains the Rachford–Rice solvers. Installing a
+matching wheel requires no compiler or extra package.
+
+| CPython | Platform | CPU modules | Version-matched LibTorch bridge |
+| --- | --- | --- | --- |
+| 3.11–3.13 | Linux x86-64 (manylinux 2.28) | Cubic and Helmholtz | Yes |
+| 3.11–3.13 | macOS arm64 | Cubic and Helmholtz | Yes |
+| 3.11–3.13 | Windows x64 | Cubic and Helmholtz | Yes |
+
+Release wheels include both the portable modules and the LibTorch bridge.
+The loader selects the bridge automatically when the PyTorch version
+(including its build suffix) and C++ ABI match. With a different build,
+the portable Helmholtz kernel supplies the derivatives to Python autograd.
+The wheel relies on the shared libraries in the user's PyTorch installation.
+
 ## Building from source
 
 From the repository root, `python -m pip install .` builds the portable
@@ -51,8 +80,18 @@ Its old modules use the import names reserved for checkout builds.
 Wheels install their portable modules in a private namespace, so an
 editable install can pick up a newly compiled checkout kernel.
 
-For development, build both kernels against the PyTorch installation in
-the active project environment. Repeat after changing PyTorch or the ABI.
+An editable install reads Python edits immediately but can retain the
+previous binary after a C++ source or header change. In a clean checkout,
+rebuild the portable modules and check the installed kernels with
+
+```bash
+pixi reinstall --locked -e test torch-flash
+pixi run --locked -e test python -I scripts/check_installed_wheel.py
+```
+
+If you build directly into `src`, those extensions take precedence. Rebuild
+them against the active PyTorch installation after changing the native
+sources, PyTorch or its ABI.
 
 ```bash
 pixi run --locked -e benchmarks build-native

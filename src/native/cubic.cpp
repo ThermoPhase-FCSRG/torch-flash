@@ -1,6 +1,7 @@
 // Double-precision CPU search for multicomponent cubic equilibria.
 // The public Python layer owns the differentiable equations and fallbacks.
 // See _multicomponent_cubic.py for the independent NumPy implementation.
+#include "rachford_rice.hpp"
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #define EIGEN_MPL2_ONLY
@@ -343,34 +344,14 @@ Minimum minimum(const Mixture& eos, const Vector& feed, double tolerance, int li
 }
 
 int balance(const Vector& feed, const Vector& k, double& beta, Vector& x, Vector& y) {
-    // Rachford & Rice (1952), Eq. (6), doi:10.2118/952327-G.
-    auto bounds = std::minmax_element(k.begin(), k.end());
-    require(*bounds.first < 1 && *bounds.second > 1);
-    double lower = 1 / (1 - *bounds.second), upper = 1 / (1 - *bounds.first);
-    beta = std::clamp(beta, 0., 1.);
-    for (int count = 1;; ++count) {
-        require(count <= 60);
-        double residual = 0., magnitude = 0.;
-        for (size_t i = 0; i < feed.size(); ++i) {
-            double delta = k[i] - 1, ratio = delta / (1 + beta * delta);
-            residual += feed[i] * ratio;
-            magnitude += feed[i] * ratio * ratio;
-        }
-        if (std::abs(residual) <= 2e-14) {
-            for (size_t i = 0; i < feed.size(); ++i) {
-                x[i] = feed[i] / (1 + beta * (k[i] - 1));
-                y[i] = k[i] * x[i];
-            }
-            return count;
-        }
-        if (residual > 0) {
-            lower = beta;
-        } else {
-            upper = beta;
-        }
-        double proposal = beta + residual / magnitude;
-        beta = lower < proposal && proposal < upper ? proposal : (lower + upper) / 2;
+    const auto root = material_balance::solve(feed.data(), k.data(), feed.size(), 2e-14, 60, &beta);
+    require(root.evaluations > 0);
+    beta = root.vapor;
+    for (size_t i = 0; i < feed.size(); ++i) {
+        x[i] = feed[i] / (1 + beta * (k[i] - 1));
+        y[i] = k[i] * x[i];
     }
+    return root.evaluations;
 }
 
 py::tuple split(const Mixture& eos, const Vector& feed, double tolerance, int limit) {
@@ -462,5 +443,8 @@ py::tuple solve(double t, double p, const Array& composition, const Array& tc, c
 } // namespace
 
 PYBIND11_MODULE(_torch_flash_cubic_v1, module) {
+    module.def("rachford_rice_binary", &material_balance::binary_split);
+    module.def("rachford_rice_numpy", &material_balance::precise_split);
+    module.def("rachford_rice", &material_balance::fractions);
     module.def("solve", &solve, "Solve a regular multicomponent scalar equilibrium in float64.");
 }

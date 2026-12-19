@@ -26,7 +26,7 @@ from torch_flash.solvers import minimize_dense_trust_region
 from torch_flash.types import ChemicalState, FlashResult, PhaseKind
 
 from ._binary_split import binary_split
-from ._fugacity import _equilibrium_residual, _fixed_tp_log_phi
+from ._fugacity import _equilibrium_residual, _isothermal_phases
 from ._implicit import _attach_roots, _tracked
 from ._multifluid import binary_model, phase_evaluator
 from ._scalar_cubic import scalar_equilibrium
@@ -251,8 +251,8 @@ def two_phase_flash(
     residual_norm = torch.tensor(torch.inf, dtype=z.dtype, device=z.device)
     rr = None
 
-    log_phi = _fixed_tp_log_phi(model, state.temperature, state.pressure)
-    equilibrium_residual = partial(_equilibrium_residual, log_phi, z, ("liquid", "vapor"))
+    log_phi = _isothermal_phases(model, state.temperature, ("liquid", "vapor"))
+    equilibrium_residual = partial(_equilibrium_residual, partial(log_phi, state.pressure), z)
 
     accepted_residual = None
     for iteration in range(1, max_iterations + 1):
@@ -305,9 +305,11 @@ def two_phase_flash(
     if rr is None:
         raise ValueError("could not construct a two-phase material-balance split")
     if not converged:
-        # A final untested update may have changed log_k after the last split.
-        rr = rachford_rice(z, torch.exp(log_k), tolerance=1.0e-13)
-        residual_norm = equilibrium_residual(log_k, rr).abs().max()
+        # Only an untested final update requires another material balance.
+        if accepted_residual is None:
+            rr = rachford_rice(z, torch.exp(log_k), tolerance=1.0e-13)
+            accepted_residual = equilibrium_residual(log_k, rr)
+        residual_norm = accepted_residual.abs().max()
     elif _tracked(residual_norm, log_k):
         # The general solver also handles custom mixing and user-supplied starts.
         log_k = _attach_roots(equilibrium_residual, log_k, residual_norm <= tolerance)
@@ -477,7 +479,7 @@ def two_phase_trust_region_flash(
         z - mole_floor,
     )
 
-    log_phi = _fixed_tp_log_phi(model, state.temperature, state.pressure)
+    log_phi = _isothermal_phases(model, state.temperature, phase_roots)
 
     def quantities(independent_moles: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         first_moles = torch.where(
@@ -489,9 +491,7 @@ def two_phase_trust_region_flash(
         phase_moles = torch.stack((first_moles, second_moles))
         fractions = phase_moles.sum(dim=-1)
         compositions = phase_moles / fractions[:, None]
-        coefficients = torch.stack(
-            tuple(log_phi(x, phase) for x, phase in zip(compositions, phase_roots, strict=True))
-        )
+        coefficients = torch.stack(log_phi(state.pressure, compositions.unbind(0)))
         chemical_potential = torch.log(compositions) + coefficients
         gibbs = torch.sum(phase_moles * chemical_potential)
         return gibbs, fractions, compositions, chemical_potential

@@ -199,6 +199,40 @@ parameterization.
 
 ## Verification, validation, and tests
 
+### Test organization and consolidation
+
+- Use `tests/test_<module>.py` for a module's unit, regression and routine
+  integration tests. Omit leading underscores and qualify ambiguous names
+  with their domain. For example, use `test_rachford_rice.py` for
+  `material_balance/rachford_rice.py` and `test_mixing_rules.py` for
+  `mixing/rules.py`. Extend the existing file before creating another.
+- Reserve dedicated `test_*.py` files for exceptionally long or important
+  integrations and end-to-end studies. Name each after the problem being
+  checked and group related cases in that file. Use these exceptions sparingly.
+- Minimize redundant tests while maximizing meaningful coverage. Identify the
+  specific failure each case detects. Reuse a solve for related assertions,
+  parameterize distinct inputs with readable IDs and preserve independent
+  reference calculations.
+- Prefer `@pytest.fixture` for repeated setup. Keep mutable models, trainable
+  tensors and autograd graphs function-scoped. Use module or session scope
+  only for read-only inputs and results. Put fixtures in the owning test
+  module unless several modules need them.
+- Use named `subtests` for related checks that share setup or a solution.
+  Keep independent scenarios separately selectable. Report collected cases,
+  subtests and actual reductions in repeated work separately.
+- Before consolidating, compare states, tolerances, assertions, failure modes,
+  derivative orders, snapshots and markers. Keep every distinct scientific or
+  numerical check. Move unchanged snapshots with their tests. Do not hide
+  independent cases in loops to reduce the reported count.
+- Keep execution policy independent of file layout. Preserve `serial`, `slow`
+  and `external` markers. Use `pixi run test-parallel` for ordinary xdist tests
+  followed by exclusive serial tests and `pixi run test-cov` for combined
+  coverage. Compare executed lines and branches per module and skipped cases
+  before and after a reorganization under the same conditions. Investigate
+  any loss even when the 99% gate passes.
+
+### Scientific evidence
+
 Use the terms precisely:
 
 - **Verification** checks that code solves the stated equations: analytical
@@ -445,8 +479,11 @@ pixi run -e default twine check dist/*
 pixi run -e default check-dist
 ```
 
-The exhaustive Whitson Rachford–Rice corpus is optional and supplied through
-`TORCH_FLASH_WHITSON_DATA`; do not vendor that external checkout.
+For Rachford–Rice changes and test reorganizations, run `pixi run test-whitson`
+with `TORCH_FLASH_WHITSON_DATA` pointing to the contest revision pinned in
+Linux CI. Require all 10,008 cases to pass in the dedicated serial test.
+Report missing data as an incomplete check. Other local runs may omit the
+corpus. Never vendor the external checkout.
 
 Prefer a targeted test while iterating, then run the complete relevant gate.
 Documentation-only work does not require the full numerical suite, but it does

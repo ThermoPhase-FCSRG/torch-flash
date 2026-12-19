@@ -516,32 +516,33 @@ def test_characterization_data_structure_validation():
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "match"),
-    [
-        ({"plus_mole_fraction": 0.0, "plus_molar_mass": 0.2}, "mole fraction"),
-        ({"plus_mole_fraction": 0.1, "plus_molar_mass": 0.0}, "molar mass"),
-        (
-            {
-                "plus_mole_fraction": 0.1,
-                "plus_molar_mass": 0.2,
-                "first_carbon_number": 20,
-                "max_carbon_number": 10,
-            },
-            "bounds",
-        ),
-        (
-            {
-                "plus_mole_fraction": 0.1,
-                "plus_molar_mass": 2.0,
-                "max_carbon_number": 20,
-            },
-            "outside",
-        ),
-    ],
+    ("split", "zero_fraction_error"),
+    [(pedersen_logarithmic_split, "mole fraction"), (whitson_gamma_split, "finite and positive")],
+    ids=("pedersen", "whitson"),
 )
-def test_pedersen_split_input_errors(kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        pedersen_logarithmic_split(**kwargs)
+def test_plus_fraction_split_input_errors(split, zero_fraction_error, subtests):
+    valid = {"plus_mole_fraction": 0.1, "plus_molar_mass": 0.2}
+    invalid = [
+        ({"plus_mole_fraction": 0.0}, zero_fraction_error),
+        ({"first_carbon_number": 20, "max_carbon_number": 10}, "bounds"),
+    ]
+    if split is pedersen_logarithmic_split:
+        invalid.extend(
+            [
+                ({"plus_molar_mass": 0.0}, "molar mass"),
+                ({"plus_molar_mass": 2.0, "max_carbon_number": 20}, "outside"),
+            ]
+        )
+    else:
+        invalid.extend(
+            [
+                ({"shape": 0.0}, "finite and positive"),
+                ({"minimum_molar_mass": 0.3}, "minimum molar mass"),
+            ]
+        )
+    for change, message in invalid:
+        with subtests.test(**change), pytest.raises(ValueError, match=message):
+            split(**(valid | change))
 
 
 def test_density_cubic_and_lumping_input_errors():
@@ -567,35 +568,6 @@ def test_density_cubic_and_lumping_input_errors():
         equal_weight_lump(distribution, 2, properties={"": distribution.molar_masses})
     with pytest.raises(ValueError, match="must match"):
         equal_weight_lump(distribution, 2, properties={"bad": torch.ones(1)})
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "match"),
-    [
-        ({"plus_mole_fraction": 0.0, "plus_molar_mass": 0.2}, "finite and positive"),
-        ({"plus_mole_fraction": 0.1, "plus_molar_mass": 0.2, "shape": 0.0}, "finite and positive"),
-        (
-            {
-                "plus_mole_fraction": 0.1,
-                "plus_molar_mass": 0.2,
-                "first_carbon_number": 20,
-                "max_carbon_number": 10,
-            },
-            "bounds",
-        ),
-        (
-            {
-                "plus_mole_fraction": 0.1,
-                "plus_molar_mass": 0.2,
-                "minimum_molar_mass": 0.3,
-            },
-            "minimum molar mass",
-        ),
-    ],
-)
-def test_whitson_gamma_input_errors(kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        whitson_gamma_split(**kwargs)
 
 
 def test_characterization_parameter_payload_errors(monkeypatch):

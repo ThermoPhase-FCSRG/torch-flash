@@ -21,7 +21,7 @@ import torch
 import torch_flash as tf
 
 _ROOT = Path(__file__).resolve().parents[1]
-_OUTPUT = _ROOT / "tests/test_helmholtz_generic_batches/high_precision.json"
+_OUTPUT = _ROOT / "tests/test_multiparameter_energy/high_precision.json"
 _REFINEMENTS = ((115, "1e-14"), (150, "1e-21"))
 
 

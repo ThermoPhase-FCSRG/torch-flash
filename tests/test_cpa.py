@@ -1,34 +1,32 @@
+"""Cubic-plus-association model parameters, properties and phase equilibria."""
+
 from __future__ import annotations
 
+import csv
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 import torch
 
-import torch_flash.eos.cpa_heavy_end as cpa_heavy_module
-from torch_flash import PseudoComponentCut
-from torch_flash.database import ModelParameterSet, load_model_parameters
+from torch_flash import (
+    ModelParameterSet,
+    binary_phase_equilibrium_point,
+    cpa_eos,
+    cpa_yan_2009,
+    load_model_parameters,
+)
 from torch_flash.envelope import saturation_point
-from torch_flash.eos.cpa import (
+from torch_flash.eos import (
     CPAEOS,
     CPAComponent,
-    cpa_eos,
     cpa_folas_2005,
-    cpa_oliveira_2007,
-    cpa_yan_2009,
 )
-from torch_flash.eos.cpa_heavy_end import (
-    cpa_components_from_cuts,
-    cpa_heavy_end_correlations,
-    cpa_monomer_properties,
-    cpa_pseudocomponent,
-)
-from torch_flash.exceptions import (
-    ConvergenceError,
-    InvalidStateError,
-    ParameterDatabaseError,
-)
+from torch_flash.eos.cpa import cpa_oliveira_2007
+from torch_flash.exceptions import ConvergenceError, InvalidStateError, ParameterDatabaseError
 from torch_flash.solvers import damped_newton
+
+DTYPE = torch.float64
 
 
 def test_cpa_folas_site_fractions_strength_and_roots():
@@ -369,45 +367,6 @@ def test_cpa_ecr_combines_complete_pure_association_strength():
     torch.testing.assert_close(strength[0, 0, 1, 1], expected)
 
 
-def test_cpa_heavy_end_adapter_and_custom_correlation_set():
-    correlations = cpa_heavy_end_correlations()
-    assert correlations.srk_omega_a == pytest.approx(0.42748)
-    normal = cpa_monomer_properties(371.58, 0.684)
-    assert normal.used_boiling_point_match
-    assert normal.critical_temperature > 500.0
-    assert normal.critical_pressure > 1.0e6
-    assert 0.0 < normal.acentric_factor < 1.0
-
-    pseudo = cpa_pseudocomponent("C7-C10", 400.0, 0.75, 0.12)
-    model = CPAEOS((pseudo,))
-    assert model.names == ("C7-C10",)
-    torch.testing.assert_close(model.molar_mass, torch.tensor([0.12], dtype=torch.float64))
-
-    cuts = (
-        PseudoComponentCut("C7-C10", 0.4, 400.0, 0.75, 0.12),
-        PseudoComponentCut("C11+", 0.6, 550.0, 0.85, 0.25),
-    )
-    characterized = cpa_components_from_cuts(cuts, dtype=torch.float32)
-    assert len(characterized.components) == len(characterized.monomer_properties) == 2
-    assert characterized.mole_fractions.dtype == torch.float32
-    torch.testing.assert_close(
-        characterized.mole_fractions,
-        torch.tensor([0.4, 0.6], dtype=torch.float32),
-    )
-
-    custom = load_model_parameters("cpa-yan-2009").as_dict()
-    custom["heavy_end_correlations"]["srk_omega_a"] = 0.5
-    parameter_set = ModelParameterSet(
-        "cpa.custom-heavy-end",
-        "cpa",
-        "CPA",
-        "1",
-        custom,
-    )
-    changed = cpa_monomer_properties(371.58, 0.684, parameter_set)
-    assert changed.a0 / normal.a0 == pytest.approx(0.5 / 0.42748)
-
-
 def _custom_component(name: str, scheme: str = "none") -> CPAComponent:
     return CPAComponent(
         name,
@@ -518,126 +477,16 @@ def test_cpa_extended_schemes_and_constructor_validation():
         trainable.binary_interaction(torch.tensor(-1.0))
 
 
-def test_cpa_heavy_end_input_and_payload_errors():
-    with pytest.raises(ValueError, match="name"):
-        cpa_pseudocomponent("", 400.0, 0.8, 0.2)
-    with pytest.raises(ValueError, match="molar mass"):
-        cpa_pseudocomponent("bad", 400.0, 0.8, -1.0)
-    with pytest.raises(ValueError, match="finite and positive"):
-        cpa_monomer_properties(-1.0, 0.8)
-    with pytest.raises(ValueError, match="at least one"):
-        cpa_components_from_cuts(())
-    bad_cut = PseudoComponentCut("bad", 0.0, 400.0, 0.8, 0.2)
-    with pytest.raises(ValueError, match="positive sum"):
-        cpa_components_from_cuts((bad_cut,))
-
-    wrong_kind = ModelParameterSet("wrong.kind", "activity", "NRTL", "1", {})
-    with pytest.raises(ParameterDatabaseError, match="not a CPA"):
-        cpa_heavy_end_correlations(wrong_kind)
-    base = load_model_parameters("cpa-yan-2009").as_dict()
-    missing = dict(base)
-    missing.pop("heavy_end_correlations")
-    with pytest.raises(ParameterDatabaseError, match="heavy_end_correlations"):
-        cpa_heavy_end_correlations(
-            ModelParameterSet("cpa.missing-heavy", "cpa", "CPA", "1", missing)
-        )
-    malformed = load_model_parameters("cpa-yan-2009").as_dict()
-    malformed["heavy_end_correlations"]["srk_m"] = [1.0]
-    with pytest.raises(ParameterDatabaseError, match="requires 3"):
-        cpa_heavy_end_correlations(ModelParameterSet("cpa.bad-heavy", "cpa", "CPA", "1", malformed))
-
-    nonfinite = load_model_parameters("cpa-yan-2009").as_dict()
-    nonfinite["heavy_end_correlations"]["srk_m"] = [1.0, float("nan"), 1.0]
-    with pytest.raises(ParameterDatabaseError, match="must be finite"):
-        cpa_heavy_end_correlations(
-            ModelParameterSet("cpa.nonfinite-heavy", "cpa", "CPA", "1", nonfinite)
-        )
-
-    nonpositive = load_model_parameters("cpa-yan-2009").as_dict()
-    nonpositive["heavy_end_correlations"]["srk_omega_a"] = 0.0
-    with pytest.raises(ParameterDatabaseError, match="finite and positive"):
-        cpa_heavy_end_correlations(
-            ModelParameterSet("cpa.nonpositive-heavy", "cpa", "CPA", "1", nonpositive)
-        )
-
-    missing_ratio = load_model_parameters("cpa-yan-2009").as_dict()
-    missing_ratio["heavy_end_correlations"].pop("critical_temperature_ratio")
-    with pytest.raises(ParameterDatabaseError, match="critical_temperature_ratio"):
-        cpa_heavy_end_correlations(
-            ModelParameterSet("cpa.missing-ratio", "cpa", "CPA", "1", missing_ratio)
-        )
-
-    invalid_cut = PseudoComponentCut("C7+", 1.0, 400.0, 0.8, 0.2)
-    object.__setattr__(invalid_cut, "mole_fraction", float("nan"))
-    with pytest.raises(ValueError, match="finite and nonnegative"):
-        cpa_components_from_cuts((invalid_cut,))
-
-
-def test_cpa_heavy_end_correlation_domain_and_boiling_match_paths(monkeypatch):
-    correlations = cpa_heavy_end_correlations()
-    assert (
-        cpa_heavy_module._pure_srk_fugacity_difference(
-            0.1,
-            100.0,
-            correlations.normal_boiling_pressure,
-            500.0,
-            3.0e6,
-            correlations,
-        )
-        is None
-    )
-
-    invalid_domain = load_model_parameters("cpa-yan-2009").as_dict()
-    invalid_domain["heavy_end_correlations"]["critical_temperature_ratio"]["numerator"] = [
-        -100.0,
-        0.0,
-        0.0,
-    ]
-    invalid_domain["heavy_end_correlations"]["critical_temperature_ratio"]["denominator"] = [
-        0.0,
-        0.0,
-        0.0,
-    ]
-    with pytest.raises(ValueError, match="physical correlation domain"):
-        cpa_monomer_properties(
-            400.0,
-            0.8,
-            ModelParameterSet("cpa.invalid-domain", "cpa", "CPA", "1", invalid_domain),
-        )
-
-    extrapolated = load_model_parameters("cpa-yan-2009").as_dict()
-    extrapolated["heavy_end_correlations"]["normal_alkane_temperature"] = [
-        1.0,
-        0.0,
-        1.0,
-    ]
-    result = cpa_monomer_properties(
-        400.0,
-        0.8,
-        ModelParameterSet("cpa.extrapolated", "cpa", "CPA", "1", extrapolated),
-    )
-    assert not result.used_boiling_point_match
-    assert result.acentric_factor > 0.0
-
-    monkeypatch.setattr(
-        cpa_heavy_module,
-        "_pure_srk_fugacity_difference",
-        lambda *args: None,
-    )
-    with pytest.raises(ConvergenceError, match="could not match"):
-        cpa_monomer_properties(371.58, 0.684)
-
-
 def _cpa_test_parameters(payload):
     return ModelParameterSet("cpa.test-payload", "cpa", "CPA", "1", payload)
 
 
-def test_cpa_database_component_and_document_errors():
+def test_cpa_database_component_and_document_errors(yan_cpa_parameters):
     wrong_kind = ModelParameterSet("not.cpa", "activity", "NRTL", "1", {})
     with pytest.raises(ParameterDatabaseError, match="not 'cpa'"):
         cpa_eos(("methane",), wrong_kind)
 
-    base = load_model_parameters("cpa-yan-2009").as_dict()
+    base = yan_cpa_parameters.as_dict()
     missing_components = deepcopy(base)
     missing_components.pop("components")
     with pytest.raises(ParameterDatabaseError, match="components mapping"):
@@ -656,57 +505,49 @@ def test_cpa_database_component_and_document_errors():
         cpa_eos(("methane",), _cpa_test_parameters(bad_rule))
 
 
-@pytest.mark.parametrize(
-    ("binary_interactions", "message"),
-    [
-        ([], "must be a mapping"),
-        ({"kind": "constant"}, "requires a pairs mapping"),
-        ({"kind": "constant", "pairs": {"invalid": 0.1}}, "must have the form"),
+def test_cpa_database_rejects_invalid_pair_records(subtests, yan_cpa_parameters):
+    base = yan_cpa_parameters.as_dict()
+    invalid_records = [
+        ("binary_interactions", [], "must be a mapping"),
+        ("binary_interactions", {"kind": "constant"}, "requires a pairs mapping"),
         (
+            "binary_interactions",
+            {"kind": "constant", "pairs": {"invalid": 0.1}},
+            "must have the form",
+        ),
+        (
+            "binary_interactions",
             {"kind": "constant", "pairs": {"methane|methane": 0.1}},
             "self-pair",
         ),
         (
+            "binary_interactions",
             {"kind": "constant", "pairs": {"methane|water": []}},
             "must be numeric",
         ),
         (
-            {
-                "kind": "a_plus_b_over_temperature",
-                "pairs": {"methane|water": {"a": 0.1}},
-            },
+            "binary_interactions",
+            {"kind": "a_plus_b_over_temperature", "pairs": {"methane|water": {"a": 0.1}}},
             "requires numeric a and b",
         ),
-        ({"kind": "unknown", "pairs": {}}, "kind must be"),
-    ],
-)
-def test_cpa_database_binary_interaction_errors(binary_interactions, message):
-    payload = load_model_parameters("cpa-yan-2009").as_dict()
-    payload["binary_interactions"] = binary_interactions
-    with pytest.raises(ParameterDatabaseError, match=message):
-        cpa_eos(("methane", "water"), _cpa_test_parameters(payload))
-
-
-@pytest.mark.parametrize(
-    ("cross_association", "message"),
-    [
-        ([], "must be a mapping"),
-        ({}, "requires a pairs mapping"),
+        ("binary_interactions", {"kind": "unknown", "pairs": {}}, "kind must be"),
+        ("cross_association", [], "must be a mapping"),
+        ("cross_association", {}, "requires a pairs mapping"),
         (
+            "cross_association",
             {"pairs": {"methane|water": {"association_energy": 1000.0}}},
             "requires numeric",
         ),
-    ],
-)
-def test_cpa_database_cross_association_errors(cross_association, message):
-    payload = load_model_parameters("cpa-yan-2009").as_dict()
-    payload["cross_association"] = cross_association
-    with pytest.raises(ParameterDatabaseError, match=message):
-        cpa_eos(("methane", "water"), _cpa_test_parameters(payload))
+    ]
+    for field, invalid, message in invalid_records:
+        with subtests.test(field=field, msg=message):
+            parameters = _cpa_test_parameters({**base, field: invalid})
+            with pytest.raises(ParameterDatabaseError, match=message):
+                cpa_eos(("methane", "water"), parameters)
 
 
-def test_cpa_database_ignores_unselected_pair_records():
-    payload = load_model_parameters("cpa-yan-2009").as_dict()
+def test_cpa_database_ignores_unselected_pair_records(yan_cpa_parameters):
+    payload = yan_cpa_parameters.as_dict()
     payload["cross_association"] = {
         "pairs": {
             "ethane|water": {
@@ -717,3 +558,106 @@ def test_cpa_database_ignores_unselected_pair_records():
     }
     model = cpa_eos(("methane",), _cpa_test_parameters(payload))
     assert torch.count_nonzero(model.cross_association_energy) == 0
+
+
+@pytest.mark.serial
+def test_cpa_light_hydrocarbon_water_against_four_experimental_systems(
+    not_cleared_data: Path,
+):
+    """Check four light-hydrocarbon systems against digitized experiment."""
+    with (not_cleared_data / "cpa_yan_2009_water_content_digitized.csv").open() as stream:
+        all_rows = list(csv.DictReader(stream))
+    deviations = []
+    for hydrocarbon in ("methane", "ethane", "propane", "n_butane"):
+        rows = [
+            row
+            for row in all_rows
+            if row["component"] == hydrocarbon and row["temperature_K"] == "344.26"
+        ]
+        row = rows[len(rows) // 2]
+        measured = float(row["water_mole_fraction"])
+        model = cpa_yan_2009((hydrocarbon, "water"))
+        hydrocarbon_phase = "vapor" if hydrocarbon in ("methane", "ethane") else "liquid"
+        point = binary_phase_equilibrium_point(
+            model,
+            torch.tensor(float(row["temperature_K"]), dtype=DTYPE),
+            torch.tensor(float(row["pressure_bar"]) * 1.0e5, dtype=DTYPE),
+            torch.tensor([1.0e-3, 1.0 - 1.0e-3], dtype=DTYPE),
+            torch.tensor([1.0 - measured, measured], dtype=DTYPE),
+            phase_kinds=("liquid", hydrocarbon_phase),
+            max_iterations=30,
+        )
+        assert point.converged
+        predicted = float(point.phase2_composition[1])
+        deviation = 100.0 * abs(predicted / measured - 1.0)
+        deviations.append(deviation)
+        assert deviation < 35.0
+
+    # The paper reports 6.6-12.6% AAD for water in hydrocarbon over its full
+    # database. This four-system smoke subset is broader than a single fit but
+    # remains subject to visual-digitization and pure-parameter differences.
+    assert sum(deviations) / len(deviations) < 20.0
+
+
+def test_cpa_batched_root_polishing_preserves_implicit_gradients():
+    model = cpa_folas_2005(("water", "methanol"), trainable=True)
+    t = torch.tensor(350.0, dtype=torch.float64, requires_grad=True)
+    p = t.new_tensor(1e5, requires_grad=True)
+    x = t.new_tensor([0.5, 0.5], requires_grad=True)
+    roots = model._volume_roots(t, p, x)
+    assert len(roots) == 3
+    volumes = torch.stack(roots)
+    assert bool(torch.all(volumes[1:] > volumes[:-1]))
+    recovered = model.pressure(t, volumes, x)
+    torch.testing.assert_close(recovered, p.expand_as(volumes), rtol=1e-10, atol=0.0)
+
+    # Each branch must satisfy dP(T, V(T,P,x), x) = dP for all active inputs.
+    inputs = t, p, x, model.mixing.raw_kij
+    for value in recovered.unbind():
+        dt, dp, dx, dk = torch.autograd.grad(value, inputs, retain_graph=True)
+        torch.testing.assert_close(dp, torch.ones_like(p), rtol=1e-11, atol=0)
+        for derivative in (t * dt, dx, dk):
+            torch.testing.assert_close(
+                derivative / p, torch.zeros_like(derivative), rtol=0, atol=1e-11
+            )
+
+
+def test_cpa_database_factory_and_validation():
+    loaded = cpa_eos(("H2O", "MEOH"))
+    named = cpa_eos(("water", "methanol"), load_model_parameters("folas-2005"))
+    assert isinstance(loaded, CPAEOS)
+    torch.testing.assert_close(loaded.a0, named.a0)
+    with pytest.raises(ParameterDatabaseError, match="not 'cpa'"):
+        cpa_eos(("water",), ModelParameterSet("test.kind", "activity", "test", "1", {}))
+
+    malformed = load_model_parameters("folas-2005").as_dict()
+    malformed["components"]["water"]["a0"] = "bad"
+    with pytest.raises(ParameterDatabaseError, match="non-numeric"):
+        cpa_eos(
+            ("water",),
+            ModelParameterSet("custom.cpa", "cpa", "CPA", "1", malformed),
+        )
+    with pytest.raises(KeyError, match="unavailable"):
+        cpa_eos(("hydrogen",))
+
+
+def test_cpa_parameter_payload_error_branches():
+    with pytest.raises(ParameterDatabaseError, match="acentric"):
+        CPAEOS((CPAComponent("ammonia", 405.56, 0.1, 1.0e-5, 0.5),))
+    missing_components = ModelParameterSet("cpa.missing", "cpa", "CPA", "1", {})
+    with pytest.raises(ParameterDatabaseError, match="components mapping"):
+        cpa_eos(("water",), missing_components)
+    invalid_scheme = load_model_parameters("folas-2005").as_dict()
+    invalid_scheme["components"]["water"]["scheme"] = "3C"
+    with pytest.raises(ParameterDatabaseError, match="association scheme"):
+        cpa_eos(
+            ("water",),
+            ModelParameterSet("cpa.scheme", "cpa", "CPA", "1", invalid_scheme),
+        )
+    invalid_rule = load_model_parameters("folas-2005").as_dict()
+    invalid_rule["default_combining_rule"] = "bad"
+    with pytest.raises(ParameterDatabaseError, match="combining rule"):
+        cpa_eos(
+            ("water",),
+            ModelParameterSet("cpa.rule", "cpa", "CPA", "1", invalid_rule),
+        )

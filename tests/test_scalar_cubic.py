@@ -19,25 +19,14 @@ def _system(n):
     return components, state, 1 - torch.eye(n, dtype=feed.dtype)
 
 
-@pytest.mark.parametrize("n", [2, 3])
-@pytest.mark.parametrize(
-    "factory",
-    [
-        tf.peng_robinson_1976,
-        tf.soave_redlich_kwong,
-        tf.peng_robinson_1978,
-        tf.predictive_peng_robinson_1978,
-        tf.enhanced_predictive_peng_robinson_1978,
-    ],
-)
-def test_family_split_stationarity_and_homogeneous_properties(n, factory):
-    components, state, pairs = _system(n)
-    kwargs = (
-        {}
-        if "predictive" in factory.__name__
-        else dict(kij_a=0.01 * pairs, kij_b=pairs, lij=0.012 * pairs)
-    )
-    model = factory(components, **kwargs)
+@pytest.fixture(scope="module")
+def cubic_systems():
+    """Share read-only inputs while each test builds its own models and derivative graphs."""
+    return {n: _system(n) for n in (2, 3)}
+
+
+def _check_equilibrium(model, components, state):
+    """Compare the scalar split with a Wilson-seeded solve and check TPD stationarity."""
     result = tf.two_phase_flash(model, state, tolerance=1e-12)
     assert result.converged and result.nphases == 2
     assert result.diagnostics["solver"].endswith(model.constants.name.lower())
@@ -70,7 +59,7 @@ def test_family_split_stationarity_and_homogeneous_properties(n, factory):
     torch.testing.assert_close(difference, minimum.minimum_tpd.expand_as(trial), rtol=0, atol=2e-11)
     torch.testing.assert_close(trial @ difference, minimum.minimum_tpd, rtol=0, atol=2e-13)
 
-    dense = tf.ChemicalState(state.temperature, pairs.new_tensor(14e6), state.composition)
+    dense = tf.ChemicalState(state.temperature, state.pressure.new_tensor(14e6), state.composition)
     single = tf.two_phase_flash(model, dense)
     assert single.converged and single.nphases == 1
     assert single.diagnostics["solver"] == result.diagnostics["solver"]
@@ -81,14 +70,13 @@ def test_family_split_stationarity_and_homogeneous_properties(n, factory):
             torch.testing.assert_close(
                 actual, getattr(expected, field.name), rtol=1e-12, atol=2e-13
             )
+    return result, minimum
 
 
 @pytest.mark.parametrize("n", [2, 3])
 @pytest.mark.parametrize("factory", [tf.peng_robinson_1976, tf.soave_redlich_kwong])
-@pytest.mark.parametrize("initial_lij", [0.0, 0.012])
-def test_zero_and_nonzero_covolume_jacobians_and_hessians(n, factory, initial_lij):
-    components, state, pairs = _system(n)
-    point = pairs.new_tensor([0.9, 3.0, 0.01, 0.004, initial_lij])
+def test_zero_and_nonzero_covolume_jacobians_and_hessians(n, factory, subtests, cubic_systems):
+    components, state, pairs = cubic_systems[n]
 
     def values(parameters):
         t, p, a, b, cross = parameters.unbind()
@@ -107,23 +95,31 @@ def test_zero_and_nonzero_covolume_jacobians_and_hessians(n, factory, initial_li
             )
         )
 
-    jacobian = torch.func.jacrev(values)(point)
-    assert bool((jacobian[:, -1].abs() > 1e-4).all())
-    torch.testing.assert_close(jacobian, torch.func.jacfwd(values)(point), rtol=1e-10, atol=1e-11)
-    h = 1e-5
-    direction = point.new_tensor([0.17, -0.18, 0.21, 0.05, 0.14])
-    centered = (values(point + h * direction) - values(point - h * direction)) / (2 * h)
-    torch.testing.assert_close(jacobian @ direction, centered, rtol=1e-7, atol=1e-9)
-    hessians = torch.func.hessian(values)(point)
-    torch.testing.assert_close(hessians, hessians.mT, rtol=1e-9, atol=1e-10)
+    # Exercise both paths of the covolume mixing rule with the same
+    # perturbation. The zero-interaction limit must remain differentiable.
     gradient = torch.func.jacrev(values)
-    curvature = (gradient(point + h * direction) - gradient(point - h * direction)) / (2 * h)
-    torch.testing.assert_close(hessians @ direction, curvature, rtol=2e-6, atol=1e-8)
+    forward = torch.func.jacfwd(values)
+    hessian = torch.func.hessian(values)
+    direction = pairs.new_tensor([0.17, -0.18, 0.21, 0.05, 0.14])
+    h = 1e-5
+    for lij in (0.0, 0.012):
+        with subtests.test(lij=lij):
+            point = pairs.new_tensor([0.9, 3.0, 0.01, 0.004, lij])
+            plus, minus = point + h * direction, point - h * direction
+            jacobian = gradient(point)
+            assert bool((jacobian[:, -1].abs() > 1e-4).all())
+            torch.testing.assert_close(jacobian, forward(point), rtol=1e-10, atol=1e-11)
+            centered = (values(plus) - values(minus)) / (2 * h)
+            torch.testing.assert_close(jacobian @ direction, centered, rtol=1e-7, atol=1e-9)
+            hessians = hessian(point)
+            torch.testing.assert_close(hessians, hessians.mT, rtol=1e-9, atol=1e-10)
+            curvature = (gradient(plus) - gradient(minus)) / (2 * h)
+            torch.testing.assert_close(hessians @ direction, curvature, rtol=2e-6, atol=1e-8)
 
 
 @pytest.mark.parametrize("n", [2, 3])
-def test_translation_cancels_in_split_and_tpd_but_changes_properties(n):
-    components, state, pairs = _system(n)
+def test_translation_cancels_in_split_and_tpd_but_changes_properties(n, cubic_systems):
+    components, state, pairs = cubic_systems[n]
 
     def solve(shift):
         model = tf.soave_redlich_kwong(components, volume_translation=shift)
@@ -141,21 +137,23 @@ def test_translation_cancels_in_split_and_tpd_but_changes_properties(n):
     torch.testing.assert_close(minimum.minimum_tpd, other.minimum_tpd, rtol=0, atol=0)
     torch.testing.assert_close(base.phase_fractions, moved.phase_fractions, rtol=0, atol=0)
     x = base.phases[0].composition
-    torch.testing.assert_close(volume(shift), volume(zero) + shift @ x, rtol=1e-12, atol=0)
+    torch.testing.assert_close(
+        moved.phases[0].molar_volume, base.phases[0].molar_volume + shift @ x, rtol=1e-12, atol=0
+    )
     for transform in (torch.func.jacrev, torch.func.jacfwd):
         torch.testing.assert_close(transform(volume)(zero), x, rtol=1e-12, atol=0)
 
 
-def test_invalid_alpha_and_mixed_precision_keep_tensor_dispatch():
-    components, state, pairs = _system(3)
+def test_invalid_alpha_and_mixed_precision_keep_tensor_dispatch(cubic_systems):
+    components, state, pairs = cubic_systems[3]
     invalid = tf.cubic_eos(components, replace(PR78, alpha_high=None))
     mixed = tf.peng_robinson_1976(components, kij=pairs.float())
     for model in (invalid, mixed):
         assert scalar_equilibrium(model, state, "flash", 1e-9, 100) is None
 
 
-def test_implicit_zero_shift_adjoint_and_constant_flash_under_transform():
-    components, state, pairs = _system(3)
+def test_implicit_zero_shift_adjoint_and_constant_flash_under_transform(cubic_systems):
+    components, state, pairs = cubic_systems[3]
     shift = pairs.new_zeros(3, requires_grad=True)
     translated = tf.peng_robinson_1978(components, volume_translation=shift)
     split = tf.two_phase_flash(translated, state)
@@ -177,8 +175,8 @@ def test_implicit_zero_shift_adjoint_and_constant_flash_under_transform():
 
 
 @pytest.mark.parametrize("factory", [tf.peng_robinson_1976, tf.soave_redlich_kwong])
-def test_trainable_pair_symmetry_and_homogeneous_calorics(factory):
-    components, state, pairs = _system(3)
+def test_trainable_pair_symmetry_and_homogeneous_calorics(factory, cubic_systems):
+    components, state, pairs = cubic_systems[3]
     model = factory(components, lij=0.012 * pairs, trainable_lij=True)
     result = tf.two_phase_flash(model, state)
     assert result.nphases == 2 and "solver" in result.diagnostics
@@ -205,9 +203,9 @@ def test_trainable_pair_symmetry_and_homogeneous_calorics(factory):
 
 
 @pytest.mark.parametrize("varying", [False, True])
-def test_loaded_covolume_changes_flash_and_its_gradients(varying):
-    components, state, pairs = _system(3)
-    kwargs = dict(kij_a=0.01 * pairs, kij_b=pairs) if varying else {}
+def test_loaded_covolume_changes_flash_and_its_gradients(varying, cubic_systems):
+    components, state, pairs = cubic_systems[3]
+    kwargs = dict(kij_a=0.01 * pairs, kij_b=pairs.clone()) if varying else {}
     fitted = tf.peng_robinson_1978(components, lij=0.03 * pairs, **kwargs)
     restored = tf.peng_robinson_1978(components, **kwargs)
     before = tf.two_phase_flash(restored, state)
@@ -226,26 +224,28 @@ def test_loaded_covolume_changes_flash_and_its_gradients(varying):
     torch.testing.assert_close(grad(restored), grad(fitted), atol=0, rtol=0)
 
 
-def test_cubic_family_regression(num_regression):
+def test_cubic_family_regression(num_regression, subtests, cubic_systems):
     rows = []
     for n in (2, 3):
-        components, state, pairs = _system(n)
+        components, state, pairs = cubic_systems[n]
         for factory in (tf.peng_robinson_1976, tf.soave_redlich_kwong, tf.peng_robinson_1978):
-            model = factory(components, kij_a=0.01 * pairs, kij_b=pairs, lij=0.012 * pairs)
-            split = tf.two_phase_flash(model, state, tolerance=1e-12)
-            minimum = tf.tangent_plane_stability(model, state, tolerance=1e-11)
-            assert split.nphases == 2 and split.converged and minimum.converged
-            rows.append(
-                torch.stack(
-                    (
-                        split.phase_fractions[1],
-                        split.phases[0].composition[0],
-                        split.phases[-1].composition[0],
-                        minimum.minimum_tpd,
-                        minimum.trial_composition[0],
+            with subtests.test(components=n, model=factory.__name__):
+                model = factory(components, kij_a=0.01 * pairs, kij_b=pairs, lij=0.012 * pairs)
+                split, minimum = _check_equilibrium(model, components, state)
+                rows.append(
+                    torch.stack(
+                        (
+                            split.phase_fractions[1],
+                            split.phases[0].composition[0],
+                            split.phases[-1].composition[0],
+                            minimum.minimum_tpd,
+                            minimum.trial_composition[0],
+                        )
                     )
                 )
-            )
+    # A failed row already has its own diagnostic. An incomplete bank
+    # cannot be compared with the six-row snapshot.
+    assert len(rows) == 6
     names = ("vapor_fraction", "liquid_x1", "vapor_y1", "tpd", "trial_x1")
     num_regression.check(
         dict(zip(names, torch.stack(rows).T.numpy(), strict=True)),
@@ -283,8 +283,8 @@ def test_converged_split_can_have_unstable_liquid():
     )
 
 
-def test_custom_fugacity_and_trainable_decision(monkeypatch):
-    components, state, pairs = _system(3)
+def test_custom_fugacity_and_trainable_decision(monkeypatch, cubic_systems):
+    components, state, pairs = cubic_systems[3]
     model = tf.peng_robinson_1976(components, kij=0.01 * pairs, trainable=True)
     assert not tf.is_stable_tp(model, state)
     original = model.log_fugacity_coefficients
@@ -306,8 +306,10 @@ def test_custom_fugacity_and_trainable_decision(monkeypatch):
 @pytest.mark.parametrize(
     "factory", [tf.predictive_peng_robinson_1978, tf.enhanced_predictive_peng_robinson_1978]
 )
-def test_group_energy_temperature_sensitivities(n, factory):
-    components, state, _ = _system(n)
+def test_predictive_split_and_temperature_sensitivities(n, factory, subtests, cubic_systems):
+    components, state, _ = cubic_systems[n]
+    with subtests.test(parameters="fixed"):
+        _check_equilibrium(factory(components), components, state)
     model = factory(components, trainable=True)
 
     def observables(t):

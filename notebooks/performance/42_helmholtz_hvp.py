@@ -555,5 +555,5 @@ for row in devices["rows"]:
 # subsequent operations need all its entries.
 #
 # See the [performance guide](../../docs/performance.md#reproducing-study-42).
-# The [tests](../../tests/test_helmholtz_hvp.py) also cover absent species,
+# The [tests](../../tests/test_helmholtz_hessian.py) also cover absent species,
 # strided seeds, repeated directions, broadcasting and fitted parameters.

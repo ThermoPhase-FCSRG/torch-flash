@@ -53,7 +53,7 @@ def normalize_composition(
     ------
     ValueError
         In eager execution, if the tensor has no component axis, contains
-        nonfinite/materially negative values, or a row has zero total.
+        nonfinite/materially negative values, or a row has a zero or nonfinite total.
 
     Notes
     -----
@@ -68,17 +68,23 @@ def normalize_composition(
     # compiled kernels assume the same documented input contract. Keeping the
     # numerical normalization in the graph lets torch.compile fuse the small
     # tensor operations that dominate multiparameter and association models.
-    if not torch.compiler.is_compiling():
-        if composition.ndim < 1:
-            raise ValueError("composition must have at least one dimension")
-        if not torch.isfinite(composition).all():
-            raise ValueError("composition must contain only finite values")
-        if bool((composition < -atol).any()):
-            raise ValueError("composition cannot contain negative mole fractions")
+    eager = not torch.compiler.is_compiling()
+    if eager and composition.ndim < 1:
+        raise ValueError("composition must have at least one dimension")
     clipped = torch.clamp_min(composition, 0.0)
     total = clipped.sum(dim=-1, keepdim=True)
-    if not torch.compiler.is_compiling() and bool((total <= 0.0).any()):
-        raise ValueError("composition must have a positive sum")
+    if eager:
+        # The lower bound rejects NaN and -inf. A positive infinity or a
+        # finite sum that overflows fails the upper bound on the row total.
+        # Synchronize once and identify the specific error only on failure.
+        valid_amounts = (composition >= -atol).all()
+        valid_totals = ((total > 0.0) & (total < torch.inf)).all()
+        if not bool(valid_amounts & valid_totals):
+            if not torch.isfinite(composition).all():
+                raise ValueError("composition must contain only finite values")
+            if not bool(valid_amounts):
+                raise ValueError("composition cannot contain negative mole fractions")
+            raise ValueError("composition must have a finite positive sum")
     return clipped / total
 
 

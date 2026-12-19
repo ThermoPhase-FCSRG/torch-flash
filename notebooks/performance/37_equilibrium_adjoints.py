@@ -284,5 +284,5 @@ plt.show()
 # fixed depth with respect to search iterations. Changes of phase count,
 # singular roots and competing minima can invalidate these derivatives.
 # The archived extrema and means check summary agreement. The [derivative
-# tests](../../tests/test_equilibrium_adjoint.py) also check Hessians, forward
+# tests](../../tests/test_implicit.py) also check Hessians, forward
 # mode and finite differences. See the [reproduction instructions](../../docs/performance.md).

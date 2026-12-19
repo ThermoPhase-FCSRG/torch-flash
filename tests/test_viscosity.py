@@ -1,0 +1,450 @@
+from __future__ import annotations
+
+import pytest
+import torch
+
+import torch_flash.transport.viscosity as viscosity_module
+from torch_flash import (
+    ComponentSet,
+    component_set,
+    corresponding_states_viscosity,
+    friction_theory_viscosity,
+    lbc_pseudocomponent_critical_volume,
+    lbc_viscosity,
+    lee_gas_viscosity,
+    peng_robinson_1976,
+    peng_robinson_1978,
+    soave_redlich_kwong,
+)
+from torch_flash.exceptions import InvalidStateError
+from torch_flash.transport.viscosity import (
+    methane_bwr_density,
+    methane_bwr_pressure,
+    methane_viscosity,
+)
+
+DTYPE = torch.float64
+
+
+def test_lee_gas_rejects_overflowed_result():
+    with pytest.raises(InvalidStateError, match="non-positive viscosity"):
+        lee_gas_viscosity(
+            torch.tensor(300.0, dtype=DTYPE),
+            torch.tensor(1.0e100, dtype=DTYPE),
+            torch.tensor(0.02, dtype=DTYPE),
+        )
+
+
+def test_lbc_batch_matches_independent_scalar_calls():
+    components = component_set(("methane", "carbon_dioxide"), dtype=DTYPE)
+    temperature = torch.tensor([240.0, 300.0], dtype=DTYPE)
+    density = torch.tensor([1000.0, 5000.0], dtype=DTYPE)
+    composition = torch.tensor([[0.8, 0.2], [0.4, 0.6]], dtype=DTYPE)
+    batched = lbc_viscosity(temperature, density, composition, components)
+    scalar = torch.stack(
+        [
+            lbc_viscosity(temperature[index], density[index], composition[index], components)
+            for index in range(2)
+        ]
+    )
+    torch.testing.assert_close(batched, scalar, rtol=2.0e-15, atol=0.0)
+
+
+@pytest.mark.parametrize(
+    ("factory", "expected"),
+    [
+        (
+            soave_redlich_kwong,
+            [1.9705717124290543e-4, 1.5302749238149430e-4, 1.2842530285274306e-4],
+        ),
+        (
+            peng_robinson_1976,
+            [1.9490625802224252e-4, 1.5218919371664494e-4, 1.2849885260946106e-4],
+        ),
+    ],
+)
+def test_one_parameter_friction_theory_published_families(factory, expected):
+    eos = factory(component_set(("n_hexane",), dtype=DTYPE))
+    temperature = torch.tensor([350.0, 400.0, 450.0], dtype=DTYPE, requires_grad=True)
+    viscosity = friction_theory_viscosity(
+        temperature,
+        torch.tensor([1.0e6, 1.0e7, 2.0e7], dtype=DTYPE),
+        torch.ones((3, 1), dtype=DTYPE),
+        eos,
+        phase="liquid",
+    )
+    torch.testing.assert_close(
+        viscosity,
+        torch.tensor(expected, dtype=DTYPE),
+        rtol=3.0e-14,
+        atol=0.0,
+    )
+    gradient = torch.autograd.grad(viscosity.sum(), temperature)[0]
+    assert torch.isfinite(gradient).all()
+
+
+def test_friction_theory_custom_critical_viscosity_preserves_gradient():
+    eos = soave_redlich_kwong(component_set(("n_hexane",), dtype=DTYPE))
+    critical_viscosity = torch.tensor([2.0e-5], dtype=DTYPE, requires_grad=True)
+    value = friction_theory_viscosity(
+        torch.tensor(400.0, dtype=DTYPE),
+        torch.tensor(1.0e7, dtype=DTYPE),
+        torch.tensor([1.0], dtype=DTYPE),
+        eos,
+        phase="liquid",
+        critical_viscosity=critical_viscosity,
+        critical_volume=eos.critical_volume,
+    )
+    gradient = torch.autograd.grad(value, critical_viscosity)[0]
+    assert torch.isfinite(value)
+    assert torch.isfinite(gradient).all()
+
+
+def test_friction_theory_validation_paths(monkeypatch):
+    components = component_set(("n_hexane",), dtype=DTYPE)
+    srk = soave_redlich_kwong(components)
+    with pytest.raises(ValueError, match="SRK and PR76"):
+        friction_theory_viscosity(
+            torch.tensor(400.0, dtype=DTYPE),
+            torch.tensor(1.0e7, dtype=DTYPE),
+            torch.tensor([1.0], dtype=DTYPE),
+            peng_robinson_1978(components),
+        )
+    with pytest.raises(ValueError, match="component sizes"):
+        friction_theory_viscosity(
+            torch.tensor(400.0, dtype=DTYPE),
+            torch.tensor(1.0e7, dtype=DTYPE),
+            torch.tensor([0.5, 0.5], dtype=DTYPE),
+            srk,
+        )
+    with pytest.raises(InvalidStateError, match="finite and positive"):
+        friction_theory_viscosity(
+            torch.tensor(400.0, dtype=DTYPE),
+            torch.tensor(-1.0, dtype=DTYPE),
+            torch.tensor([1.0], dtype=DTYPE),
+            srk,
+        )
+    with pytest.raises(ValueError, match="one critical volume"):
+        friction_theory_viscosity(
+            torch.tensor(400.0, dtype=DTYPE),
+            torch.tensor(1.0e7, dtype=DTYPE),
+            torch.tensor([1.0], dtype=DTYPE),
+            srk,
+            critical_volume=torch.ones(2, dtype=DTYPE),
+        )
+    with pytest.raises(ValueError, match="finite and positive"):
+        friction_theory_viscosity(
+            torch.tensor(400.0, dtype=DTYPE),
+            torch.tensor(1.0e7, dtype=DTYPE),
+            torch.tensor([1.0], dtype=DTYPE),
+            srk,
+            critical_volume=torch.tensor([float("nan")], dtype=DTYPE),
+        )
+    with pytest.raises(ValueError, match="one value per component"):
+        friction_theory_viscosity(
+            torch.tensor(400.0, dtype=DTYPE),
+            torch.tensor(1.0e7, dtype=DTYPE),
+            torch.tensor([1.0], dtype=DTYPE),
+            srk,
+            critical_viscosity=torch.ones(2, dtype=DTYPE),
+        )
+    with pytest.raises(ValueError, match="finite and positive"):
+        friction_theory_viscosity(
+            torch.tensor(400.0, dtype=DTYPE),
+            torch.tensor(1.0e7, dtype=DTYPE),
+            torch.tensor([1.0], dtype=DTYPE),
+            srk,
+            critical_viscosity=torch.tensor([0.0], dtype=DTYPE),
+        )
+
+    no_volume_components = ComponentSet(
+        components.names,
+        components.critical_temperature,
+        components.critical_pressure,
+        components.acentric_factor,
+        components.molar_mass,
+    )
+    with pytest.raises(ValueError, match="one critical volume"):
+        friction_theory_viscosity(
+            torch.tensor(400.0, dtype=DTYPE),
+            torch.tensor(1.0e7, dtype=DTYPE),
+            torch.tensor([1.0], dtype=DTYPE),
+            soave_redlich_kwong(no_volume_components),
+        )
+
+    monkeypatch.setattr(
+        viscosity_module,
+        "_chung_dilute_viscosity",
+        lambda temperature, eos, volume: (
+            -torch.ones(
+                (*temperature.shape, eos.ncomponents),
+                dtype=temperature.dtype,
+                device=temperature.device,
+            )
+        ),
+    )
+    with pytest.raises(InvalidStateError, match="non-positive viscosity"):
+        friction_theory_viscosity(
+            torch.tensor(400.0, dtype=DTYPE),
+            torch.tensor(1.0e7, dtype=DTYPE),
+            torch.tensor([1.0], dtype=DTYPE),
+            srk,
+        )
+
+
+def test_methane_reference_against_frozen_independent_values():
+    # One batched density scan across four T,P states. Each row must recover
+    # its own pressure and independent reference viscosity.
+    temperature, pressure, expected = torch.tensor(
+        [
+            (300.0, 1.0e5, 1.1257424092147265e-5),
+            (300.0, 1.0e7, 1.3985981420095590e-5),
+            (200.0, 5.0e6, 1.0817631902125182e-5),
+            (400.0, 2.0e7, 1.8367241007012082e-5),
+        ],
+        dtype=DTYPE,
+    ).unbind(dim=1)
+    density = methane_bwr_density(temperature, pressure)
+    torch.testing.assert_close(
+        methane_bwr_pressure(temperature, density),
+        pressure / 101_325.0,
+        rtol=2.0e-11,
+        atol=1.0e-10,
+    )
+    viscosity = methane_viscosity(temperature, density)
+    assert viscosity.tolist() == pytest.approx(expected.tolist(), rel=2.0e-12)
+
+
+def test_methane_density_liquid_branch_autodiff_and_early_stop(monkeypatch):
+    temperature = torch.tensor(150.0, dtype=DTYPE, requires_grad=True)
+    pressure = torch.tensor(5.0e6, dtype=DTYPE, requires_grad=True)
+    calls = 0
+    original_pressure = viscosity_module.methane_bwr_pressure
+
+    def counting_pressure(current_temperature, density):
+        nonlocal calls
+        calls += 1
+        return original_pressure(current_temperature, density)
+
+    monkeypatch.setattr(viscosity_module, "methane_bwr_pressure", counting_pressure)
+    density = methane_bwr_density(temperature, pressure, phase="liquid")
+    assert density > 10.0
+    assert calls < 86
+    viscosity = methane_viscosity(temperature, density)
+    temperature_gradient, pressure_gradient = torch.autograd.grad(
+        viscosity,
+        (temperature, pressure),
+    )
+    assert torch.isfinite(temperature_gradient)
+    assert torch.isfinite(pressure_gradient)
+
+
+def test_corresponding_states_pure_methane_identity_and_mixture():
+    temperature = torch.tensor(300.0, dtype=DTYPE)
+    pressure = torch.tensor(1.0e7, dtype=DTYPE)
+    methane = component_set(("methane",), dtype=DTYPE)
+    mixture_value = corresponding_states_viscosity(
+        temperature,
+        pressure,
+        torch.tensor([1.0], dtype=DTYPE),
+        methane,
+    )
+    direct = methane_viscosity(
+        temperature,
+        methane_bwr_density(temperature, pressure),
+    )
+    torch.testing.assert_close(mixture_value, direct, rtol=5.0e-14, atol=0.0)
+
+    components = component_set(("methane", "n_decane"), dtype=DTYPE)
+    heavy = corresponding_states_viscosity(
+        temperature,
+        pressure,
+        torch.tensor([0.7, 0.3], dtype=DTYPE),
+        components,
+        phase="liquid",
+    )
+    assert torch.isfinite(heavy)
+    assert heavy > 0.0
+
+
+def test_transport_validation(monkeypatch):
+    with pytest.raises(InvalidStateError, match="positive"):
+        methane_bwr_density(torch.tensor(0.0), torch.tensor(1.0e5))
+    with pytest.raises(ValueError, match="unknown viscosity"):
+        methane_bwr_density(
+            torch.tensor(300.0),
+            torch.tensor(1.0e5),
+            phase="solid",
+        )
+    with pytest.raises(ValueError, match="final component axis"):
+        corresponding_states_viscosity(
+            torch.tensor(300.0),
+            torch.tensor(1.0e5),
+            torch.tensor(1.0),
+            component_set(("methane",)),
+        )
+    with pytest.raises(ValueError, match="sizes"):
+        corresponding_states_viscosity(
+            torch.tensor(300.0),
+            torch.tensor(1.0e5),
+            torch.tensor([0.5, 0.5]),
+            component_set(("methane",)),
+        )
+    monkeypatch.setattr(
+        viscosity_module,
+        "methane_bwr_pressure",
+        lambda temperature, density: density.new_tensor(0.0),
+    )
+    with pytest.raises(InvalidStateError, match="no pressure root"):
+        methane_bwr_density(torch.tensor(300.0), torch.tensor(1.0e5))
+
+
+def test_lbc_against_whitson_appendix_b_problem_7_and_autodiff():
+    names = (
+        "methane",
+        "ethane",
+        "propane",
+        "isobutane",
+        "n_butane",
+        "isopentane",
+        "n_pentane",
+        "n_hexane",
+        "n_octane",
+    )
+    composition = torch.tensor(
+        [0.875, 0.083, 0.021, 0.006, 0.008, 0.003, 0.002, 0.001, 0.001],
+        dtype=DTYPE,
+    )
+    conversion = 0.028316846592 / 453.59237
+    critical_volume = (
+        torch.tensor(
+            [1.590, 2.370, 3.250, 4.208, 4.080, 4.899, 4.870, 5.929, 7.882],
+            dtype=DTYPE,
+        )
+        * conversion
+    )
+    density = torch.tensor(0.627 / (1.752 * conversion), dtype=DTYPE)
+    coefficients = torch.tensor(
+        [0.10230, 0.023364, 0.058533, -0.040758, 0.0093324],
+        dtype=DTYPE,
+        requires_grad=True,
+    )
+    viscosity = lbc_viscosity(
+        torch.tensor(620.0 / 1.8, dtype=DTYPE),
+        density,
+        composition,
+        component_set(names, dtype=DTYPE),
+        critical_volume=critical_volume,
+        coefficients=coefficients,
+    )
+    # Whitson Table B-12 reports 0.0166 cP; intermediate values are rounded.
+    assert float((1000.0 * viscosity).detach()) == pytest.approx(0.0166, abs=2.5e-4)
+    gradient = torch.autograd.grad(viscosity, coefficients)[0]
+    assert torch.isfinite(gradient).all()
+
+
+def test_lbc_pseudocomponent_volume_and_validation():
+    conversion = 0.028316846592 / 453.59237
+    volume = lbc_pseudocomponent_critical_volume(
+        torch.tensor(0.114, dtype=DTYPE),
+        torch.tensor(780.0, dtype=DTYPE),
+    )
+    assert float(volume / conversion) == pytest.approx(8.0043138, rel=2.0e-7)
+    with pytest.raises(ValueError, match="finite and positive"):
+        lbc_pseudocomponent_critical_volume(torch.tensor(-1.0), torch.tensor(800.0))
+
+
+def test_lbc_validation_paths():
+    methane = component_set(("methane",))
+    temperature = torch.tensor(300.0)
+    density = torch.tensor(10.0)
+    with pytest.raises(ValueError, match="final component axis"):
+        lbc_viscosity(temperature, density, torch.tensor(1.0), methane)
+    with pytest.raises(ValueError, match="sizes"):
+        lbc_viscosity(temperature, density, torch.tensor([0.5, 0.5]), methane)
+    with pytest.raises(InvalidStateError, match="temperature"):
+        lbc_viscosity(torch.tensor(0.0), density, torch.tensor([1.0]), methane)
+    no_volumes = type(methane)(
+        methane.names,
+        methane.critical_temperature,
+        methane.critical_pressure,
+        methane.acentric_factor,
+        methane.molar_mass,
+    )
+    with pytest.raises(ValueError, match="required"):
+        lbc_viscosity(temperature, density, torch.tensor([1.0]), no_volumes)
+    with pytest.raises(ValueError, match="one value"):
+        lbc_viscosity(
+            torch.tensor(1.0),
+            density,
+            torch.tensor([1.0]),
+            methane,
+            critical_volume=torch.ones(2),
+        )
+    with pytest.raises(ValueError, match="finite and positive"):
+        lbc_viscosity(
+            temperature,
+            density,
+            torch.tensor([1.0]),
+            methane,
+            critical_volume=torch.tensor([float("nan")]),
+        )
+    with pytest.raises(ValueError, match="five-element"):
+        lbc_viscosity(
+            temperature,
+            density,
+            torch.tensor([1.0]),
+            methane,
+            coefficients=torch.ones(4),
+        )
+    with pytest.raises(InvalidStateError, match="non-positive"):
+        lbc_viscosity(
+            torch.tensor(1.0),
+            density,
+            torch.tensor([1.0]),
+            methane,
+            coefficients=torch.zeros(5),
+        )
+
+
+def test_viscosity_regression(num_regression):
+    hexane = component_set(("n_hexane",), dtype=DTYPE)
+    temperature = torch.tensor([350.0, 400.0, 450.0], dtype=DTYPE)
+    pressure = torch.tensor([1.0e6, 1.0e7, 2.0e7], dtype=DTYPE)
+    composition = torch.ones((3, 1), dtype=DTYPE)
+    pr = peng_robinson_1976(hexane)
+    friction = friction_theory_viscosity(
+        temperature,
+        pressure,
+        composition,
+        pr,
+        phase="liquid",
+    )
+    corresponding_states = corresponding_states_viscosity(
+        temperature,
+        pressure,
+        composition,
+        hexane,
+        phase="liquid",
+    )
+    lbc = lbc_viscosity(
+        temperature,
+        torch.tensor([4000.0, 5000.0, 6000.0], dtype=DTYPE),
+        composition,
+        hexane,
+    )
+    lee = lee_gas_viscosity(
+        temperature,
+        torch.tensor([10.0, 100.0, 300.0], dtype=DTYPE),
+        torch.full((3,), hexane.molar_mass[0], dtype=DTYPE),
+    )
+    num_regression.check(
+        {
+            "friction_theory_Pa_s": friction.detach().numpy(),
+            "corresponding_states_Pa_s": corresponding_states.detach().numpy(),
+            "lbc_Pa_s": lbc.detach().numpy(),
+            "lee_gas_Pa_s": lee.detach().numpy(),
+        },
+        basename="transport_viscosity_outputs",
+        default_tolerance={"rtol": 1.0e-5, "atol": 0.0},
+    )
