@@ -1750,13 +1750,91 @@ def test_gerg_batched_vapor_root_accepts_a_unique_dense_co2_rich_phase():
     assert batched[1].reciprocal() > density_scale
 
 
+@pytest.mark.parametrize(
+    "name, alpha, scaled_slope",
+    [
+        ("methane", -1.00000000156428355, -1.00000000113407732),
+        ("n_pentane", -5.05370616508970059, 8.997083350069702),
+        ("water", -0.999700043561681803, -0.986685157744872814),
+        ("n_decane", -12.3746910733686722, 22.1076979570980615),
+    ],
+)
+def test_gerg_pure_ideal_reference(name, alpha, scaled_slope):
+    # Evaluate Eq. (12) of Kunz and Wagner (2012) with the printed
+    # decimals in Tables A1 and A5, at 75 digits. Compare alpha and
+    # -T alpha_T before the near cancellation in ideal h and s.
+    model = gerg2008((name,), dtype=DTYPE)
+    tensor = model.gas_constant.new_tensor
+    t = tensor(298.15, requires_grad=True)
+    rho = tensor(101325.0 / (8.314472 * 298.15))
+    actual = model.alpha_ideal(t, rho, tensor([1.0]))
+    (slope,) = torch.autograd.grad(actual, t)
+    torch.testing.assert_close(
+        torch.stack((actual, -t * slope)),
+        tensor([alpha, scaled_slope]),
+        rtol=2e-13,
+        atol=1e-14,
+    )
+
+
+def test_gerg_reference_in_hydrogen_mixtures():
+    common = ("methane", "nitrogen", "carbon_monoxide", "carbon_dioxide")
+    base = gerg2008(common, dtype=DTYPE)
+    tailored = gerg2008_hydrogen_2021(common, dtype=DTYPE)
+    for name in ("ideal_lead_constant", "ideal_lead_tau", "ideal_gas_scale"):
+        torch.testing.assert_close(getattr(base, name), getattr(tailored, name), rtol=0, atol=0)
+
+
+def test_hydrogen_tailored_gerg_caloric_reference(not_cleared_data: Path):
+    """Check the complete Beckmüller et al. (2021) Table 12 without any fitted shift."""
+    with (not_cleared_data / "beckmuller_2021_h2_gerg_table12.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 16
+    for name in ("methane", "nitrogen", "carbon_monoxide", "carbon_dioxide"):
+        model = gerg2008_hydrogen_2021((name, "hydrogen"), dtype=DTYPE, device="cpu")
+        tensor = model.gas_constant.new_tensor
+        states = [row for row in rows if row["component"] == name]
+        assert len(states) == 4
+        for row in states:
+            state = model.molar_helmholtz_properties(
+                tensor(float(row["temperature_K"])),
+                tensor(float(row["molar_density_mol_m3"])),
+                tensor([0.6, 0.4]),
+            )
+            values = {
+                "pressure_MPa": state.pressure / 1e6,
+                "cp_J_mol_K": state.molar_heat_capacity_cp,
+                "speed_of_sound_m_s": state.speed_of_sound,
+                "enthalpy_J_mol": state.molar_enthalpy,
+                "entropy_J_mol_K": state.molar_entropy,
+                "helmholtz_energy_J_mol": state.molar_helmholtz_energy,
+            }
+            for column, predicted in values.items():
+                # The table uses different numbers of decimal places. Check
+                # each result to one unit in its own last printed place.
+                decimals = len(row[column].partition(".")[2])
+                torch.testing.assert_close(
+                    predicted, tensor(float(row[column])), rtol=0, atol=10.0 ** (-decimals)
+                )
+
+
 def test_complete_ideal_and_caloric_properties():
     gerg = gerg2008(("H2", "CH4"))
     temperature = torch.tensor(300.0, dtype=DTYPE)
     density = torch.tensor(1000.0, dtype=DTYPE)
     composition = torch.tensor([0.4, 0.6], dtype=DTYPE)
+    # Kunz and Wagner (2012), Eqs. (9) and (12), Table A1 at 75 digits.
+    alpha = gerg.alpha_ideal(temperature, density, composition)
     torch.testing.assert_close(
-        gerg.alpha_ideal(temperature, density, composition),
+        alpha,
+        torch.tensor(1.5303595322933637, dtype=DTYPE),
+        rtol=2.0e-14,
+        atol=1.0e-14,
+    )
+    # The old constant terms shift alpha by (R*/R) sum(x_i delta n_i1).
+    old_minus_new = 0.4 * (13.796474934 - 13.796443393) + 0.6 * (19.597538587 - 19.597508817)
+    torch.testing.assert_close(
+        alpha + (8.314510 / 8.314472) * old_minus_new,
         torch.tensor(1.5303900108326565, dtype=DTYPE),
         rtol=2.0e-14,
         atol=1.0e-14,

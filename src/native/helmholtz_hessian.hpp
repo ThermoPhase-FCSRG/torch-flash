@@ -101,22 +101,28 @@ inline Differential operator*(const Differential& a, const Differential& b) {
     return result;
 }
 
-// The two leading entries of v refer to temperature and density or volume.
 // At N = sum n_i, the mole fraction tangent is (v_i - x_i sum v_j) / N.
-struct Direction {
-    const Vector* state;
+// A plain composition cotangent has no temperature or volume slots.
+struct AmountDirection {
     double amount = 0;
     Vector fractions;
 
-    Direction(const Vector* v, const Vector& x, double total) : state(v) {
-        if (v) {
-            amount = std::accumulate(v->begin() + 2, v->end(), 0.);
+    AmountDirection(const double* amounts, const Vector& x, double total) {
+        if (amounts) {
+            amount = std::accumulate(amounts, amounts + x.size(), 0.);
             fractions.resize(x.size());
-            for (size_t i = 0; i < x.size(); ++i) {
-                fractions[i] = ((*v)[2 + i] - x[i] * amount) / total;
-            }
+            for (size_t i = 0; i < x.size(); ++i)
+                fractions[i] = (amounts[i] - x[i] * amount) / total;
         }
     }
+};
+
+// In the mixed graph the first two entries are T and density or volume.
+struct Direction : AmountDirection {
+    const Vector* state;
+
+    Direction(const Vector* v, const Vector& x, double total)
+        : AmountDirection(v && v->size() > 2 ? v->data() + 2 : nullptr, x, total), state(v) {}
 
     double composition_slope(const Vector& gradient, size_t j) const {
         if (state) {
@@ -221,9 +227,118 @@ struct HelmholtzTables {
         return from_fractions(r.value, r.dx, hessian, x, total, direction);
     }
 
+    // Fixed T and fixed second coordinate. The active vector can contain
+    // one or many species. Keep every composition derivative directional.
+    Vector amount_product(const std::string& task, double temperature, double coordinate,
+                          const Vector& x, double total, const Vector& seed,
+                          const ResidualSlopes* saved = nullptr) const {
+        const size_t offset = task == "psir_hessian" ? 0 : 2;
+        Vector result(x.size() + offset);
+        write_amount_product(task, temperature, coordinate, x, total, seed.data() + 2,
+                             result.data() + offset, saved, 1.);
+        return result;
+    }
+
+    // Both buffers have one entry per species. For an ordinary reverse
+    // pass, read the incoming cotangent and write the result in place
+    // without allocating or copying the two inactive state coordinates.
+    void write_amount_product(const std::string& task, double temperature, double coordinate,
+                              const Vector& x, double total, const double* seed, double* result,
+                              const ResidualSlopes* saved, double scale) const {
+        const bool density = task == "psir" || task == "psir_hessian";
+        const bool extensive = density || task == "extensive";
+        const bool pressure = task == "pressure";
+        const bool derivative = pressure || task == "delta";
+        const double volume = density ? 1. : coordinate;
+        const double rho = extensive ? total / volume : (pressure ? 1. / coordinate : coordinate);
+        const size_t count = x.size();
+        const AmountDirection direction(seed, x, total);
+        const double drho = extensive ? direction.amount / volume : 0.;
+        const auto& dx = direction.fractions;
+        const auto change = [&](const Vector& gradient) {
+            return compensated_dot(gradient.begin(), gradient.end(), dx.begin());
+        };
+
+        // Kunz & Wagner (2012), Eqs. (11), (16)-(17). Neumann et al.
+        // (2023), Eqs. (4)-(6). Apply each pair to dx as it is visited.
+        CompositionCurvature dvr(count, &dx), dtr(count, &dx), weights(count, &dx);
+        const Reduction vr(x, rhoc, volume_pair, bv, gv, true, true, &dvr);
+        const Reduction tr(x, tc, tc_pair, bt, gt, false, true, &dtr);
+        const double delta = rho * vr.value, tau = tr.value / temperature;
+        const double ddelta = drho * vr.value + rho * change(vr.dx);
+        const double dtau = change(tr.dx) / temperature;
+
+        // Kunz & Wagner (2012), Eq. (10). Neumann et al. (2023), Eqs. (3)
+        // and (8). W is the explicit gradient of f at fixed delta and tau,
+        // where f is alpha^r or its delta derivative. Only W and the mixed
+        // slopes are needed from the forward pass. Stream the pair terms.
+        WeightSlopes fresh(saved ? 0 : count);
+        Vector explicit_dx(saved ? 0 : count);
+        Jet a;
+        if (saved) {
+            a = saved->jet;
+            residual.pair_curvature(count, delta, tau, derivative, weights);
+        } else {
+            a = derivative
+                    ? residual.evaluate<3>(x, delta, tau, &explicit_dx, true, &fresh, &weights)
+                    : residual.evaluate<2>(x, delta, tau, &explicit_dx, false, &fresh, &weights);
+        }
+        const auto& mixed = saved ? saved->mixed : fresh;
+        const double fd = derivative ? a.dd : a.delta, ft = derivative ? a.dt : a.tau;
+        const double fdd = derivative ? a.ddd : a.dd, fdt = derivative ? a.ddt : a.dt;
+        const double ftt = derivative ? a.dtt : a.tt;
+        const double dfd = fdd * ddelta + fdt * dtau + change(mixed.delta);
+        const double dft = fdt * ddelta + ftt * dtau + change(mixed.tau);
+
+        // g = W + rho f_delta grad(vr) + f_tau grad(Tr)/T.
+        // The weights buffer initially contains (dW/dx) dx at fixed
+        // reduced coordinates. Its last use is the full change of g.
+        auto& dg = weights.entries;
+        for (size_t i = 0; i < count; ++i) {
+            dg[i] += mixed.delta[i] * ddelta + mixed.tau[i] * dtau +
+                     (drho * fd + rho * dfd) * vr.dx[i] + rho * fd * dvr.entries[i] +
+                     (dft * tr.dx[i] + ft * dtr.entries[i]) / temperature;
+        }
+        if (extensive) {
+            // Kunz & Wagner (2012), Table B3. For mu_i/(RT) =
+            // f + delta f_delta + g_i - x.g, the composition part of
+            // df cancels g.dx. Only the change in g remains.
+            const double mean = compensated_dot(dg.begin(), dg.end(), x.begin());
+            const double common = (vr.value * drho + ddelta) * fd + delta * dfd;
+            const double factor = density ? *gas * temperature : 1.;
+            for (size_t i = 0; i < count; ++i)
+                result[i] = scale * (factor * (common + (dg[i] - mean)));
+            return;
+        }
+
+        // For an intensive result differentiate (g - x.g)/N at fixed
+        // molar density. Pressure also differentiates delta f, Eq. (18)
+        // of Kunz & Wagner (2012) and Eq. (11) of Neumann et al. (2023).
+        const Vector& w = saved ? saved->explicit_dx : explicit_dx;
+        const double df = fd * ddelta + ft * dtau + change(w);
+        Vector g(count);
+        for (size_t i = 0; i < count; ++i) {
+            g[i] = w[i] + rho * fd * vr.dx[i] + ft * tr.dx[i] / temperature;
+            if (pressure) {
+                dg[i] = delta * dg[i] + ddelta * g[i] +
+                        rho * (df * vr.dx[i] + a.delta * dvr.entries[i]);
+                g[i] = delta * g[i] + rho * a.delta * vr.dx[i];
+            }
+        }
+        const double mean = compensated_dot(g.begin(), g.end(), x.begin());
+        const double dmean = compensated_dot(dg.begin(), dg.end(), x.begin()) + change(g);
+        const double factor = pressure ? *gas * temperature * rho : 1.;
+        for (size_t i = 0; i < count; ++i)
+            result[i] =
+                scale *
+                (factor * ((dg[i] - dmean) - (g[i] - mean) * (direction.amount / total)) / total);
+    }
+
     Vector curvature(const std::string& task, double temperature, double coordinate,
                      const Vector& x, double total, bool active_amounts,
                      const Vector* vector = nullptr, const ResidualSlopes* saved = nullptr) const {
+        if (vector && task == "psir_hessian")
+            return amount_product(task, temperature, coordinate, x, total, *vector);
         const Direction direction(vector, x, total);
         const bool pressure = task == "pressure" || task == "pressure_hessian";
         const bool density_energy = task == "psir";
@@ -274,13 +389,6 @@ struct HelmholtzTables {
             } else if (task == "psir_hessian") {
                 // V = 1 m³, n_i = rho_i V. Convert the mole block of
                 // A^r/(RT) to derivatives of A^r/V at constant T.
-                if (vector) {
-                    Vector product(count);
-                    for (size_t i = 0; i < count; ++i) {
-                        product[i] = *gas * temperature * result.hessian[i + 2];
-                    }
-                    return product;
-                }
                 Vector block(count * count);
                 for (size_t i = 0; i < count; ++i) {
                     for (size_t j = 0; j < count; ++j) {

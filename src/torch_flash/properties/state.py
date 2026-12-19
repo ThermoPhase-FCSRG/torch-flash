@@ -272,13 +272,12 @@ def log_fugacities_tv(
     if bool((~torch.isfinite(moles)).any() | (moles <= 0.0).any()):
         raise ValueError("moles must be finite and strictly positive")
 
-    residual_mu_rt: Tensor = torch.func.jacrev(
-        lambda current_moles: model.residual_helmholtz_rt(
-            temperature,
-            volume,
-            current_moles,
-        )
-    )(moles)
+    if isinstance(model, MultiparameterEOS):
+        residual_mu_rt = model._reduced_chemical_potentials(temperature, volume, moles)
+    else:
+        residual_mu_rt = torch.func.jacrev(
+            lambda n: model.residual_helmholtz_rt(temperature, volume, n)
+        )(moles)
     ideal_log_fugacity = torch.log(
         moles * _gas_constant(model) * temperature / (volume * STANDARD_PRESSURE)
     )

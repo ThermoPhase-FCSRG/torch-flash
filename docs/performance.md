@@ -29,6 +29,385 @@ potentials. This scalar includes the temperature factor and its
 derivatives in the same node. Two calls to `torch.autograd.grad`
 share saved inputs. Additional derivatives use the tensor equations.
 
+### Differentiable Helmholtz operators
+
+For GERG-2008 and EOS-CG-2021, use the operator that matches the
+coordinates of the problem. With component densities `c` in mol/m³,
+`model.residual_helmholtz_density_hvp(t, c, dc)` returns the change in
+residual chemical potentials along `dc`. With mole amounts `n` and total
+volume `v`, use `model.residual_helmholtz_hvp(t, v, n, dn)`. The second
+form uses `c = n / v` and `dc = dn / v` at fixed volume. If the objective
+also needs the pressure response, a joint call shares the evaluation of
+the residual terms.
+
+```python
+import torch
+import torch_flash as tf
+
+cfg = tf.configure(device="cpu", dtype=torch.float64, num_threads=1)
+model = tf.gerg2008(("methane", "nitrogen"))
+t = cfg.tensor(320.0).requires_grad_()
+c = cfg.tensor([2700.0, 300.0]).requires_grad_()
+state = model.residual_helmholtz_properties(t, c)
+(dp_dt,) = torch.autograd.grad(state.pressure, t, create_graph=True)
+torch.testing.assert_close(dp_dt, state.pressure_temperature_derivative)
+```
+
+The five results are residual energy density, total pressure, residual
+chemical potentials and the two pressure slopes at fixed composition.
+On a linked CPU build, one autograd node serves all five outputs.
+The terminal reverse pass combines the weights of the requested
+fields. For a Hessian-vector product with direction `d` and incoming
+weight `w`, the gradient of `w.T @ H @ d` in temperature and
+concentrations is the mixed directional derivative of the energy
+gradient along `d` and `w`. The gradient in `d` is `H @ w`. Computing these
+contractions takes quadratic pair work and linear temporary storage
+in the number of components, excluding the model tables. A dense Hessian
+requires quadratic output storage. Further differentiation with
+`create_graph=True` uses the tensor equations, as do trainable tables,
+batches, function transforms and CUDA.
+
+### Total molar properties at a prescribed density
+
+When several properties refer to the same homogeneous state, call
+`model.molar_helmholtz_properties` once. Temperature is in K and molar
+density is in mol/m³. A mixture takes relative amounts or mole fractions
+on the last axis. A pure-fluid wrapper takes only temperature and density.
+
+```python
+import torch
+import torch_flash as tf
+
+cfg = tf.configure(device="cpu", dtype=torch.float64, num_threads=1)
+model = tf.gerg2008(("methane", "nitrogen"))
+t = cfg.tensor(320.0).requires_grad_()
+rho = cfg.tensor(3000.0)
+x = cfg.tensor([0.9, 0.1])
+state = model.molar_helmholtz_properties(t, rho, x)
+(dh_dt,) = torch.autograd.grad(state.molar_enthalpy, t, create_graph=True)
+torch.testing.assert_close(
+    dh_dt,
+    state.molar_heat_capacity_cv + state.pressure_temperature_derivative / rho,
+    rtol=2e-12,
+    atol=5e-14,
+)
+```
+
+The slope in this example holds density fixed. The isobaric heat
+capacity `state.molar_heat_capacity_cp` holds pressure fixed. All
+eleven outputs share one evaluation of the ideal and residual terms.
+The reference for energy and entropy comes from the ideal coefficients.
+For an externally specified caloric standard state at fixed pressure,
+use `thermal_properties`. The density-based call does not select a
+phase or reject a negative heat capacity.
+
+On an eligible scalar CPU state, the kernel evaluates the ideal and
+residual terms once. One autograd node replays the tensor equations for
+the requested reverse pass. For batches, CUDA and fitted parameters,
+the tensor implementation differentiates the molar Helmholtz energy
+divided by temperature. It forms the internal energy as
+`T * (a / T + s)`. This preserves the zero derivative with respect to
+the fitted entropy reference. A vectorized reverse pass gives the heat
+capacity at constant volume and the two pressure slopes without forming
+a Jacobian between different batch entries. The model does not retain
+a graph across calls or optimizer steps.
+
+[Study 48](#reproducing-study-48) compares one joint call with nine
+separate calls. The pressure call already returns both slopes. The CPU
+experiment covers 80 prescribed states of GERG-2008 and EOS-CG-2021
+with two to 21 components. It measures a single state, ten states in a
+batch and a scalar evaluation with one weighted reverse pass. Use a
+dedicated method when you need just one field.
+
+On an RTX A5000, for 1280 device-resident rows, the median speedup
+across eight mixtures was 5.03× for the values and 4.65× for the values
+and their weighted gradient. The median reduction in peak additional
+tensor storage was 0.16% and 72.9%, respectively. These ratios compare
+the two call patterns within the same build, with float64 inputs and a
+fresh graph for every gradient. They exclude input transfers, density
+solves and phase equilibrium. The notebook reports first calls, warmed
+times and numerical agreement separately.
+
+### Reference states and teqp timings
+
+[Study 49](#reproducing-study-49) compares eleven scalar properties with
+teqp 0.23.2 at 50 GERG-2008 and 30 EOS-CG-2021 states. The timed teqp
+calculation uses the [same ideal reference](model-scope.md#multiparameter-mixture-equations-of-state)
+as the default bundled tables. It combines six residual and three ideal entries
+from the [scaled derivative API](https://pages.nist.gov/teqp-docs/en/latest/derivs/derivs.html).
+The comparison includes the Python calls, arithmetic and construction
+of the results. No flash or density solve is involved.
+
+In two runs on one logical CPU of a Xeon Silver 4216, the median
+torch-flash to teqp time ratio for the joint call was 1.02 in both
+runs. Each state contributes the ratio of its two warmed median times.
+The table shows the first run. Times are medians in microseconds per call.
+
+| Model | States | torch-flash | teqp | Median ratio | Maximum ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GERG-2008 | 50 | 23.47 | 22.70 | 1.037 | 1.304 |
+| EOS-CG-2021 | 30 | 20.75 | 20.58 | 1.013 | 1.207 |
+
+The maximum warmed ratio across both runs was 1.74 or less when
+torch-flash also built a fresh graph for all three inputs. The teqp
+timer measures values only. Neither timer includes a reverse pass.
+Across all twelve call patterns the largest warmed ratio was 4.54 for
+pressure alone. Twelve of 1920 individual first observations reached
+or exceeded 10. The first observation for a method and state can include
+initialization and may benefit from earlier calls in the same process.
+
+The linked CPU extension passes eligible pressure and residual energy
+inputs and results as tensors, including when gradients are disabled.
+The median speedup for pressure alone over the same code with Python
+scalar conversion was 1.62 and 1.55 in the two comparisons.
+
+All 880 fields agreed with matched teqp to `rtol=2e-12` and
+`atol=5e-14` in SI units. A separate comparison retains unmodified
+reference states. At 298.15 K and 101325 Pa, the ideal contributions
+from [ThermoPack 2.2.3](https://github.com/thermotools/thermopack/blob/1884204a45e2a229bdec6728fc34a0c93e391580/src/gergdatadb.f90#L675-L680)
+follow Table A1. Its [reference option](https://github.com/thermotools/thermopack/blob/1884204a45e2a229bdec6728fc34a0c93e391580/src/eoslibinit.f90#L1306-L1342)
+gave identical values for `DEFAULT` and `IDGAS` in GERG-2008.
+[teqp 0.23.2](https://github.com/usnistgov/teqp/blob/v0.23.2/include/teqp/models/GERG/GERG.hpp#L360-L366)
+sets the two pure ideal quantities to zero.
+[NeqSim 3.16.0](https://github.com/equinor/neqsim/blob/v3.16.0/src/main/java/neqsim/thermo/util/gerg/GERG2008.java#L3173-L3209)
+uses precomputed constants for approximately the same zero.
+For the 50 mixtures the maximum absolute differences between NeqSim
+and stock teqp were 0.000036 J/mol for enthalpy and
+0.000000037 J/(mol K) for entropy. Neither quantity met the above
+tolerances in any of the 50 states. Pressure met them at all 50.
+
+We also compared the [two GERG databases](parameters.md#gerg-2008-reference-states)
+directly. All 550 ISO values agreed with the unmodified teqp model at the
+same tolerances. The median warmed ISO to Table A1 time ratios for all
+eleven properties were 1.0000 and 0.9991 in two runs. With a fresh graph
+they were 1.0012 and 1.0001. Across the four comparisons the 10th and
+90th percentiles lay between 0.958 and 1.049. The timings exclude model
+construction and backward passes. Each call uses the same code for both
+references.
+
+### Gradients and Hessian-vector products with torch.autograd.grad
+
+Study 47 in `47_generic_helmholtz_autograd.ipynb` measures fresh graphs
+at the same 80 homogeneous states as study 46. It uses the default
+scalar seed. The density gradient differentiates the residual Helmholtz
+energy per unit volume with respect to component concentrations. The
+other two calls differentiate `rt * model.residual_helmholtz_rt(t, v, n)`
+with respect to mole amounts at fixed temperature and volume. The
+multiplier stays outside the model. Both gradients give the same
+residual chemical potentials. At 1 m³ the directions in concentration
+and amount coordinates also coincide numerically.
+
+For independent states of one mixture, put the components on the
+last axis and sum the energies before calling autograd. This example
+uses the model and configuration above.
+
+```python
+t = cfg.tensor([300.0, 320.0])
+v = cfg.tensor(1.0)
+n = cfg.tensor([[900.0, 100.0], [2700.0, 300.0]]).requires_grad_()
+direction = cfg.tensor([[1.0, -2.0], [0.2, 0.1]])
+rt = model.gas_constant * t
+energy = rt * model.residual_helmholtz_rt(t, v, n)
+(mu,) = torch.autograd.grad(energy.sum(), n, create_graph=True)
+(product,) = torch.autograd.grad(mu, n, direction)
+```
+
+Each row has its own variables. The gradient of the sum therefore
+contains all the individual gradients in J/mol. The products give
+the change in these potentials in J/mol per step for amount directions
+in mol per step. A shared amount vector broadcast over temperatures
+instead gives the sum of the responses.
+
+The linked CPU extension selects the batch implementation automatically
+for float64 inputs with fixed tables, temperature and volume. It retains
+the slopes for each row and contracts the pair contributions with the
+incoming direction. For B states and C components, pair work grows
+as O(B C²) for dense interactions. The saved slopes and product require
+O(B C) storage in addition to the model tables. This bound applies to
+the native product. Requesting a graph of the product reconstructs
+the tensor equations for further differentiation. The tensor path also
+handles fitted tables, active temperatures or volumes, transforms of
+the inputs and CUDA.
+
+The table gives warmed ratios of torch-flash to teqp 0.23.2 time
+on one CPU thread. For each state we took the median of the two
+within-process ratios, then the median across states. The counts
+use factors of three for either gradient and ten for the product.
+
+| Calculation | Default ratio | States within target | Explicit unit weights | States within target |
+| --- | ---: | ---: | ---: | ---: |
+| Density gradient | 5.87 | 20/80 | 5.51 | 30/80 |
+| Amount gradient with external RT | 7.62 | 20/80 | 7.29 | 20/80 |
+| HVP with external RT | 4.10 | 70/80 | 4.00 | 78/80 |
+
+In the ten methane–nitrogen cases the default HVP took 107.8 µs
+and the teqp product took 10.5 µs. All ten missed the scalar target.
+The time ratio for the slowest case relative to teqp was 10.93.
+With a unit seed prepared before timing, that maximum fell to 10.25.
+For those ten states the gradient of the linear objective `rt * n.sum()`
+took 55.3 µs, compared with 68.6 µs for the amount gradient and
+4.68 µs for the teqp reference. This control puts the cost of
+autograd in context. The timing depends on the graph and the PyTorch
+build.
+
+For eight batches of ten independent states the median ratios to
+a Python loop over teqp were 1.63 for the density gradient, 1.74 for
+the amount gradient and 0.95 for the product. For identical batches,
+the median speedups over the study 46 build were 20.43, 18.40 and
+32.21, respectively. Scalar speedups ranged from 1.00 to 1.02 across
+the three task medians. All eight batches were
+within the same time factors after aggregating both processes. One
+process exceeded a factor of three for both gradients in the smallest
+GERG mixture. With `weights = torch.ones_like(t)`, passing the vector
+to `torch.autograd.grad(energy, n, weights, create_graph=True)` directly
+avoids the sum and its reverse pass. The corresponding median ratios
+were 1.45, 1.60 and 0.77. These throughput measurements apply to
+known groups of states. A sequential solver that must choose each
+state from the preceding result pays the scalar latency.
+
+The maximum absolute differences from teqp were 1.46 × 10⁻¹¹ J/mol
+for the gradients and 1.49 × 10⁻¹⁴ J/mol per step for the products.
+The driver checks each entry with `rtol=2e-12` and `atol=5e-14`.
+The teqp product forms the full Hessian and multiplies it by the
+direction. These measurements exclude phase equilibrium and fitting.
+
+Repeated composition derivatives can cancel large terms in the
+reducing functions. For normalized mole fractions the tensor equations
+use the identity
+`sum_i x_i² q_i = sum_i x_i q_i - sum_{i<j} x_i x_j (q_i + q_j)`,
+where each pure value is a critical temperature or critical molar
+volume. The correction combines with the pair coefficient in
+[Kunz and Wagner (2012), Eqs. 16–17](https://doi.org/10.1021/je300655b)
+and [Neumann et al. (2023), Eqs. 5–6](https://doi.org/10.1007/s10765-023-03263-6).
+The regression checks 120 third- and fourth-order entries against
+mixed finite differences of the original expressions. Refining the
+arithmetic from 115 to 150 decimal digits and reducing the relative
+step from 10⁻¹⁴ to 10⁻²¹ gave identical results rounded to float64.
+Both calculations use the model tables, so this checks differentiation
+and leaves the transcription of the parameters outside its scope.
+
+### Timings of the differentiable property operators
+
+Study 46 in `46_helmholtz_operators.ipynb` compares one-thread CPU
+calls against teqp 0.23.2. The table gives warmed medians for ten
+methane–nitrogen states in µs. Each ratio is computed within a state
+and process, then aggregated over two processes and ten states. The
+last column counts states meeting the target across all 80 states
+in eight mixture groups. A tracked result retains a graph for further
+derivatives. The teqp call returns values and forms the full Hessian
+before multiplying by the direction.
+
+| Calculation | torch-flash | teqp | Ratio | Target | Met out of 80 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Concentration HVP, fixed inputs | 13.69 | 11.41 | 1.18 | ≤2 | 80 |
+| Concentration HVP, tracked | 15.81 | 11.67 | 1.34 | ≤3 | 80 |
+| Concentration Hessian, tracked | 17.71 | 8.86 | 2.01 | ≤3 | 80 |
+| Residual chemical potentials, tracked | 13.28 | 5.29 | 2.52 | ≤3 | 80 |
+| Pressure and both slopes, tracked | 15.89 | 9.90 | 1.54 | ≤3 | 80 |
+| Reduced residual energy and both slopes, tracked | 15.23 | 7.31 | 2.11 | ≤3 | 80 |
+| Five fields, tracked | 19.34 | 15.27 | 1.27 | ≤3 | 80 |
+| Potentials via one generic reverse pass | 59.33 | 5.72 | 10.99 | ≤3 | 20 |
+| HVP via two reverse passes with external RT | 123.01 | 12.44 | 9.82 | ≤10 | 76 |
+
+The joint call for fixed inputs took less time than three separate
+calls at all 80 states. The median speedup was 2.72, with a range
+of 2.33–3.09. The ratios for the HVP with external RT
+ranged from 9.40 to 10.93 for methane and nitrogen. Six of the ten
+states met the target. These timings include the outer multiplication
+and both calls to `torch.autograd.grad`.
+
+The maximum absolute difference from teqp for the concentration HVP
+was 1.49 × 10⁻¹⁴ J/mol per step. The checks used `rtol=2e-12` and
+`atol=5e-14` for each value. In a separate comparison at eight states,
+computing a fresh HVP and its reverse pass took a median of 114 µs
+with the linked operators and 91.7 ms using automatic differentiation
+of the PyTorch equations. This comparison includes contractions of
+third derivatives. The timings describe homogeneous states and do
+not include a density root, phase split or parameter fit.
+
+### Multiplying the reduced energy by RT
+
+Study 45 in `45_external_rt_autograd.ipynb` measures
+`rt * model.residual_helmholtz_rt(t, volume, n)` with the default
+unit gradient. Each call includes the outer multiplication, construction
+of the gradient graph and two calls to `torch.autograd.grad`. At fixed
+temperature and unit volume this gives the same directional change in
+residual chemical potentials as the teqp 0.23.2 residual Helmholtz
+Hessian followed by a matrix-vector product.
+
+With fixed temperature and volume, the linked CPU kernel reads a
+contiguous direction and writes the product into the result tensor.
+The outer multiplication stays in the graph, so differentiating with
+respect to temperature includes the derivative of the factor itself.
+The implementation uses the same contraction for any component count.
+
+Each time and ratio below is a median across ten methane-nitrogen
+states. We computed the ratios within each state using seven paired
+blocks of 20 calls per library. The last column covers all 80 GERG-2008
+and EOS-CG-2021 states. The two builds ran on one CPU thread.
+
+| Revision and run | torch-flash (µs) | teqp (µs) | Ratio | Below 10 out of 10 | Below 10 out of 80 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous 1 | 116.3 | 10.33 | 11.38 | 0 | 68 |
+| Current 1 | 108.7 | 10.49 | 10.35 | 1 | 71 |
+| Current 2 | 110.8 | 10.42 | 10.40 | 1 | 70 |
+| Previous 2 | 114.7 | 10.01 | 11.59 | 0 | 68 |
+
+Two additional runs per revision used 15 blocks of 60 calls on the
+ten methane-nitrogen states. Taking each state's median over all four
+runs per revision, the median ratio across states fell from 11.61 to
+10.48. All ten ratios remained above ten. Supplying a unit gradient
+explicitly gave a median of 10.07. The energy density API with its
+default gradient gave 8.60. The largest absolute error in the default
+external calculation across all 80 states was 1.38 × 10⁻¹⁴ J/mol per
+step at `rtol=2e-12` and `atol=5e-14`.
+
+### Composition derivatives at fixed state coordinates
+
+Study 44 in `44_composition_autograd.ipynb` repeats the comparison for
+GERG-2008 and EOS-CG-2021 with the default scalar seed. When only the
+amounts or concentrations require gradients, a single edge carries the
+composition vector. The kernel differentiates the normalization by
+total amount and contracts each species pair with the direction.
+This applies to residual energy density, reduced extensive energy,
+reduced molar residual energy, its reduced-density derivative and
+pressure. Activating temperature or the other state coordinate retains
+the mixed derivatives.
+
+For each run, the time columns give medians in µs across the ten
+methane-nitrogen states. The ratio column gives the median of the
+ten state ratios to teqp, each based on seven warm blocks of 20 calls.
+The last column counts all 80 states. Both builds use the linked
+extension on a single CPU thread.
+
+| Revision and run | torch-flash (µs) | teqp (µs) | Ratio | Below 10 out of 10 | Below 10 out of 80 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous 1 | 105.1 | 10.32 | 10.20 | 2 | 72 |
+| Previous 2 | 108.9 | 10.43 | 10.41 | 0 | 70 |
+| Current 1 | 96.2 | 10.29 | 9.34 | 9 | 79 |
+| Current 2 | 99.7 | 10.49 | 9.46 | 10 | 80 |
+
+The exception in the first run was the state with methane mole
+fraction 0.65, temperature 320 K and density 3000 mol/m³. Its ratios
+were 10.01 and 9.40. Two more processes per revision measured only
+these ten states with 15 blocks of 60 calls. Over all four processes
+per revision, the ten state medians ranged from 10.09 to 10.59 before
+and from 9.23 to 9.70 after the change. Two of the 40 current
+measurements exceeded ten, with a maximum of 10.022.
+
+For methane and nitrogen, multiplying the reduced energy by `RT`
+outside the scalar node gave median ratios of 11.35 and 11.34 in the
+full runs. The direct product took 17.8 and 18.9 µs. This last timing
+excludes construction of a gradient graph and both reverse passes.
+
+The direct kernel requested 1,680 bytes of live heap storage at its
+peak for 21 components, compared with 34,944 bytes for the dense Hessian.
+These figures exclude the fixed tables, PyTorch graph and allocator
+overhead. Higher derivatives evaluated with tensor equations can still
+require quadratic storage.
+
+### Earlier measurements with automatic selection
+
 Study 43 in `43_automatic_defaults.ipynb` repeats the 80-state product
 comparison from study 42. The table counts states with a ratio below
 10 to teqp 0.23.2. Times are medians of the 20 state medians for the
@@ -1537,3 +1916,331 @@ The notebook reads the twelve files in
 run without overwriting those files, set `data` in the first code cell
 to the output directory. Each saved CPU product is checked with the
 study 42 tolerances of `rtol=2e-12` and `atol=5e-14`.
+
+## Reproducing study 44
+
+The two revisions use the same compiler, PyTorch version and processor.
+Build the previous checkout from study 43 with
+`pixi run --locked -e benchmarks build-native`. Set `PRIOR_SRC` to its absolute
+`src` path. In the current checkout, run the following on Linux.
+Substitute a free logical CPU for 4 when necessary. The affinity and
+thread limits keep the comparison on one CPU. The library chooses its
+derivative path automatically.
+
+```bash
+set -eu
+: "${PRIOR_SRC:?Set PRIOR_SRC to the study 43 src directory}"
+pixi run --locked -e benchmarks build-native
+work=$(mktemp -d)
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
+run_composition_study() {
+  taskset -c 4 "$PWD/.pixi/envs/benchmarks/bin/python" "$@"
+}
+for tag in before after after_repeat before_repeat \
+           before_focus after_focus after_focus2 before_focus2; do
+  case "$tag" in
+    before*) export PYTHONPATH="$PRIOR_SRC" ;;
+    after*) export PYTHONPATH="$PWD/src" ;;
+  esac
+  run_composition_study -c 'import sys, torch, torch_flash as tf
+from torch_flash.eos import _helmholtz_cpu as h
+print(tf.__file__, h.Kernel)
+assert hasattr(h.Kernel, "tracked") and h.Kernel.supports_density_energy
+assert hasattr(h.Kernel, "cached_scalar") == sys.argv[1].startswith("after")' "$tag"
+  set -- --direct --density
+  case "$tag" in
+    *_focus*) set -- "$@" --binary-gerg --repeats 15 --paired-calls 60 ;;
+  esac
+  run_composition_study scripts/benchmark_helmholtz_hvp.py "$@" > "$work/$tag.json"
+done
+export PYTHONPATH="$PWD/src"
+run_composition_study scripts/verify_helmholtz_workspace.py > "$work/workspace.csv"
+echo "$work"
+```
+
+Study 44 reads the eight JSON files and one CSV file in
+`notebooks/performance/results/binary_autograd/`. To recompute the tables
+and figures for a new run, set `data` in the first code cell to the new
+output directory. The notebook rechecks saved products against teqp and
+mixed pressure derivatives against tensor differentiation with
+`rtol=2e-12` and `atol=5e-14`. The allocation check uses the study 42
+reference vectors. It compiles a separate, unoptimized C++17 executable
+to avoid compiler elimination of allocations.
+
+## Reproducing study 45
+
+The two revisions use the same compiler, PyTorch version and processor.
+Build the previous checkout from study 44 with
+`pixi run --locked -e benchmarks build-native`. Set `PRIOR_SRC` to its absolute
+`src` path. In the current checkout, run the following on Linux.
+Substitute a free logical CPU for 4 when necessary. The affinity and
+thread limits keep the comparison on one CPU. The library chooses its
+derivative path automatically.
+
+```bash
+set -eu
+: "${PRIOR_SRC:?Set PRIOR_SRC to the study 44 src directory}"
+pixi run --locked -e benchmarks build-native
+work=$(mktemp -d)
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
+run_external_rt_study() {
+  taskset -c 4 "$PWD/.pixi/envs/benchmarks/bin/python" "$@"
+}
+for tag in before after after_repeat before_repeat \
+           before_focus after_focus after_focus2 before_focus2; do
+  case "$tag" in
+    before*) export PYTHONPATH="$PRIOR_SRC" ;;
+    after*) export PYTHONPATH="$PWD/src" ;;
+  esac
+  run_external_rt_study -c 'import os, torch, torch_flash as tf
+from pathlib import Path
+from torch_flash.eos import _helmholtz_cpu as h
+print(tf.__file__, h.Kernel)
+assert Path(tf.__file__).resolve().is_relative_to(Path(os.environ["PYTHONPATH"]).resolve())
+assert hasattr(h.Kernel, "tracked") and h.Kernel.supports_density_energy
+assert hasattr(h.Kernel, "cached_scalar")'
+  set -- --direct --density --external-rt
+  case "$tag" in
+    *_focus*) set -- "$@" --binary-gerg --repeats 15 --paired-calls 60 ;;
+  esac
+  run_external_rt_study scripts/benchmark_helmholtz_hvp.py "$@" > "$work/$tag.json"
+done
+echo "$work"
+```
+
+Study 45 reads eight JSON files from
+`notebooks/performance/results/external_rt/`. To analyze a fresh run,
+set `data` in the first code cell to the output directory. The notebook
+checks the saved vectors and mixed pressure products, verifies the
+state coordinates and recomputes the medians from the timing samples.
+
+## Reproducing study 46
+
+Use the same compiler and PyTorch environment for both checkouts.
+Build the study 45 checkout with
+`pixi run --locked -e benchmarks build-native` and set `PRIOR_SRC` to
+its absolute `src` path. In the current checkout, choose an available
+logical CPU in place of 4 if needed. The following commands use Linux
+CPU affinity and run the same driver for both builds.
+
+```bash
+set -eu
+: "${PRIOR_SRC:?Set PRIOR_SRC to the study 45 src directory}"
+pixi run --locked -e benchmarks build-native
+work=$(mktemp -d)
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
+run_operator_study() {
+  taskset -c 4 "$PWD/.pixi/envs/benchmarks/bin/python" "$@"
+}
+for tag in before after after_repeat before_repeat; do
+  case "$tag" in
+    before*) export PYTHONPATH="$PRIOR_SRC" ;;
+    after*) export PYTHONPATH="$PWD/src" ;;
+  esac
+  run_operator_study -c 'import os, sys, torch, torch_flash as tf
+from pathlib import Path
+from torch_flash.eos import _helmholtz_cpu as h
+assert Path(tf.__file__).resolve().is_relative_to(Path(os.environ["PYTHONPATH"]).resolve())
+assert hasattr(h.Kernel, "cached_scalar")
+assert hasattr(h.Kernel, "operators") == sys.argv[1].startswith("after")' "$tag"
+  run_operator_study scripts/benchmark_helmholtz_operators.py \
+    --repeats 5 --paired-calls 5 > "$work/$tag.json"
+done
+echo "$work"
+```
+
+The notebook reads the four JSON files in
+`notebooks/performance/results/helmholtz_operators/`. Set `data` to
+the output directory to analyze a fresh campaign. Each process records
+the first call per stage, warms up once and times five paired blocks
+of five calls per library in alternating order. For a short driver
+check, use `--binary-gerg --repeats 1 --paired-calls 1`. The notebook
+requires the full grid.
+
+## Reproducing study 47
+
+Use two source trees with the same compiler, PyTorch build and
+benchmark environment. Build each with
+`pixi run --locked -e benchmarks build-native`. Set `PRIOR_SRC` to
+the absolute path of the study 46 `src` directory. From the current
+checkout, run the following on Linux, choosing a logical CPU available
+on your machine.
+
+```bash
+set -eu
+: "${PRIOR_SRC:?Set PRIOR_SRC to the study 46 src directory}"
+work=$(mktemp -d)
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
+run_gradient_study() {
+  taskset -c 4 "$PWD/.pixi/envs/benchmarks/bin/python" "$@"
+}
+for tag in before after seed seed_repeat after_repeat before_repeat; do
+  set --
+  case "$tag" in
+    before*) export PYTHONPATH="$PRIOR_SRC" ;;
+    after*) export PYTHONPATH="$PWD/src" ;;
+    seed*) export PYTHONPATH="$PWD/src"; set -- --unit-seed ;;
+  esac
+  run_gradient_study -c 'import os, sys, torch, torch_flash as tf
+from pathlib import Path
+from torch_flash.eos import _helmholtz_cpu as h
+assert Path(tf.__file__).resolve().is_relative_to(Path(os.environ["PYTHONPATH"]).resolve())
+assert hasattr(h.Kernel, "operators")
+assert hasattr(h.Kernel, "batch_energy") != sys.argv[1].startswith("before")' "$tag"
+  run_gradient_study scripts/benchmark_helmholtz_generic.py "$@" > "$work/$tag.json"
+done
+echo "$work"
+```
+
+Set `data` in the notebook to the output directory to analyze the six
+files. The distributed results are under
+`notebooks/performance/results/helmholtz_generic/`. Each process times
+the first call at each state, runs one warmup and alternates the library
+order across paired blocks. The driver uses seven blocks of 25 scalar
+calls and five blocks of three batches. A short check uses
+`--binary-gerg --repeats 1 --paired-calls 1 --batch-repeats 1 --batch-calls 1`.
+The notebook checks the full protocol before computing the summaries.
+
+To check all 80 states through fourth order, run
+`pixi run --locked -e benchmarks python scripts/verify_helmholtz_generic_reference.py --check-grid`.
+This compares repeated reverse passes for both energy objectives with
+forward derivatives of the gradient from the tensor equations. It uses
+the recorded states and directions, without timing the checks.
+
+To regenerate the independent high-precision derivative reference, run
+`pixi run --locked -e default python scripts/verify_helmholtz_generic_reference.py`.
+In a CUDA environment run `python scripts/verify_helmholtz_hvp_devices.py`
+in a fresh process. The verifier checks a GERG-2008 state and an
+EOS-CG-2021 state through fourth order. It runs the CUDA reverse passes
+on the calling thread so that Python-owned tensors are released before
+interpreter shutdown. Kernels still execute on the GPU. The context
+restores the previous autograd setting on exit.
+
+## Reproducing study 48
+
+Study 48 compares the cost of requesting eleven fields together and
+separately at the 80 states of study 47. To reproduce the timings, build
+the linked CPU kernels in both source trees against the same PyTorch
+installation as in [study 47](#reproducing-study-47). Use the same
+Table A1 constants in both builds, including when regenerating the
+CUDA results. On Linux, select
+an available logical CPU and run the driver from the current checkout.
+
+```bash
+set -eu
+: "${PRIOR_SRC:?Set PRIOR_SRC to the study 47 src directory}"
+work=$(mktemp -d)
+cp -R "$PRIOR_SRC" "$work/previous"
+PRIOR_SRC="$work/previous"
+parameters=torch_flash/data/models/multiparameter
+cp "src/$parameters/gerg-2008.yaml" "$PRIOR_SRC/$parameters/"
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
+run_property_study() {
+  taskset -c 12 "$PWD/.pixi/envs/benchmarks/bin/python" "$@"
+}
+for tag in before after after_repeat before_repeat; do
+  case "$tag" in
+    before*) export PYTHONPATH="$PRIOR_SRC" ;;
+    after*) export PYTHONPATH="$PWD/src" ;;
+  esac
+  run_property_study -c 'import os, sys, torch, torch_flash as tf
+from pathlib import Path
+from torch_flash.eos import _helmholtz_cpu as h
+assert Path(tf.__file__).resolve().is_relative_to(Path(os.environ["PYTHONPATH"]).resolve())
+assert hasattr(h.Kernel, "operators")
+assert getattr(h.Kernel, "supports_molar", False) == sys.argv[1].startswith("after")' "$tag"
+  run_property_study scripts/benchmark_molar_helmholtz.py > "$work/$tag.json"
+done
+export PYTHONPATH="$PWD/src"
+cp notebooks/performance/results/molar_helmholtz/{enthalpy_reference,cuda}.json "$work/"
+echo "$work"
+```
+
+Set `data` in `48_molar_helmholtz.py` to the directory printed above
+to analyze the four CPU runs, the GPU run and the enthalpy reference.
+The driver also accepts `--smoke` for a quick check of one mixture.
+The notebook requires the full grid. To regenerate the enthalpy
+reference from the bundled coefficients, run
+`pixi run --locked -e default python scripts/verify_molar_enthalpy.py`.
+The generator evaluates the scalar equations independently of PyTorch
+autograd at 70 and 100 decimal digits. Both calculations use the same
+binary64 coefficients, so they check the derivatives and property
+identities without testing the transcription of those coefficients.
+
+To repeat the GPU measurements in a CUDA-enabled environment, use the
+current checkout and run
+`python scripts/benchmark_molar_helmholtz.py --cuda > "$work/cuda.json"`.
+One batch contains 128 copies of each of ten distinct states, with
+independent tensor entries for each copy. The reverse pass runs on
+the calling thread. CUDA synchronization brackets the timed work.
+The driver checks all copies, then stores one set of results for each
+distinct state. The notebook compares the eleven fields with the CPU
+reference for all 80 states and checks a weighted gradient for each
+mixture against the corresponding CPU gradient.
+
+Run `pixi run --locked -e default python -m pytest tests/test_molar_helmholtz_properties.py tests/test_molar_dispatch.py`
+to check the derivatives and execution paths. For all 80 states,
+the tests differentiate a weighted sum of the fields twice. The
+result includes directional fourth derivatives of the Helmholtz
+energy. The independent calculation uses temperature and molar volume
+as coordinates and holds the component amounts fixed when evaluating
+each property. The final derivative checks include the amounts.
+
+## Reproducing study 49
+
+The paired notebook `49_molar_helmholtz_teqp.ipynb` reads four CPU
+runs against teqp, one reference check and two paired runs of the GERG
+databases. Use the locked benchmarks environment
+with teqp 0.23.2, ThermoPack 2.2.3, NeqSim 3.16.0 and a JDK. The
+verification script compiles a temporary Java caller against the JAR
+in the NeqSim wheel. The ideal density is in mol/m³ in the study and
+mol/L in NeqSim. The script compares scaled ideal derivatives for
+pure gases to avoid near cancellation in enthalpy and entropy.
+
+To repeat the current measurements, build the linked CPU kernels as
+in [study 47](#reproducing-study-47). For the comparison with study 48,
+set `PRIOR_SRC` to that build's source directory. Both builds must
+use the Table A1 parameter document. Make a temporary copy of the
+earlier build, including its compiled extensions, to isolate the
+effect of scalar conversion. On Linux replace 12 with an available
+logical CPU. Run this block inside `pixi shell --locked -e benchmarks`.
+
+```bash
+set -eu
+: "${PRIOR_SRC:?Set PRIOR_SRC to the study 48 src directory}"
+work=$(mktemp -d)
+cp -R "$PRIOR_SRC" "$work/previous"
+parameters=torch_flash/data/models/multiparameter
+cp "src/$parameters/gerg-2008.yaml" "$work/previous/$parameters/"
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
+for tag in before after repeat before_repeat; do
+  case "$tag" in
+    before*) export PYTHONPATH="$work/previous" ;;
+    *) export PYTHONPATH="$PWD/src" ;;
+  esac
+  taskset -c 12 python scripts/benchmark_molar_teqp.py > "$work/$tag.json"
+done
+export PYTHONPATH="$PWD/src"
+python scripts/verify_gerg_ideal_reference.py > "$work/ideal_reference.json"
+for tag in reference_timings reference_repeat; do
+  taskset -c 12 python scripts/benchmark_gerg_reference.py > "$work/$tag.json"
+done
+echo "$work"
+```
+
+Set `data` in the notebook to the printed directory to analyze the new
+runs. For the current build alone use
+`pixi run --locked -e benchmarks python scripts/benchmark_molar_teqp.py`.
+Add `--smoke` for a numerical check of one binary per family. The full
+study checks all inputs and enthalpies against study 48. It times one
+initial call, one warmup and seven blocks of 25 calls, alternating
+library order. Only the last result of each timed block is checked.
+
+The separate database comparison uses the recorded teqp targets from
+`notebooks/performance/results/molar_teqp/after.json`. It alternates the
+two torch-flash models and checks each against its own reference.
+
+For the frozen comparisons and higher derivatives, run
+`pixi run --locked -e default python -m pytest tests/test_gerg_iso.py tests/test_gerg_reference_derivatives.py tests/test_molar_teqp.py tests/test_molar_helmholtz_properties.py tests/test_molar_dispatch.py`.
+The tests use recorded inputs and outputs without loading the three
+external libraries.

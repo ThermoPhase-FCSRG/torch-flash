@@ -193,6 +193,8 @@ def test_density_energy_rejects_invalid_concentrations():
             model.residual_helmholtz_density(t, invalid)
 
 
+# Keep hook registration outside torch.func contexts in xdist workers.
+@pytest.mark.serial
 def test_density_energy_saved_inputs_and_versions():
     model, point = _state()
     t = point[0].clone().requires_grad_()

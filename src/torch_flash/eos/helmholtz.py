@@ -9,7 +9,7 @@ from torch import Tensor, nn
 
 from torch_flash.types import PhaseKind
 
-from .multiparameter import MultiparameterEOS
+from .multiparameter import MolarHelmholtzProperties, MultiparameterEOS
 
 
 @dataclass(frozen=True)
@@ -129,6 +129,39 @@ class PureFluidHelmholtzEOS(nn.Module):
         """Return the homogeneous-state compressibility factor."""
         pressure = self.pressure(temperature, molar_volume)
         return pressure * molar_volume / (self.gas_constant * temperature)
+
+    def molar_helmholtz_properties(
+        self, temperature: Tensor, molar_density: Tensor
+    ) -> MolarHelmholtzProperties:
+        """Evaluate the total molar properties of a prescribed pure-fluid state.
+
+        Parameters
+        ----------
+        temperature, molar_density
+            Positive temperatures in K and molar densities in mol/m³ with
+            broadcast-compatible shapes on the model device.
+
+        Returns
+        -------
+        MolarHelmholtzProperties
+            Energies, entropy, pressure and its slopes, heat capacities and
+            sound speed in SI units with the broadcast state shape.
+
+        Raises
+        ------
+        ValueError
+            If an eager input is nonfinite or nonpositive.
+        RuntimeError
+            If the kernel has no ideal Helmholtz coefficients.
+
+        Notes
+        -----
+        Uses the fluid's ideal and residual coefficients with the homogeneous
+        identities of Kunz and Wagner (2012), J. Chem. Eng. Data 57, Tables
+        B1-B2, doi:10.1021/je300655b. No phase selection is performed.
+        Response functions may be singular at the mechanical stability limit.
+        """
+        return self.kernel.molar_helmholtz_properties(temperature, molar_density, self._composition)
 
     def molar_helmholtz_energy(
         self,

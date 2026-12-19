@@ -12,6 +12,14 @@ implementation in
 [NIST `teqp` 0.23.2](https://github.com/usnistgov/teqp/tree/v0.23.2).
 The applicable NIST notice is reproduced in `THIRD_PARTY_NOTICES.md`.
 
+`../../data/models/multiparameter/gerg-2008-iso.yaml` uses the same equations
+and coefficients except for the first two ideal-gas integration constants of
+each component. They set the molar enthalpy and entropy of each pure ideal
+gas to zero at 298.15 K and 101325 Pa, as specified in
+[ISO 20765-2:2015](https://www.iso.org/standard/59222.html), Annex B.1,
+after Eq. (B.4). Select this database with
+`gerg2008(names, parameter_set="GERG-2008-ISO")`.
+
 `../../data/models/multiparameter/eos-cg-2021.yaml` contains the complete
 16-component EOS-CG-2021 Helmholtz
 inventory: all pure-fluid ideal and residual equations, all 120 binary

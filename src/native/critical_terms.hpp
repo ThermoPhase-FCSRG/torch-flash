@@ -49,6 +49,11 @@ struct GaoB {
             result.ddd = result.value * density_third_ratio(delta, d, gaussian_d, 2 * eta, 0);
             result.ddt = result.dd * lt;
             result.dtt = result.delta * (lt * lt + ltt);
+            // Third log derivative of tau^t exp(1/(beta*y² + b)).
+            const double lttt = 2 * t / (tau * tau * tau) + 24 * beta * beta * y * inverse *
+                                                                inverse * inverse *
+                                                                (1 - 2 * beta * y * y * inverse);
+            result.ttt = result.value * (lt * lt * lt + 3 * lt * ltt + lttt);
         }
         return result;
     }
@@ -91,7 +96,7 @@ struct NonAnalytic {
                 result.tt = undefined;
             }
             if constexpr (order > 2) {
-                result.dtt = undefined;
+                result.dtt = result.ttt = undefined;
             }
             return result;
         }
@@ -163,6 +168,12 @@ struct NonAnalytic {
             result.ddd = weight * (3 * dd + delta * ddd);
             result.ddt = weight * (2 * dt + delta * ddt);
             result.dtt = weight * (tt + delta * dtt);
+            // Delta_tt = 2, Delta_ttt = 0 for the temperature factor.
+            const double power_ttt =
+                second * distance_t * (6 + (b - 2) * distance_t * distance_t / distance);
+            const double psi_ttt = lt * (lt * lt - 6 * capital_d);
+            result.ttt = weight * delta *
+                         (psi_ttt * power + 3 * (psi_tt * power_t + lt * power_tt) + power_ttt);
         }
         return result;
     }

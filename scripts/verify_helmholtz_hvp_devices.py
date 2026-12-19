@@ -47,7 +47,12 @@ def main():
     for factory, case in ((tf.gerg2008, 32), (tf.eoscg2021, 72)):
         state = states[case]
         cpu = _contractions(factory, state, "cpu")
-        cuda = _contractions(factory, state, "cuda")
+        # A CUDA autograd worker can still be releasing Python-owned tensors
+        # as this short process exits. Run the reverse passes on the caller
+        # so cleanup finishes before interpreter shutdown. Kernels stay on
+        # CUDA and the final CPU copy waits for the computed values.
+        with torch.autograd.set_multithreading_enabled(False):
+            cuda = _contractions(factory, state, "cuda")
         torch.testing.assert_close(cpu, cuda, rtol=5e-12, atol=1e-13)
         rows.append(dict(case=case, model=state["model"], cpu=cpu.tolist(), cuda=cuda.tolist()))
     report = dict(torch=str(torch.__version__), gpu=torch.cuda.get_device_name(), rows=rows)

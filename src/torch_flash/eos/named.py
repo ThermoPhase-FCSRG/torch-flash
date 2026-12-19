@@ -897,14 +897,20 @@ def gerg2008(
     trainable
         Register supported coefficient tensors as trainable parameters.
     parameter_set
-        GERG-2008 parameter source, overridable for an explicitly versioned
-        compatible document.
+        The default uses Kunz and Wagner (2012), Table A1. Select
+        ``"GERG-2008-ISO"`` for zero molar enthalpy and entropy of each pure
+        ideal gas at 298.15 K and 101325 Pa (ISO 20765-2:2015, Annex B.1,
+        after Eq. (B.4)). A compatible versioned document is also accepted.
 
     Returns
     -------
     MultiparameterEOS
-        Native GERG-2008 model. The defining reference is Kunz and Wagner
-        (2012), doi:10.1021/je300655b.
+        Native GERG-2008 model. The default ideal-gas reference uses the
+        integration constants in Kunz and Wagner (2012), Eqs. (9), (12)-(13)
+        and Table A1, doi:10.1021/je300655b. These constants do not impose
+        zero ideal enthalpy and entropy at 298.15 K and 101325 Pa for every
+        pure component. Compare absolute caloric properties only when the
+        same reference is used.
     """
     dtype, device = resolve_tensor_options(dtype, device)
     loaded = load_model_parameters(parameter_set)

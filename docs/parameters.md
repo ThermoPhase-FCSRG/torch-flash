@@ -40,6 +40,7 @@ Published model sets are separate YAML documents under
 | `volume-translation.pedersen-2024` | Rackett-based SRK/PR light-component and ASTM-anchored C7+ translation coefficients |
 | `volume-translation.whitson-2000` | Whitson Tables 4.2-4.3 pure-component and heavy-family shift factors |
 | `multiparameter.gerg-2008` | complete 21-component GERG-2008 inventory |
+| `multiparameter.gerg-2008-iso` | GERG-2008 with the ISO 20765-2:2015 ideal-gas reference |
 | `multiparameter.gerg-2008-hydrogen-2021` | five-component H2-tailored GERG model for CH4, N2, CO, CO2, and normal H2 |
 | `multiparameter.eos-cg-2021` | complete 16-component EOS-CG-2021 inventory |
 | `standard-state.poling-2001` | ideal-gas heat-capacity polynomials |
@@ -815,6 +816,34 @@ deliberately do not inherit from the general component database.
 `multiparameter_eos()` dispatches compatible GERG-family and EOS-CG-family files.
 The stricter `gerg2008()` and `eoscg2021()` wrappers reject a file with a
 different declared model version.
+
+### GERG-2008 reference states
+
+`gerg2008(names)` reads `gerg-2008.yaml` by default.
+`gerg2008(names, parameter_set="GERG-2008-ISO")` reads `gerg-2008-iso.yaml`.
+Each file contains all 21 pure fluids and 210 binary pairs. Both use
+[Kunz and Wagner (2012), Eqs. (9), (12) and (13)](https://doi.org/10.1021/je300655b).
+The default retains Table A1. The second file uses the pure ideal-gas
+reference of [ISO 20765-2:2015](https://www.iso.org/standard/59222.html),
+Annex B.1, after Eq. (B.4). The ISO identifier describes the reference
+convention only.
+
+At \(T_0=298.15\) K and \(p_0=101325\) Pa the latter convention requires
+\(h_i^0=s_i^0=0\) for each pure ideal gas. At \(\rho_0=p_0/(RT_0)\)
+this gives \(\alpha_i^0=\tau_i\partial_{\tau_i}\alpha_i^0=-1\), where
+\(\tau_i=T_{c,i}/T_0\). The generator solves these two linear conditions
+for the constant and linear terms of Eq. (12), using 60 decimal digits
+before rounding to float64. The ratio \(R^*/R=8.314510/8.314472\) scales
+only the temperature terms. To regenerate the ISO database from the
+default file, run
+`pixi run --locked -e benchmarks python scripts/generate_gerg_iso_parameters.py`.
+The two files are independent at runtime.
+
+Save the parameter identifier and the ordered component names alongside a
+trained model. Use both when constructing the model before loading its
+`state_dict`. The checkpoint contains the ideal coefficients, while the
+constructor supplies the reference metadata. Fitting the ideal coefficients
+can change the reference values.
 
 ### Custom GERG-form binary departure terms
 

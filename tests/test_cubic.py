@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -370,10 +371,8 @@ def test_compiled_pressure_and_gradient_reject_invalid_volume(binary_model, two_
     temperature = two_phase_state.temperature
     composition = two_phase_state.composition
     volume = temperature.new_tensor(1e-3)
-    for function in (
-        binary_model.pressure,
-        torch.func.grad_and_value(binary_model.pressure, argnums=(0, 1)),
-    ):
+
+    def check_volumes(function):
         compiled = torch.compile(function, backend="eager", fullgraph=True)
         torch.testing.assert_close(
             compiled(temperature, volume, composition),
@@ -383,6 +382,14 @@ def test_compiled_pressure_and_gradient_reject_invalid_volume(binary_model, two_
         )
         with pytest.raises(RuntimeError, match="covolume"):
             compiled(temperature, volume * 1e-3, composition)
+
+    # A runtime error inside compiled grad_and_value can leave saved tensor
+    # hooks disabled on that thread. Run both volumes on the same disposable
+    # thread so each invalid input exercises the graph warmed by a valid one.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(check_volumes, binary_model.pressure).result()
+        gradient = torch.func.grad_and_value(binary_model.pressure, argnums=(0, 1))
+        worker.submit(check_volumes, gradient).result()
 
 
 @pytest.mark.parametrize("phase", ["liquid", "vapor", "stable"])

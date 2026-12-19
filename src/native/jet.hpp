@@ -5,9 +5,8 @@ namespace helmholtz {
 // unscaled derivatives with respect to reduced density and inverse temperature.
 struct Jet {
     double value = 0, delta = 0, tau = 0, dd = 0, dt = 0, tt = 0;
-    // Pressure and alpha_delta each differentiate alpha once in density.
-    // Their Hessians need these three third derivatives, but never alpha_ttt.
-    double ddd = 0, ddt = 0, dtt = 0;
+    // The contraction of two composition directions also varies tau.
+    double ddd = 0, ddt = 0, dtt = 0, ttt = 0;
 };
 
 // For F = delta^d exp(g), return F'''/F. Differentiate the power separately

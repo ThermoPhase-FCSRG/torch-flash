@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
+#include <string>
+#include <type_traits>
 #include <vector>
 
 namespace helmholtz {
@@ -13,14 +16,38 @@ using Vector = std::vector<double>;
 
 // Most density powers are small integers. Reuse them across all terms
 // at this density, leaving noninteger and large exponents untouched.
-struct DensityPowers {
+struct ReducedPowers {
     std::array<double, 11> powers{};
-    explicit DensityPowers(double delta) {
+    // Regular terms share integer decay powers and often temperatures
+    // on an eighth-power grid. Reuse only exact matches at this state.
+    std::array<double, 11> damping{};
+    std::array<double, 129> thermal{};
+    double tau;
+    ReducedPowers(double delta, double tau) : tau(tau) {
+        damping[0] = thermal[0] = 1;
+        thermal[8] = tau;
         powers[0] = 1;
         powers[1] = delta;
         for (size_t k = 2; k < powers.size(); ++k) {
             powers[k] = powers[k / 2] * powers[k - k / 2];
         }
+    }
+    double temperature(double exponent) {
+        const double slot = 8 * exponent;
+        if (!(slot >= 0 && slot < thermal.size() && slot == std::floor(slot)))
+            return std::pow(tau, exponent);
+        auto& value = thermal[static_cast<size_t>(slot)];
+        if (value == 0)
+            value = std::pow(tau, exponent);
+        return value;
+    }
+    double decay(double exponent, double power) {
+        if (!(exponent >= 0 && exponent < damping.size() && exponent == std::floor(exponent)))
+            return std::exp(-power);
+        auto& value = damping[static_cast<size_t>(exponent)];
+        if (value == 0)
+            value = std::exp(-power);
+        return value;
     }
     double operator()(double power) const {
         if (power >= 0 && power < powers.size() && power == std::floor(power)) {
@@ -40,7 +67,7 @@ struct Regular {
     // Neumann et al. (2023), Eq. (9). Differentiate the log of the
     // density and temperature factors separately. The mixed log slope is zero.
     template <int order>
-    Jet evaluate(size_t row, double delta, double tau, const DensityPowers& powers) const {
+    Jet evaluate(size_t row, double delta, double tau, ReducedPowers& powers) const {
         Jet sum;
         const auto end = (row + 1) * width;
         for (auto k = row * width; k < end; ++k) {
@@ -50,17 +77,20 @@ struct Regular {
             const double u = delta - epsilon[k], v = tau - gamma[k];
             const double power = decay[k] == 0 ? 0 : powers(decay[k]);
             const bool simple = eta[k] == 0 && beta[k] == 0 && linear[k] == 0;
-            const double exponent =
-                simple ? -power
-                       : -power - eta[k] * u * u - beta[k] * v * v - linear[k] * (delta - shift[k]);
-            const double thermal = t[k] == 0 ? 1. : (t[k] == 1 ? tau : std::pow(tau, t[k]));
-            const double term =
-                n[k] * powers(d[k]) * thermal * (exponent == 0 ? 1. : std::exp(exponent));
+            const double factor = simple ? powers.decay(decay[k], power)
+                                         : std::exp(-power - eta[k] * u * u - beta[k] * v * v -
+                                                    linear[k] * (delta - shift[k]));
+            const double term = n[k] * powers(d[k]) * powers.temperature(t[k]) * factor;
             sum.value += term;
             if constexpr (order > 0) {
-                const double damping = -decay[k] * power / delta - 2 * eta[k] * u - linear[k];
-                const double ld = d[k] / delta + damping;
-                const double lt = t[k] / tau - 2 * beta[k] * v;
+                const double density_power_slope = d[k] / delta;
+                const double thermal_power_slope = t[k] / tau;
+                const double decay_slope = decay[k] == 0 ? 0. : -decay[k] * power / delta;
+                const double damping =
+                    simple ? decay_slope : decay_slope - 2 * eta[k] * u - linear[k];
+                const double ld = density_power_slope + damping;
+                const double lt =
+                    simple ? thermal_power_slope : thermal_power_slope - 2 * beta[k] * v;
                 sum.delta += term * ld;
                 sum.tau += term * lt;
                 if constexpr (order > 1) {
@@ -68,9 +98,10 @@ struct Regular {
                     // linear density powers in the dilute limit.
                     const double dd =
                         (d[k] * (d[k] - 1) - decay[k] * (decay[k] - 1) * power) / (delta * delta) +
-                        damping * (2 * d[k] / delta + damping) - 2 * eta[k];
-                    const double tt = t[k] * (t[k] - 1) / (tau * tau) -
-                                      2 * beta[k] * (1 + v * (2 * t[k] / tau - 2 * beta[k] * v));
+                        damping * (2 * density_power_slope + damping) - 2 * eta[k];
+                    const double tt =
+                        t[k] * (t[k] - 1) / (tau * tau) -
+                        2 * beta[k] * (1 + v * (2 * thermal_power_slope - 2 * beta[k] * v));
                     sum.dd += term * dd;
                     sum.dt += term * ld * lt;
                     sum.tt += term * tt;
@@ -84,6 +115,9 @@ struct Regular {
                                                               damping_ddd);
                         sum.ddt += term * dd * lt;
                         sum.dtt += term * ld * tt;
+                        // The same power times Gaussian rule applies along tau.
+                        sum.ttt += term * density_third_ratio(tau, t[k], -2 * beta[k] * v,
+                                                              -2 * beta[k], 0.);
                     }
                 }
             }
@@ -107,6 +141,7 @@ template <int order = 3> inline void add(Jet& dest, double weight, const Jet& a)
         dest.ddd += weight * a.ddd;
         dest.ddt += weight * a.ddt;
         dest.dtt += weight * a.dtt;
+        dest.ttt += weight * a.ttt;
     }
 }
 
@@ -166,14 +201,19 @@ struct CompositionCurvature {
     }
 };
 
-struct Reduction {
-    double value = 0;
-    Vector dx;
+inline double primal(double value) {
+    return value;
+}
+
+// The ordinary and directional kernels use the same reducing equations.
+template <class Scalar> struct ReducingFunction {
+    Scalar value = 0;
+    std::vector<Scalar> dx;
     // Kunz & Wagner (2012), Eqs. (16)-(17). Neumann et al. (2023),
     // Eqs. (5)-(6). Preserve one-sided slopes when exactly one xi is zero.
-    Reduction(const Vector& x, const double* critical, const double* pair, const double* beta,
-              const double* gamma, bool inverse, bool gradients,
-              CompositionCurvature* hessian = nullptr)
+    ReducingFunction(const std::vector<Scalar>& x, const double* critical, const double* pair,
+                     const double* beta, const double* gamma, bool inverse, bool gradients,
+                     CompositionCurvature* hessian = nullptr)
         : dx(gradients ? x.size() : 0) {
         for (size_t i = 0; i < x.size(); ++i) {
             const double pure = inverse ? 1. / critical[i] : critical[i];
@@ -186,38 +226,55 @@ struct Reduction {
             }
             for (size_t j = i + 1; j < x.size(); ++j) {
                 const size_t k = i * x.size() + j;
-                const double xi = x[i], xj = x[j];
-                if (xi + xj == 0) {
+                const double xi = primal(x[i]), xj = primal(x[j]);
+                if (xi + xj == 0)
                     continue;
-                }
                 const double b2 = beta[k] * beta[k], denom = b2 * xi + xj;
                 const double prefactor = 2 * beta[k] * gamma[k] * pair[k];
-                const double scale = prefactor / denom;
-                // Two trace species can make the reciprocal overflow even
-                // though the homogeneous ratio stays finite.
-                const double factor =
-                    std::isfinite(scale) ? scale * (xi + xj) : prefactor * ((xi + xj) / denom);
-                value += xi * xj * factor;
-                if (gradients) {
-                    const double common =
-                        std::isfinite(scale) ? xi * xj * scale : prefactor * (xi / denom) * xj;
-                    dx[i] += xj * factor + common * (1 - b2 * (xi + xj) / denom);
-                    dx[j] += xi * factor + common * (1 - (xi + xj) / denom);
+                // Use bounded ratios. The reciprocal of denom can overflow
+                // for trace species with finite reducing properties.
+                const double ratio = (xi + xj) / denom, factor = prefactor * ratio;
+                const double contribution = xi * xj * factor;
+                if constexpr (std::is_same_v<Scalar, double>) {
+                    value += contribution;
+                    if (!gradients && !hessian)
+                        continue;
                 }
-                if (hessian) {
-                    // Twice differentiate xi*xj*(xi+xj)/(b²*xi+xj).
-                    // Ratios keep powers of a small denominator out of the result.
-                    const double u = xi / denom, v = xj / denom;
-                    const double change = 2 * prefactor * (1 - b2);
-                    hessian->diagonal(i, change * v * v * v);
-                    hessian->diagonal(j, -change * b2 * u * u * u);
-                    const double mixed = factor + 0.5 * change * u * v * (b2 * u - v);
-                    hessian->pair(i, j, mixed);
+                const double u = xi / denom, v = xj / denom;
+                const double common = prefactor * u * xj;
+                const double di = xj * factor + common * (1 - b2 * ratio);
+                const double dj = xi * factor + common * (1 - ratio);
+                if constexpr (std::is_same_v<Scalar, double>) {
+                    if (gradients) {
+                        dx[i] += di;
+                        dx[j] += dj;
+                    }
+                    if (!hessian)
+                        continue;
+                }
+                // Twice differentiate xi*xj*(xi+xj)/(b²*xi+xj).
+                const double change = 2 * prefactor * (1 - b2);
+                const double ii = change * v * v * v, jj = -change * b2 * u * u * u;
+                const double ij = factor + 0.5 * change * u * v * (b2 * u - v);
+                if constexpr (std::is_same_v<Scalar, double>) {
+                    hessian->diagonal(i, ii);
+                    hessian->diagonal(j, jj);
+                    hessian->pair(i, j, ij);
+                } else {
+                    // The two-direction evaluation always requests the gradient.
+                    value += compose(x[i], x[j], contribution, di, dj, ii, ij, jj);
+                    const double third = pair_contraction(x[i], x[j], u, v, change, b2, denom);
+                    dx[i] += Scalar(di, ii * x[i].u + ij * x[j].u, ii * x[i].v + ij * x[j].v,
+                                    ii * x[i].uv + ij * x[j].uv - v * third);
+                    dx[j] += Scalar(dj, ij * x[i].u + jj * x[j].u, ij * x[i].v + jj * x[j].v,
+                                    ij * x[i].uv + jj * x[j].uv + u * third);
                 }
             }
         }
     }
 };
+
+using Reduction = ReducingFunction<double>;
 
 struct WeightSlopes {
     Vector delta, tau;
@@ -227,6 +284,7 @@ struct WeightSlopes {
 // Compact state for repeated products. Only the linear-in-species
 // derivatives survive the forward pass. Pair terms are streamed later.
 struct ResidualSlopes {
+    std::string task;
     Jet jet;
     double total, temperature, coordinate;
     Vector fractions, explicit_dx;
@@ -241,6 +299,14 @@ struct Residual {
     const double* scale;
 
     template <int order>
+    Jet component(size_t i, double delta, double tau, ReducedPowers& powers) const {
+        Jet a = pure.evaluate<order>(i, delta, tau, powers);
+        critical.add_terms<order>(a, i, delta, tau);
+        gao.add_terms<order>(a, i, delta, tau);
+        return a;
+    }
+
+    template <int order>
     Jet evaluate(const Vector& x, double delta, double tau, Vector* dx = nullptr,
                  bool density_derivative = false, WeightSlopes* mixed = nullptr,
                  CompositionCurvature* second = nullptr) const {
@@ -248,11 +314,9 @@ struct Residual {
         // Eqs. (3) and (8). dx here holds only the explicit derivatives
         // of the mixture weights at fixed delta and tau.
         Jet sum;
-        const DensityPowers powers(delta);
+        ReducedPowers powers(delta, tau);
         for (size_t i = 0; i < x.size(); ++i) {
-            Jet a = pure.evaluate<order>(i, delta, tau, powers);
-            critical.add_terms<order>(a, i, delta, tau);
-            gao.add_terms<order>(a, i, delta, tau);
+            const Jet a = component<order>(i, delta, tau, powers);
             add<order>(sum, x[i], a);
             if (dx) {
                 (*dx)[i] = density_derivative ? a.delta : a.value;
@@ -293,7 +357,7 @@ struct Residual {
     // are linear and do not contribute. Kunz & Wagner (2012), Eq. (10).
     void pair_curvature(size_t count, double delta, double tau, bool derivative,
                         CompositionCurvature& second) const {
-        const DensityPowers powers(delta);
+        ReducedPowers powers(delta, tau);
         for (size_t i = 0; i < count; ++i) {
             for (size_t j = i + 1; j < count; ++j) {
                 const size_t k = i * count + j;
@@ -308,6 +372,15 @@ struct Residual {
     }
 };
 
+// Inverse temperature derivatives scaled by tau and tau². For each
+// component tau_i = Tc_i/T, so these weighted derivatives add directly
+// to those of the residual at the mixture's own reduced temperature.
+struct ThermalTerms {
+    double value = 0, slope = 0, curvature = 0;
+};
+
+enum class IdealRequest { Value, First, Second, CurvatureOnly };
+
 struct Ideal {
     const double *constant, *linear, *logarithm, *tau_log, *scale;
     const double *power_n, *power_t, *planck_n, *planck_theta, *gerg_n, *gerg_theta, *gerg_sign;
@@ -315,22 +388,44 @@ struct Ideal {
 
     // Ideal-gas terms at the pure reduced temperature Tc/T. Kunz &
     // Wagner (2012), Eqs. (12)-(13). Neumann et al. (2023), Eq. (2).
-    // The second logarithmic-coordinate factor below is tau² * alpha_tt.
-    double thermal(size_t i, double tau, bool curvature) const {
-        double result = curvature ? -logarithm[i] + tau_log[i] * tau
-                                  : constant[i] + linear[i] * tau +
-                                        (logarithm[i] + tau_log[i] * tau) * std::log(tau);
+    // Cv and root screening need only curvature, without the logarithms.
+    template <IdealRequest request> ThermalTerms thermal(size_t i, double tau) const {
+        constexpr bool value = request != IdealRequest::CurvatureOnly;
+        constexpr bool first = request == IdealRequest::First || request == IdealRequest::Second;
+        constexpr bool second = request == IdealRequest::Second || !value;
+        ThermalTerms terms;
+        if constexpr (value) {
+            const double log_tau = std::log(tau);
+            terms.value =
+                constant[i] + linear[i] * tau + (logarithm[i] + tau_log[i] * tau) * log_tau;
+            if constexpr (first)
+                terms.slope = linear[i] * tau + logarithm[i] + tau_log[i] * tau * (1 + log_tau);
+        }
+        if constexpr (second)
+            terms.curvature = -logarithm[i] + tau_log[i] * tau;
         for (size_t k = i * powers; k < (i + 1) * powers; ++k) {
             const auto power = power_t[k];
-            result += power_n[k] * std::pow(tau, power) * (curvature ? power * (power - 1) : 1.);
+            const double term = power_n[k] * std::pow(tau, power);
+            if constexpr (value)
+                terms.value += term;
+            if constexpr (first)
+                terms.slope += term * power;
+            if constexpr (second)
+                terms.curvature += term * power * (power - 1);
         }
         for (size_t k = i * plancks; k < (i + 1) * plancks; ++k) {
             if (planck_n[k] == 0) {
                 continue;
             }
             const double u = planck_theta[k] * tau, den = -std::expm1(-u);
-            result +=
-                planck_n[k] * (curvature ? -u * u * std::exp(-u) / (den * den) : std::log(den));
+            if constexpr (value)
+                terms.value += planck_n[k] * std::log(den);
+            const double ratio = u / den;
+            const double decay = std::exp(-u);
+            if constexpr (first)
+                terms.slope += planck_n[k] * ratio * decay;
+            if constexpr (second)
+                terms.curvature -= planck_n[k] * ratio * ratio * decay;
         }
         for (size_t k = i * hyperbolic; k < (i + 1) * hyperbolic; ++k) {
             if (gerg_n[k] == 0) {
@@ -338,13 +433,21 @@ struct Ideal {
             }
             const double u = std::abs(gerg_theta[k] * tau);
             const bool sinh = gerg_sign[k] > 0;
-            const double den = sinh ? -std::expm1(-2 * u) : 1. + std::exp(-2 * u);
+            // Match the tensor implementation's lower bound on the argument.
+            const double safe = std::max(u, std::numeric_limits<double>::min());
+            const double decay = std::exp(-2 * safe);
+            const double den = sinh ? -std::expm1(-2 * safe) : 1. + decay;
+            if constexpr (value)
+                terms.value +=
+                    gerg_n[k] * (sinh ? 1. : -1.) * (safe + std::log(den) - std::log(2.));
+            const double ratio = u < safe ? 0. : u / den;
+            if constexpr (first)
+                terms.slope += gerg_n[k] * ratio * (sinh ? 1. + decay : std::expm1(-2 * u));
             // Both ln(sinh u) and -ln(cosh u) have negative curvature.
-            const double term = curvature ? -4 * u * u * std::exp(-2 * u) / (den * den)
-                                          : (sinh ? 1. : -1.) * (u + std::log(den) - std::log(2.));
-            result += gerg_n[k] * term;
+            if constexpr (second)
+                terms.curvature -= 4 * gerg_n[k] * ratio * ratio * decay;
         }
-        return scale[i] * result;
+        return {scale[i] * terms.value, scale[i] * terms.slope, scale[i] * terms.curvature};
     }
 };
 } // namespace helmholtz

@@ -44,8 +44,10 @@ from .multifluid import (
 )
 from .multiparameter import (
     GaoBTerms,
+    HelmholtzProperties,
     HelmholtzTerms,
     IdealHelmholtzTerms,
+    MolarHelmholtzProperties,
     MultiparameterEOS,
     MultiparameterMetadata,
     NonAnalyticTerms,
@@ -89,9 +91,11 @@ __all__ = [
     "CubicConstants",
     "CubicEOS",
     "GaoBTerms",
+    "HelmholtzProperties",
     "HelmholtzTerms",
     "HydrocarbonFamily",
     "IdealHelmholtzTerms",
+    "MolarHelmholtzProperties",
     "MultiparameterEOS",
     "MultiparameterMetadata",
     "NonAnalyticTerms",

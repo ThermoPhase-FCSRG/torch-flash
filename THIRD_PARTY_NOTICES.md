@@ -37,6 +37,14 @@ parameters and interactions and records timings and equilibrium results.
 with one additional exported symbol. Neither that library nor any
 ThermoPack source code is distributed with `torch-flash`.
 
+Study 49 uses numerical results from ThermoPack 2.2.3 and
+[NeqSim 3.16.0](https://github.com/equinor/neqsim/tree/v3.16.0)
+to verify GERG-2008 reference conventions. NeqSim is distributed under the
+[Apache License 2.0](https://github.com/equinor/neqsim/blob/v3.16.0/LICENSE).
+`scripts/verify_gerg_ideal_reference.py` runs the installed libraries.
+`scripts/GergReferenceProbe.java` is a project-written caller of the
+NeqSim methods. No NeqSim source or bytecode is bundled.
+
 ## Institutional marks
 
 The LNCC and UDESC names and logos are included solely to identify the

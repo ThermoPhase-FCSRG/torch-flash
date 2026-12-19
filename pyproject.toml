@@ -84,6 +84,7 @@ only-include = [
   "src/native/helmholtz.hpp",
   "src/native/helmholtz_autograd.hpp",
   "src/native/helmholtz_hessian.hpp",
+  "src/native/helmholtz_response.hpp",
   "src/native/jet.hpp",
   "src/native/build.py",
   "src/native/README.md",

@@ -5,6 +5,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <string>
+#include <type_traits>
 
 #ifdef TORCH_FLASH_AUTOGRAD
 #include "helmholtz_autograd.hpp"
@@ -12,7 +13,40 @@
 
 namespace py = pybind11;
 namespace helmholtz {
-namespace {
+
+// Keep both extension ABIs on the same numerical code. The portable
+// module returns numbers. LibTorch writes tensors with one shared node
+// for every requested field, in the same order as the public tuple.
+struct PropertyResults {
+#ifdef TORCH_FLASH_AUTOGRAD
+    bool tensors = false;
+    int64_t matrix_size = 0;
+    std::shared_ptr<PropertyPullback> node;
+#endif
+
+    template <class Value> py::object operator()(const Value& value) const {
+#ifdef TORCH_FLASH_AUTOGRAD
+        if (tensors) {
+            Tensor result;
+            if constexpr (std::is_same_v<Value, Vector>)
+                result = vector_result(value, matrix_size);
+            else
+                result = scalar_result(value);
+            if (node)
+                torch::autograd::set_history(result, node);
+            return py::cast(result);
+        }
+#endif
+        return py::cast(value);
+    }
+
+    template <class... Values> py::tuple fields(const Values&... values) const {
+        py::tuple result(sizeof...(values));
+        size_t index = 0;
+        ((result[index++] = (*this)(values)), ...);
+        return result;
+    }
+};
 
 struct Views {
     struct Buffer {
@@ -40,8 +74,11 @@ struct Views {
                 return false;
             }
 #ifdef TORCH_FLASH_AUTOGRAD
-            if (column.native.requires_grad() || column.native._version() != column.version ||
-                column.native.const_data_ptr() != column.view.data()) {
+            // Read the live version counter directly. Dispatching an ATen
+            // operation per coefficient column dominates small mixtures.
+            const auto* impl = column.native.unsafeGetTensorImpl();
+            if (impl->version_counter().current_version() != column.version ||
+                impl->requires_grad() || column.native.const_data_ptr() != column.view.data()) {
 #else
             if (py::getattr(column.tensor, requires_grad).ptr() != Py_False ||
                 PyLong_AsLongLong(py::getattr(column.tensor, counter).ptr()) != column.version) {
@@ -53,7 +90,9 @@ struct Views {
     }
 
     const double* read(const py::dict& source, const std::string& key, size_t rows, size_t& width) {
-        py::str name(key);
+        auto name = py::reinterpret_steal<py::str>(PyUnicode_InternFromString(key.c_str()));
+        if (!name)
+            throw py::error_already_set();
         auto tensor = source[name].cast<py::object>();
         auto column = tensor.attr("numpy")().cast<py::array>();
         if (width == 0) {
@@ -74,9 +113,10 @@ struct Views {
     }
 };
 
-struct Kernel : Views, HelmholtzTables {
+struct Kernel : Views, HelmholtzTables, std::enable_shared_from_this<Kernel> {
     size_t count;
     Ideal ideal;
+    const double* molar_mass;
 
     Kernel(const py::dict& source, size_t components, bool critical_terms, bool gao_terms)
         : count(components) {
@@ -130,6 +170,7 @@ struct Kernel : Views, HelmholtzTables {
                             gao("beta"), gao("gamma"), gao("b"), gaob};
         }
         residual_end = buffers.size();
+        molar_mass = vector("molar_mass");
         ideal = {vector("ideal_lead_constant"),
                  vector("ideal_lead_tau"),
                  vector("ideal_log_tau"),
@@ -147,13 +188,30 @@ struct Kernel : Views, HelmholtzTables {
                  hyperbolic};
     }
 
-    double heat_capacity(double temperature, const Vector& x, double tau, const Jet& a) const {
-        // Neumann et al. (2023), Table 1, first two terms of Eq. (12).
-        double curvature = tau * tau * a.tt;
+    // Kunz & Wagner (2012), Eq. (9). The density and mixing logarithms
+    // are constant in both temperature derivatives at fixed rho and x.
+    template <IdealRequest request>
+    ThermalTerms ideal_mixture(double temperature, double rho, const Vector& x) const {
+        ThermalTerms sum;
         for (size_t i = 0; i < count; ++i) {
-            curvature += x[i] * ideal.thermal(i, tc[i] / temperature, true);
+            if (x[i] == 0)
+                continue;
+            const auto terms = ideal.thermal<request>(i, tc[i] / temperature);
+            if constexpr (request != IdealRequest::CurvatureOnly)
+                sum.value += x[i] * (std::log(rho / rhoc[i]) + terms.value + std::log(x[i]));
+            sum.slope += x[i] * terms.slope;
+            sum.curvature += x[i] * terms.curvature;
         }
-        return -*gas * curvature;
+        return sum;
+    }
+
+    static bool single_energy(const std::string& task) {
+        return task == "helmholtz" || task == "entropy" || task == "internal_energy" ||
+               task == "enthalpy" || task == "gibbs";
+    }
+
+    static bool needs_heat_capacity(const std::string& task) {
+        return task == "cv" || task == "heat" || task == "sound" || task == "molar";
     }
 
     py::object isotherm(double temperature, const Vector& x, const Vector& densities,
@@ -165,6 +223,10 @@ struct Kernel : Views, HelmholtzTables {
         const double tau = Reduction(x, tc, tc_pair, bt, gt, false, false).value / temperature;
         const double vr = Reduction(x, rhoc, volume_pair, bv, gv, true, false).value;
         const double rt = *gas * temperature;
+        // The ideal contribution to Cv depends only on T and x. The
+        // density logarithm has zero curvature, so no trial density is needed.
+        const double ideal_curvature =
+            screen ? ideal_mixture<IdealRequest::CurvatureOnly>(temperature, 1., x).curvature : 0.;
         Vector results;
         results.reserve(densities.size());
         for (double rho : densities) {
@@ -173,7 +235,7 @@ struct Kernel : Views, HelmholtzTables {
             // screen all candidate roots with the same two response tests.
             if (screen) {
                 const auto a = residual.evaluate<2>(x, delta, tau);
-                const double cv = heat_capacity(temperature, x, tau, a);
+                const double cv = -*gas * (tau * tau * a.tt + ideal_curvature);
                 const double slope = rt * (1 + 2 * delta * a.delta + delta * delta * a.dd);
                 results.push_back(std::isfinite(cv) && cv > 0 && std::isfinite(slope) && slope > 0);
             } else {
@@ -192,7 +254,7 @@ struct Kernel : Views, HelmholtzTables {
     // The portable wheel supplies the same local Hessian action to a
     // Python autograd node. Axes follow the state order T, y, amounts.
     Vector curvature_action(const std::string& task, double t, double y, Vector amounts,
-                            const Vector& direction) const {
+                            const Vector& direction, bool amounts_only = false) const {
         if (amounts.size() != count || direction.size() != count + 2 ||
             (task != "pressure" && task != "extensive" && task != "alpha" && task != "delta" &&
              task != "psir")) {
@@ -201,11 +263,13 @@ struct Kernel : Views, HelmholtzTables {
         const double total = mole_total(amounts);
         for (auto& amount : amounts)
             amount /= total;
+        if (amounts_only)
+            return amount_product(task, t, y, amounts, total, direction);
         return curvature(task, t, y, amounts, total, true, &direction);
     }
 
-    py::object density_hvp(double temperature, Vector concentrations,
-                           const Vector& direction) const {
+    py::object density_hvp(double temperature, Vector concentrations, const Vector& direction,
+                           const PropertyResults& output = {}) const {
         if (direction.size() != count || !std::all_of(direction.begin(), direction.end(),
                                                       [](double d) { return std::isfinite(d); })) {
             throw py::value_error("Expected a finite direction with one entry per component");
@@ -213,19 +277,108 @@ struct Kernel : Views, HelmholtzTables {
         Vector seed(count + 2);
         std::copy(direction.begin(), direction.end(), seed.begin() + 2);
         return compute("psir_hessian", temperature, 1., std::move(concentrations), false, true,
-                       nullptr, &seed);
+                       nullptr, &seed, output);
     }
 
 #ifdef TORCH_FLASH_AUTOGRAD
+    const py::str model_key{"model"}, buffers_key{"_buffers"};
+
+    bool current_buffers(py::handle graph) const {
+        const auto model = py::getattr(graph, model_key);
+        const auto buffers = py::getattr(model, buffers_key);
+        return PyDict_Check(buffers.ptr()) &&
+               current(py::reinterpret_borrow<py::dict>(buffers), false);
+    }
+
+    // Batched energies with fixed temperature and volume. Expand only
+    // state coordinates; each composition row remains an independent input.
+    py::object batch_energy(const std::string& task, const Tensor& t, const Tensor& y,
+                            const Tensor& x, py::object replay) const {
+        const auto eligible = [](const Tensor& a) {
+            return a.is_cpu() && a.scalar_type() == at::kDouble && a.has_storage() &&
+                   a.layout() == at::kStrided && !a._is_zerotensor();
+        };
+        if ((task != "psir" && task != "extensive") || !eligible(t) || !eligible(y) ||
+            !eligible(x) || t.requires_grad() || y.requires_grad() || !x.requires_grad() ||
+            x.dim() < 2 || x.size(-1) != static_cast<int64_t>(count) || x.numel() == 0)
+            return py::none();
+        const auto batch = x.sizes().slice(0, x.dim() - 1);
+        if (!at::is_expandable_to(t.sizes(), batch) || !at::is_expandable_to(y.sizes(), batch))
+            return py::none();
+
+        auto values = dense_result(batch);
+        auto rows = std::make_shared<EnergyRows>(x);
+        TrackedState state{t,
+                           y,
+                           x,
+                           weak_from_this(),
+                           std::move(replay),
+                           rows.get(),
+                           values.mutable_data_ptr<double>()};
+        {
+            at::NoGradGuard guard;
+            const auto coordinate = [&](const Tensor& value) {
+                if (value.numel() == 1)
+                    return Vector(values.numel(), read_scalar(value));
+                return read_amounts(value.sizes() == batch ? value : value.expand(batch));
+            };
+            const auto temperatures = coordinate(t);
+            const auto volumes = task == "psir" ? Vector{} : coordinate(y);
+            const auto amounts = read_amounts(x);
+            for (size_t i = 0; i < temperatures.size(); ++i) {
+                const auto first = amounts.begin() + i * count;
+                const double volume = task == "psir" ? 1. : volumes[i];
+                if (compute(task, temperatures[i], volume, Vector(first, first + count), true, true,
+                            &state)
+                        .is_none())
+                    return py::none();
+            }
+        }
+        std::shared_ptr<BatchEnergyPullback> node(
+            new BatchEnergyPullback(t, y, x, weak_from_this(), std::move(state.replay), rows),
+            torch::autograd::deleteNode);
+        torch::autograd::set_history(values, node);
+        return py::cast(values);
+    }
+
+    py::object operators(const std::string& task, const Tensor& t, const Tensor& y, const Tensor& x,
+                         py::object replay, const py::dict& source) const {
+        const bool product = task == "psir_hvp";
+        if (t.scalar_type() != at::kDouble || y.scalar_type() != at::kDouble ||
+            x.scalar_type() != at::kDouble ||
+            !current(source, needs_heat_capacity(task) || single_energy(task)))
+            return py::none();
+        if (!t.is_cpu() || !x.is_cpu() || !y.is_cpu() || t.dim() || x.dim() != 1 ||
+            x.numel() != static_cast<int64_t>(count) || x._is_zerotensor() ||
+            y.dim() != (product ? 1 : 0) || (product && y.numel() != x.numel()) ||
+            !x.has_storage() || !y.has_storage())
+            return py::none();
+        PropertyResults output;
+        output.tensors = true;
+        if (task == "psir_hessian")
+            output.matrix_size = static_cast<int64_t>(count);
+        if (task == "alpha_hessian" || task == "pressure_hessian")
+            output.matrix_size = 2;
+        if (!replay.is_none())
+            output.node = std::shared_ptr<PropertyPullback>(
+                new PropertyPullback(task, t, y, x, weak_from_this(), std::move(replay)),
+                torch::autograd::deleteNode);
+        const double temperature = read_scalar(t);
+        if (product) {
+            const auto direction = y._is_zerotensor() ? Vector(count) : read_amounts(y);
+            return density_hvp(temperature, read_amounts(x), direction, output);
+        }
+        return compute(task, temperature, task == "psir_hessian" ? 1. : read_scalar(y),
+                       read_amounts(x), false, true, nullptr, nullptr, output);
+    }
+
     at::Tensor hessian(const std::string& task, const at::Tensor& t, const at::Tensor& y,
                        const at::Tensor& x) const {
-        if (!t.is_cpu() || !y.is_cpu() || !x.is_cpu() || x.dim() != 1 ||
-            x.numel() != static_cast<int64_t>(count)) {
+        if (!t.is_cpu() || !y.is_cpu() || !x.is_cpu() || t.dim() || y.dim() || x.dim() != 1 ||
+            x._is_zerotensor() || x.numel() != static_cast<int64_t>(count)) {
             throw py::value_error("Invalid scalar Helmholtz Hessian inputs");
         }
-        const auto feed = x.is_neg() ? x.resolve_neg().contiguous() : x.contiguous();
-        const auto* first = feed.const_data_ptr<double>();
-        Vector fractions(first, first + count);
+        auto fractions = read_amounts(x);
         const double total = mole_total(fractions);
         for (double& fraction : fractions) {
             fraction /= total;
@@ -236,17 +389,27 @@ struct Kernel : Views, HelmholtzTables {
         return at::tensor(values, t.options()).reshape({size, size});
     }
 
-    py::object tracked(const std::string& task, const at::Tensor& t, const at::Tensor& y,
-                       const at::Tensor& x, py::object replay) const {
-        if (!t.is_cpu() || !y.is_cpu() || !x.is_cpu() || x.dim() != 1 ||
-            x.numel() != static_cast<int64_t>(count)) {
+    // Check the state and live tables during the same Python call that
+    // creates the graph. A stale cache must go through the regular adapter.
+    py::object cached_scalar(const std::string& task, const at::Tensor& t, const at::Tensor& y,
+                             const at::Tensor& x, py::object replay, const py::dict& source) const {
+        if (t.dim() || y.dim() || x.dim() != 1 || t.scalar_type() != at::kDouble ||
+            y.scalar_type() != at::kDouble || x.scalar_type() != at::kDouble ||
+            !current(source, false)) {
             return py::none();
         }
-        const auto feed = x.is_neg() ? x.resolve_neg().contiguous() : x.contiguous();
-        const auto* first = feed.const_data_ptr<double>();
-        TrackedState state{t, y, x, std::move(replay)};
-        return compute(task, t.item<double>(), y.item<double>(), Vector(first, first + count), true,
-                       x.requires_grad(), &state);
+        return tracked(task, t, y, x, std::move(replay));
+    }
+
+    py::object tracked(const std::string& task, const at::Tensor& t, const at::Tensor& y,
+                       const at::Tensor& x, py::object replay) const {
+        if (!t.is_cpu() || !y.is_cpu() || !x.is_cpu() || t.dim() || y.dim() || x.dim() != 1 ||
+            x._is_zerotensor() || x.numel() != static_cast<int64_t>(count)) {
+            return py::none();
+        }
+        TrackedState state{t, y, x, weak_from_this(), std::move(replay)};
+        return compute(task, read_scalar(t), task == "psir" ? 1. : read_scalar(y), read_amounts(x),
+                       true, x.requires_grad(), &state);
     }
 #else
     struct TrackedState;
@@ -255,13 +418,16 @@ struct Kernel : Views, HelmholtzTables {
   private:
     py::object compute(const std::string& task, double temperature, double input, Vector x,
                        bool gradient, bool want_x, TrackedState* state = nullptr,
-                       const Vector* direction = nullptr) const {
+                       const Vector* direction = nullptr,
+                       const PropertyResults& output = {}) const {
         if (x.size() != count || !(temperature > 0 && input > 0)) {
             return py::none();
         }
-        const bool density_energy = task == "psir";
-        const bool extensive =
-            task == "extensive" || task == "mu" || task == "psir_hessian" || density_energy;
+        const bool properties = task == "properties";
+        const bool physical_mu = task == "chemical_potentials";
+        const bool density_energy = task == "psir" || properties;
+        const bool extensive = task == "extensive" || task == "mu" || physical_mu ||
+                               task == "psir_hessian" || density_energy;
         // The density objective takes concentrations at unit volume.
         if (density_energy)
             input = 1.;
@@ -284,18 +450,11 @@ struct Kernel : Views, HelmholtzTables {
             return py::none();
         }
         if (task == "ideal") {
-            double result = 0;
-            for (size_t i = 0; i < count; ++i) {
-                if (x[i] != 0) {
-                    result +=
-                        x[i] * (std::log(rho / rhoc[i]) +
-                                ideal.thermal(i, tc[i] / temperature, false) + std::log(x[i]));
-                }
-            }
-            return py::float_(result);
+            return py::float_(ideal_mixture<IdealRequest::Value>(temperature, rho, x).value);
         }
         const bool log_phi = task == "log_phi";
-        const bool need_x = (gradient && want_x) || task == "mu" || log_phi;
+        const bool need_x =
+            (gradient && want_x) || task == "mu" || physical_mu || properties || log_phi;
         const bool pressure = task == "pressure", derivative = pressure || task == "delta";
         const Reduction tr(x, tc, tc_pair, bt, gt, false, need_x);
         const Reduction vr(x, rhoc, volume_pair, bv, gv, true, need_x);
@@ -305,10 +464,11 @@ struct Kernel : Views, HelmholtzTables {
             return py::none();
         }
         if (task == "alpha_hessian" || task == "pressure_hessian" || task == "psir_hessian") {
-            return py::cast(
+            return output(
                 curvature(task, temperature, input, x, total, task == "psir_hessian", direction));
         }
         Vector dx(need_x ? count : 0);
+        const bool single = single_energy(task);
         Jet a;
 #ifdef TORCH_FLASH_AUTOGRAD
         std::shared_ptr<ResidualSlopes> saved;
@@ -317,9 +477,13 @@ struct Kernel : Views, HelmholtzTables {
             a = derivative ? residual.evaluate<3>(x, delta, tau, &dx, true, &saved->mixed)
                            : residual.evaluate<2>(x, delta, tau, &dx, false, &saved->mixed);
             saved->jet = a;
+            const bool energy_only = (density_energy || task == "extensive") &&
+                                     !state->t.requires_grad() && !state->y.requires_grad();
+            if (!energy_only)
+                saved->explicit_dx = dx;
+            saved->task = task;
             saved->temperature = temperature;
             saved->coordinate = input;
-            saved->explicit_dx = dx;
         } else
 #endif
             if (state && !want_x) {
@@ -327,12 +491,19 @@ struct Kernel : Views, HelmholtzTables {
             // Obtain it while the pure and departure terms are in registers.
             a = derivative ? residual.evaluate<3>(x, delta, tau)
                            : residual.evaluate<2>(x, delta, tau);
+        } else if (properties) {
+            // One residual pass supplies energy, pressure, both pressure
+            // derivatives and the explicit composition part of each potential.
+            a = residual.evaluate<2>(x, delta, tau, &dx);
+        } else if (single) {
+            a = task == "helmholtz" ? residual.evaluate<0>(x, delta, tau)
+                                    : residual.evaluate<1>(x, delta, tau);
         } else if (task == "alpha" || extensive || log_phi || task == "alpha_partials") {
             a = (gradient || need_x || task == "alpha_partials")
                     ? residual.evaluate<1>(x, delta, tau, need_x ? &dx : nullptr)
                     : residual.evaluate<0>(x, delta, tau);
             if (task == "alpha_partials") {
-                return py::make_tuple(a.value, -tau * a.tau / temperature, a.delta * vr.value);
+                return output.fields(a.value, -tau * a.tau / temperature, a.delta * vr.value);
             }
         } else {
             a = (!gradient && derivative)
@@ -346,22 +517,58 @@ struct Kernel : Views, HelmholtzTables {
         const double dp_dt = R * rho * (z - delta * tau * a.dt);
         const double dp_drho = R * temperature * (1 + 2 * delta * a.delta + delta * delta * a.dd);
         if (task == "partials") {
-            return py::make_tuple(p, dp_dt, dp_drho);
+            return output.fields(p, dp_dt, dp_drho);
         }
-        if (task == "heat" || task == "cv") {
-            const double cv = heat_capacity(temperature, x, tau, a);
-            if (task == "cv") {
-                return py::float_(cv);
+        if (single || needs_heat_capacity(task)) {
+            ThermalTerms ideal_part;
+            if (task == "molar")
+                ideal_part = ideal_mixture<IdealRequest::Second>(temperature, rho, x);
+            else if (!single)
+                ideal_part = ideal_mixture<IdealRequest::CurvatureOnly>(temperature, rho, x);
+            else if (task == "helmholtz" || task == "gibbs")
+                ideal_part = ideal_mixture<IdealRequest::Value>(temperature, rho, x);
+            else
+                ideal_part = ideal_mixture<IdealRequest::First>(temperature, rho, x);
+
+            // Kunz & Wagner (2012), Eqs. (8), (18)-(21) and Table B1.
+            // The pressure work converts U to H and Helmholtz energy to G.
+            const double alpha = ideal_part.value + a.value;
+            const double slope = ideal_part.slope + tau * a.tau;
+            const double helmholtz = R * temperature * alpha;
+            const double entropy = R * (slope - alpha);
+            const double internal = R * temperature * slope;
+            const double enthalpy = internal + p / rho;
+            const double gibbs = helmholtz + p / rho;
+            if (single) {
+                if (task == "helmholtz")
+                    return output(helmholtz);
+                if (task == "entropy")
+                    return output(entropy);
+                if (task == "internal_energy")
+                    return output(internal);
+                return output(task == "enthalpy" ? enthalpy : gibbs);
             }
-            return py::make_tuple(cv, cv + temperature * dp_dt * dp_dt / (rho * rho * dp_drho),
-                                  dp_drho);
+
+            // Neumann et al. (2023), Table 1, Eqs. (12)-(14).
+            const double cv = -R * (tau * tau * a.tt + ideal_part.curvature);
+            if (task == "cv")
+                return output(cv);
+            const double cp = cv + temperature * dp_dt * dp_dt / (rho * rho * dp_drho);
+            if (task == "heat")
+                return output.fields(cv, cp, dp_drho);
+            const double mass = std::inner_product(x.begin(), x.end(), molar_mass, 0.);
+            const double sound = std::sqrt((cp / cv) * dp_drho / mass);
+            if (task == "sound")
+                return output(sound);
+            return output.fields(helmholtz, entropy, internal, enthalpy, gibbs, p, dp_dt, dp_drho,
+                                 cv, cp, sound);
         }
 
         const double amount = extensive ? total : 1.;
         const double reduced_value = pressure ? p : (derivative ? a.delta : amount * a.value);
         const double value = density_energy ? R * temperature * reduced_value : reduced_value;
         if (!need_x && !gradient) {
-            return py::float_(value);
+            return output(value);
         }
         const double da_dd = derivative ? a.dd : a.delta, da_dt = derivative ? a.dt : a.tau;
         double dtemp = -amount * tau * da_dt / temperature;
@@ -388,14 +595,20 @@ struct Kernel : Views, HelmholtzTables {
                 for (auto& part : dx) {
                     part = base + (part - mean);
                 }
-                return py::cast(dx);
+                return output(dx);
             }
             for (auto& part : dx) {
                 part =
                     extensive ? a.value + delta * a.delta + (part - mean) : (part - mean) / total;
             }
-            if (task == "mu") {
-                return py::cast(dx);
+            if (task == "mu")
+                return output(dx);
+            if (properties || physical_mu) {
+                for (double& part : dx)
+                    part *= R * temperature;
+                if (properties)
+                    return output.fields(value, p, dx, dp_dt, dp_drho);
+                return output(dx);
             }
         }
         if (density_energy) {
@@ -421,22 +634,21 @@ struct Kernel : Views, HelmholtzTables {
         return py::make_tuple(value, dtemp, dinput, dx);
     }
 };
-} // namespace
 
 #ifdef TORCH_FLASH_AUTOGRAD
-inline const HelmholtzTables& checked_tables(py::handle graph) {
-    const auto& kernel = graph.attr("kernel").cast<const Kernel&>();
-    const auto buffers = graph.attr("model").attr("_buffers").cast<py::dict>();
-    if (!kernel.current(buffers, false)) {
+inline std::shared_ptr<const HelmholtzTables> SavedState::tables() const {
+    auto owner = kernel.lock();
+    if (!owner || !owner->current_buffers(callback())) {
         throw std::runtime_error("Helmholtz coefficients changed between forward and backward");
     }
-    return kernel;
+    return owner;
 }
 #endif
 } // namespace helmholtz
 
 PYBIND11_MODULE(_torch_flash_helmholtz_v1, module) {
     using helmholtz::Kernel;
+    using helmholtz::Vector;
 #ifdef TORCH_FLASH_AUTOGRAD
     const auto torch = py::module_::import("torch");
     if (torch.attr("__version__").cast<std::string>() != TORCH_FLASH_AUTOGRAD ||
@@ -444,17 +656,26 @@ PYBIND11_MODULE(_torch_flash_helmholtz_v1, module) {
         throw py::import_error("Rebuild the Helmholtz extension for this PyTorch installation");
     }
 #endif
-    auto cls = py::class_<Kernel>(module, "Kernel", py::module_local());
+    auto cls = py::class_<Kernel, std::shared_ptr<Kernel>>(module, "Kernel", py::module_local());
+    cls.attr("supports_amount_product") = py::bool_(true);
     cls.attr("supports_density_energy") = py::bool_(true);
+    cls.attr("supports_properties") = py::bool_(true);
+    cls.attr("supports_molar") = py::bool_(true);
     cls.attr("supports_hessians") = py::bool_(true);
     cls.def(py::init<const py::dict&, size_t, bool, bool>())
         .def("current", &Kernel::current)
         .def("isotherm", &Kernel::isotherm)
-        .def("curvature_action", &Kernel::curvature_action)
-        .def("density_hvp", &Kernel::density_hvp)
+        .def("curvature_action", &Kernel::curvature_action, py::arg("task"), py::arg("temperature"),
+             py::arg("coordinate"), py::arg("amounts"), py::arg("direction"),
+             py::arg("amounts_only") = false)
+        .def("density_hvp", [](const Kernel& k, double t, Vector x,
+                               const Vector& d) { return k.density_hvp(t, std::move(x), d); })
         .def("evaluate", &Kernel::evaluate);
 #ifdef TORCH_FLASH_AUTOGRAD
+    cls.def("batch_energy", &Kernel::batch_energy);
+    cls.def("operators", &Kernel::operators);
     cls.def("hessian", &Kernel::hessian);
     cls.def("tracked", &Kernel::tracked);
+    cls.def("cached_scalar", &Kernel::cached_scalar);
 #endif
 }

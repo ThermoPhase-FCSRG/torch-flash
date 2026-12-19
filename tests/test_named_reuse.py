@@ -15,7 +15,9 @@ from torch_flash.exceptions import ParameterDatabaseError
 FACTORIES = (gerg2008, eoscg2021, gerg2008_hydrogen_2021)
 
 
-@pytest.mark.parametrize("filename", ["gerg-2008", "eos-cg-2021", "gerg-2008-hydrogen-2021"])
+@pytest.mark.parametrize(
+    "filename", ["gerg-2008", "gerg-2008-iso", "eos-cg-2021", "gerg-2008-hydrogen-2021"]
+)
 def test_bundled_yaml_equals_portable_safe_loader(filename):
     name = f"{filename}.yaml"
     source = files("torch_flash").joinpath("data", "models", "multiparameter", name)

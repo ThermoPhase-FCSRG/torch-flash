@@ -39,6 +39,7 @@ NATIVE_SOURCES = (
     "helmholtz.hpp",
     "helmholtz_autograd.hpp",
     "helmholtz_hessian.hpp",
+    "helmholtz_response.hpp",
     "jet.hpp",
 )
 PORTABLE_MODULES = {

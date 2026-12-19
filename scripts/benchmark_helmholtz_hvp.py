@@ -103,6 +103,12 @@ def _concentrations(model, reference, t, rho, x, direction, row, label, args, ti
         calls["direct"] = partial(
             model.residual_helmholtz_density_hvp, t, concentrations, direction
         )
+    if args.external_rt:
+        # Keep the multiplication inside the objective for both calls.
+        # Only the scalar cotangent of one is prepared outside the timer.
+        external_seeded, _ = _reverse_calls(psir, point, (direction,), t.new_ones(()))
+        calls["external_seeded"] = lambda: external_seeded()[0]
+        row["external_seeded"] = {}
     for stage, call in calls.items():
         actual, target, samples = _measure(
             dict(task, stage=stage), (call, external), args.repeats, paired_calls=args.paired_calls
@@ -129,6 +135,14 @@ def _concentrations(model, reference, t, rho, x, direction, row, label, args, ti
             dict(label, operation="quadratic"), "combined", quadratic, args, timings
         )
         torch.testing.assert_close(control[0], 2 * direction, rtol=0, atol=0)
+    if args.external_rt:
+        # This polynomial has no thermodynamic parameters. Its gradient
+        # graph differs from that of the Helmholtz objective.
+        scaled_dot, _ = _reverse_calls(lambda c: rt * torch.dot(c, c), point, (direction,))
+        control = _time_stage(
+            dict(label, operation="scaled_dot"), "combined", scaled_dot, args, timings
+        )
+        torch.testing.assert_close(control[0], 2 * rt * direction, rtol=0, atol=0)
     result = _time_stage(task, "second_reverse", retained(), args, timings)
     value = _checked_parts(result, point)
     _check(value, np.asarray(row["torch_flash"][operation]))
@@ -174,12 +188,24 @@ def main():
     parser.add_argument(
         "--density", action="store_true", help="Differentiate the physical energy density"
     )
+    parser.add_argument(
+        "--binary-gerg",
+        action="store_true",
+        help="Restrict the campaign to the ten methane-nitrogen states",
+    )
+    parser.add_argument(
+        "--external-rt",
+        action="store_true",
+        help="Also time an explicit unit seed and the RT-scaled quadratic control",
+    )
     args = parser.parse_args()
     if min(args.repeats, args.paired_calls) < 1 or teqp.__version__ != "0.23.2":
         parser.error("Use positive repeat and call counts with teqp 0.23.2")
     cfg = tf.configure(device="cpu", dtype=torch.float64, num_threads=1, num_interop_threads=1)
     checks, timings, models = [], [], {}
     for case, (family, source, names, reference, T, density, composition) in enumerate(_states()):
+        if args.binary_gerg and (family != "GERG-2008" or tuple(names) != ("methane", "nitrogen")):
+            continue
         key = family, names
         if key not in models:
             factory = tf.gerg2008 if family == "GERG-2008" else tf.eoscg2021
@@ -219,6 +245,8 @@ def main():
         _concentrations(model, reference, t, rho, x, direction, row, label, args, timings)
         _mixed_pressure(model, t, rho, x, direction, row, label, args, timings)
         checks.append(row)
+    if args.binary_gerg and len(checks) != 10:
+        raise ArithmeticError("Expected exactly ten binary GERG states")
     report = dict(
         versions=dict(
             python=platform.python_version(),
@@ -235,6 +263,8 @@ def main():
             paired_calls=args.paired_calls,
             direct=args.direct,
             density=args.density,
+            binary_gerg=args.binary_gerg,
+            external_rt=args.external_rt,
             warmups_after_first=1,
             rtol=RTOL,
             atol=ATOL,

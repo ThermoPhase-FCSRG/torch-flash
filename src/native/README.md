@@ -17,9 +17,29 @@ The cubic solver uses unmodified Eigen 3.4.1 headers from cmeel-eigen.
   The portable module supplies first partials and Hessian actions to
   PyTorch. When a wheel also contains the LibTorch bridge, the loader
   checks the installed PyTorch version and C++ ABI before using it.
+- The bridge attaches one PyTorch node to the results of a scalar
+  property call. [helmholtz.cpp](helmholtz.cpp) selects the fields and
+  [helmholtz_autograd.hpp](helmholtz_autograd.hpp) manages saved inputs.
+  [helmholtz_response.hpp](helmholtz_response.hpp) contracts the incoming
+  weights with derivatives of the same residual equation. A Hessian-vector
+  product and its terminal reverse pass use linear workspace in the number
+  of components. Requesting the full matrix requires quadratic storage.
+- Total molar properties at fixed temperature, density and composition
+  share one residual evaluation. The ideal terms in
+  [helmholtz.hpp](helmholtz.hpp) supply the value, slope and curvature
+  required by the requested property. At fixed temperature and composition
+  the ideal contribution to the isochoric heat capacity is independent of
+  density, so the root screen evaluates it once for all candidates.
+  The joint backward differentiates the tensor equations with the
+  requested output weights. It does not cache graphs across calls.
+- For batches of residual energy densities or reduced extensive energies
+  with fixed temperatures, volumes and tables, one node handles all
+  independent composition rows. A second node applies the Hessian to
+  each row direction. Both nodes share the slopes and saved inputs.
+  The product needs storage proportional to the number of input amounts.
 - The tensor equations handle differentiable model parameters, CUDA,
-  batches, transforms and higher derivatives. The library also uses
-  these equations when a compatible binary is unavailable.
+  other batches, transforms and higher derivatives. The library also
+  uses these equations when a compatible binary is unavailable.
 
 ## Building from source
 

@@ -120,6 +120,11 @@ parameter_sets:
       - gerg2008
       - gerg-2008
       - multifluid.gerg-2008
+  multiparameter.gerg-2008-iso:
+    path: multiparameter/gerg-2008-iso.yaml
+    aliases:
+      - gerg2008-iso
+      - gerg-2008-iso
   multiparameter.gerg-2008-hydrogen-2021:
     path: multiparameter/gerg-2008-hydrogen-2021.yaml
     aliases:
