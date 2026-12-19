@@ -22,8 +22,10 @@ The shared equilibrium solver uses unmodified Eigen 3.4.1 headers from cmeel-eig
 - Cubic and multiparameter mixtures with at least three components share
   the [stability and TP flash search](equilibrium.hpp). Eigen solves the
   constrained Newton equations and checks the lowest curvature. The
-  [Helmholtz phase evaluator](helmholtz_phase.hpp) selects density roots
-  and eliminates volume from the free-energy Hessian at fixed pressure.
+  [Helmholtz phase evaluator](helmholtz_phase.hpp) screens the outer
+  density branches before comparing Gibbs energies, following
+  [Gernert, Jäger and Span (2014), Sec. 5](https://doi.org/10.1016/j.fluid.2014.05.012).
+  It eliminates volume from the free-energy Hessian at fixed pressure.
   The [equilibrium adapter](helmholtz_equilibrium.cpp) keeps Eigen and
   LibTorch in separate translation units. PyTorch differentiates the
   converged equations on the selected branch.

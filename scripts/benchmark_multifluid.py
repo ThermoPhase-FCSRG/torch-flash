@@ -51,6 +51,29 @@ def _equilibrium(cfg, factory):
             yield row, partial(function, model, state), model
 
 
+def _outer_branches(cfg, factory):
+    """Run cold CO2-rich feeds with an internal pressure loop."""
+    components = ("carbon_dioxide", "hydrogen", "nitrogen", "methane", "oxygen")
+    for feed in (
+        [0.94, 0.05, 0.01],
+        [0.94, 0.03, 0.01, 0.02],
+        [0.94, 0.02, 0.01, 0.02, 0.01],
+    ):
+        model = factory(components[: len(feed)])
+        state = tf.ChemicalState(cfg.tensor(260.0), cfg.tensor(4e6), cfg.tensor(feed))
+        for function in (tf.is_stable_tp, tf.tangent_plane_stability, tf.two_phase_flash):
+            row = dict(
+                operation=function.__name__,
+                components=model.names,
+                T_K=260.0,
+                P_Pa=4e6,
+                composition=feed,
+                states=1,
+                density_root_policy="outer-branches",
+            )
+            yield row, partial(function, model, state), model
+
+
 def _adjoint_cases(cfg, model, feed, operation):
     """Time the same scalar derivative with and without the forward search."""
     t, p, z = inputs = tuple(cfg.tensor(v).requires_grad_() for v in (295.0, 7e6, feed))
@@ -187,6 +210,7 @@ def _verify(row, result, model, cfg):
             name: value.contiguous().reshape(-1).view(torch.uint8)
             for name, value in result.state_dict().items()
         }
+    outer = row.get("density_root_policy") == "outer-branches"
     if op == "two_phase_flash":
         if not result.converged or result.nphases != 2:
             raise ArithmeticError("Expected a converged phase split")
@@ -207,12 +231,40 @@ def _verify(row, result, model, cfg):
             and 0 < checks["vapor_fraction"] < 1
         ):
             raise ArithmeticError("Invalid split")
+        if outer:
+            t = cfg.tensor(row["T_K"])
+            checks["pressure_error"] = max(
+                float(
+                    (
+                        model.pressure(t, phase.molar_volume, phase.composition) / row["P_Pa"] - 1
+                    ).abs()
+                )
+                for phase in result.phases
+            )
+            if not (
+                result.diagnostics.get("density_root_policy") == row["density_root_policy"]
+                and result.stable
+                and 0 < liquid.molar_volume < vapor.molar_volume
+                and checks["log_fugacity"] <= 1e-12
+                and checks["balance"] <= 1e-13
+                and checks["pressure_error"] <= 2e-12
+            ):
+                raise ArithmeticError("Invalid outer-branch split")
         return checks, dict(fractions=result.phase_fractions, liquid=liquid, vapor=vapor)
     if op == "is_stable_tp" and result:
         raise ArithmeticError("Expected an unstable feed")
     if op == "tangent_plane_stability":
-        if not result.converged or not result.stable:
-            raise ArithmeticError("Expected a converged stable feed")
+        if not result.converged or result.stable != (not outer):
+            raise ArithmeticError("Unexpected stability result")
+        if outer:
+            t, p = cfg.tensor(row["T_K"]), cfg.tensor(row["P_Pa"])
+            # Verify the potentials with independent phase-specific solves.
+            z, trial = cfg.tensor(row["composition"]), result.trial_composition
+            reference = z.log() + model.log_fugacity_coefficients(t, p, z, "liquid")
+            potential = trial.log() + model.log_fugacity_coefficients(t, p, trial, "vapor")
+            checks["stationarity"] = float((potential - reference - result.minimum_tpd).abs().max())
+            if not (result.minimum_tpd < 0 and checks["stationarity"] <= 1e-9):
+                raise ArithmeticError("Invalid outer-branch TPD minimum")
         checks.update(minimum_tpd=float(result.minimum_tpd), iterations=result.iterations)
         return checks, dict(minimum=result.minimum_tpd, trial=result.trial_composition)
     if op in ("vapor", "stable"):
@@ -233,7 +285,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=MODELS, required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    sections = {"properties": _properties, "equilibrium": _equilibrium, "adjoints": _adjoints}
+    sections = {
+        "properties": _properties,
+        "equilibrium": _equilibrium,
+        "adjoints": _adjoints,
+        "outer": _outer_branches,
+    }
     parser.add_argument("--section", choices=sections, default="properties")
     parser.add_argument("--repeats", type=int, default=7)
     files = parser.add_mutually_exclusive_group(required=True)

@@ -219,10 +219,14 @@ def two_phase_flash(
     For three or more components, fixed multiparameter tables with ideal
     terms can use the same C++ stability and split search as cubic models
     on CPU float64. The diagnostic is ``"multicomponent-multifluid"``.
-    The solver checks the selected density roots and local phase curvature.
-    It differentiates the equilibrium and pressure equations together on
-    a regular branch. Conflicting root selections and unresolved searches
-    return to the general solver. For a converged multicomponent
+    The C++ solver screens the outer density branches using the pressure
+    slope and curvature along each isotherm before comparing Gibbs energies
+    (Gernert, Jäger and Span, 2014, Sec. 5, Eqs. (46)-(52),
+    doi:10.1016/j.fluid.2014.05.012). It reports
+    ``diagnostics["density_root_policy"] == "outer-branches"``, checks local
+    phase curvature and differentiates the equilibrium and pressure equations
+    together on a regular branch. Conflicting root selections and unresolved
+    searches return to the general solver. For a converged multicomponent
     multiparameter split with positive fractions and ideal terms, the
     general solver compares each explicit branch with the homogeneous
     Gibbs choice. A conflict or failed comparison sets ``stable=False``

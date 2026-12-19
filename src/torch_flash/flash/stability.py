@@ -194,6 +194,8 @@ def is_stable_tp(model: StateModel, state: ChemicalState) -> bool:
     Both cubic and general models can stop at this witness. A nonnegative
     local minimum cannot certify global stability. For a differentiable
     minimum and trial composition use :func:`tangent_plane_stability`.
+    The native multicomponent Helmholtz search uses the same outer
+    density branches as that minimization for the feed and each trial.
     """
     decision = scalar_equilibrium(model, state, "decision", _DEFAULT_TOLERANCE, 40)
     if decision is None:
@@ -275,9 +277,14 @@ def tangent_plane_stability(
     and constrained Newton steps, then checks the curvature of the selected
     minimum. The converged interior minimum is differentiated implicitly.
     The same multicomponent search applies to fixed multiparameter tables
-    with ideal terms. It eliminates molar volume from the Helmholtz Hessian
-    at fixed pressure and retains the feed and trial roots for implicit
-    differentiation. Unresolved searches use the general minimizer.
+    with ideal terms. For the feed and each trial the C++ solver compares
+    Gibbs energies only on admissible outer branches, following Gernert,
+    Jäger and Span (2014), Sec. 5, Eqs. (46)-(52),
+    doi:10.1016/j.fluid.2014.05.012. It eliminates molar volume from the
+    Helmholtz Hessian at fixed pressure and retains the feed and trial
+    roots for implicit differentiation. Explicit starts and unresolved
+    searches use the general minimizer. Its homogeneous Gibbs selection
+    can give a different TPD if an interior density root is present.
     See Michelsen (1982), Part I, Eqs. (11)-(13) and (19),
     doi:10.1016/0378-3812(82)85001-2. A change of minimum or phase root
     can make the derivative discontinuous.
