@@ -115,7 +115,7 @@ notebooks-sync = "python scripts/sync_notebooks.py"
 notebooks-run = "python scripts/run_notebooks.py"
 validation-figures = "python scripts/generate_validation_gallery.py"
 precommit = "pre-commit run --all-files"
-build = "python -m build"
+build = { cmd = "python -m build", env = { TORCH_FLASH_BUILD_NATIVE = "1" } }
 check-dist = "python scripts/check_distribution.py dist/*"
 check-data-rights = "python scripts/check_data_rights.py"
 local-docs = "mkdocs serve"

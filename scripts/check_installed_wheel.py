@@ -1,8 +1,11 @@
-"""Exercise the installed wheel outside the checkout in each cibuildwheel test."""
+"""Verify the installed extensions in editable builds and release wheels."""
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib.machinery import ExtensionFileLoader
 from importlib.metadata import version
+from unittest.mock import patch
 
 import torch
 from _torch_flash_portable_v1 import _torch_flash_cubic_v1 as cubic
@@ -11,6 +14,35 @@ from _torch_flash_portable_v1 import _torch_flash_helmholtz_v1 as portable
 import torch_flash as tf
 from torch_flash.eos import _helmholtz_cpu
 from torch_flash.flash._multicomponent_cubic import numerical_solver
+from torch_flash.material_balance import rachford_rice_numpy
+
+
+@contextmanager
+def _require_dispatch(name: str) -> Iterator[None]:
+    """Require the public API to use the installed kernel on a regular state."""
+    kernel = getattr(cubic, name)
+
+    def checked(*args, **kwargs):
+        result = kernel(*args, **kwargs)
+        assert result is not None, f"{name} declined a regular CPU state"
+        return result
+
+    with patch.object(cubic, name, side_effect=checked) as dispatch:
+        yield
+        dispatch.assert_called_once()
+
+
+def _check_material_balance() -> None:
+    """Check that a neutral third component preserves the binary vapor fraction."""
+    feed = torch.tensor([0.4, 0.6, 0.25], dtype=torch.float64)
+    ratios = feed.new_tensor([2.0, 0.5, 1.0])
+    for size, name in ((2, "rachford_rice_binary"), (3, "rachford_rice")):
+        with _require_dispatch(name):
+            split = tf.rachford_rice(feed[:size], ratios[:size])
+        assert split.converged and abs(split.vapor_fraction - 0.2) < 1e-14
+    with _require_dispatch("rachford_rice_numpy"):
+        _, _, _, vapor, liquid = rachford_rice_numpy(feed.numpy(), ratios.numpy())
+    assert abs(vapor - 0.2) < 1e-15 and abs(liquid - 0.8) < 1e-15
 
 
 def main() -> None:
@@ -33,6 +65,7 @@ def main() -> None:
         assert _helmholtz_cpu.Kernel is portable.Kernel
 
     tf.configure(device="cpu", dtype=torch.float64, num_threads=1)
+    _check_material_balance()
     names = ("methane", "ethane", "n_butane")
     model = tf.peng_robinson_1978(tf.component_set(names))
     feed = torch.tensor([0.45, 0.20, 0.35], dtype=torch.float64)

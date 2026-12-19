@@ -24,6 +24,7 @@ jobs:
     env:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
       PYTHONFAULTHANDLER: "1"
+      TORCH_FLASH_BUILD_NATIVE: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -46,6 +47,9 @@ jobs:
         with:
           environments: ${{ matrix.environment }}
 
+      - name: Verify the installed native wheel before building checkout extensions
+        run: pixi run -e "${{ matrix.environment }}" python -I scripts/check_installed_wheel.py
+
       - name: Check repository policy
         if: runner.os == 'Linux'
         shell: bash
@@ -64,7 +68,7 @@ jobs:
           git -C "$contest" checkout --detach FETCH_HEAD
           echo "TORCH_FLASH_WHITSON_DATA=${contest}" >> "$GITHUB_ENV"
 
-      - name: Exercise the optional CPU kernels on Linux
+      - name: Exercise the linked LibTorch bridge on Linux
         if: runner.os == 'Linux'
         shell: bash
         run: |
