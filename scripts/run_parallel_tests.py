@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -50,11 +51,14 @@ def _run_pytest_phase(
 ) -> int:
     label = "serial tests (exclusive)" if serial else "ordinary tests (xdist)"
     print(f"\n=== {label} ===", flush=True)
+    # Keep adjacent long parameterizations from queuing on a single worker.
+    scheduler_options = [] if serial else ["--maxschedchunk=1"]
     command = [
         sys.executable,
         "-m",
         "pytest",
         "-q",
+        *scheduler_options,
         *arguments,
         "-m",
         _phase_marker(selected, serial=serial),
@@ -72,7 +76,12 @@ def _run_pytest_phase(
         )
         if serial:
             command.append("--cov-append")
-    return subprocess.run(command, check=False).returncode
+    # Small dense problems use parallelism across tests. Respect explicit
+    # thread counts and set defaults only in the child processes.
+    environment = os.environ.copy()
+    for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        environment.setdefault(name, "1")
+    return subprocess.run(command, env=environment, check=False).returncode
 
 
 def _tests_succeeded(return_codes: Sequence[int]) -> bool:

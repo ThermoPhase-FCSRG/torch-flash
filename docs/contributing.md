@@ -89,6 +89,17 @@ workers and then runs cases marked `@pytest.mark.serial` in a separate session
 with `-n 0`. Mark individual cases that change process-wide state or would
 oversubscribe resources. Both kinds can live in the same file.
 
+The runner requests small batches of tests from xdist (`--maxschedchunk=1`).
+This helps distribute expensive cases from the same module across workers.
+The subprocesses default to one thread each for OpenMP, MKL and OpenBLAS.
+Explicit thread settings take precedence. Set `PYTEST_XDIST_AUTO_NUM_WORKERS`
+to use the same worker count across runs.
+
+To investigate slow runs, use `pixi run test-cov --durations=20` and time
+the whole command. Inspect both phases separately. Test durations overlap
+across workers, so their sum overestimates elapsed time. Compare with
+`pixi run test-parallel --durations=20` to measure the cost of coverage.
+
 Run `pixi run test-cov` before and after consolidation with the same data,
 backends and environment. Compare collected and skipped cases by marker and
 executed lines and branches by module. The combined branch-aware
