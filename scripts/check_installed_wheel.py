@@ -79,6 +79,24 @@ def _check_helmholtz(label, eos, feed, linked):
         )
 
 
+def _check_multifluid_equilibrium() -> None:
+    """Exercise the installed Eigen search and its implicit derivative."""
+    assert hasattr(_helmholtz_cpu.Kernel, "equilibrium")
+    temperature = torch.tensor(295.0, dtype=torch.float64, requires_grad=True)
+    state = tf.ChemicalState(
+        temperature, temperature.new_tensor(7.0e6), temperature.new_tensor([0.95, 0.01, 0.04])
+    )
+    for factory in (tf.gerg2008, tf.eoscg2021):
+        model = factory(("carbon_dioxide", "nitrogen", "methane"))
+        minimum = tf.tangent_plane_stability(model, state)
+        assert minimum.converged and minimum.minimum_tpd < -0.008
+        result = tf.two_phase_flash(model, state)
+        assert result.diagnostics["solver"] == "multicomponent-multifluid"
+        assert result.nphases == 2 and result.converged and result.residual_norm <= 1e-12
+        (slope,) = torch.autograd.grad(result.phase_fractions[1], temperature)
+        assert 0.16 < slope < 0.18
+
+
 def main() -> None:
     """Require native imports and the expected dispatch, including reverse AD."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -100,6 +118,7 @@ def main() -> None:
 
     tf.configure(device="cpu", dtype=torch.float64, num_threads=1)
     _check_material_balance()
+    _check_multifluid_equilibrium()
     names = ("methane", "ethane", "n_butane")
     model = tf.peng_robinson_1978(tf.component_set(names))
     feed = torch.tensor([0.45, 0.20, 0.35], dtype=torch.float64)

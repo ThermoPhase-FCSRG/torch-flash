@@ -441,6 +441,24 @@ def phase_properties(
             residual_enthalpy = -temperature.square() * derivative
         else:
             log_phi = model.log_fugacity_coefficients(temperature, pressure, composition, phase)
+    return _assemble_phase_properties(
+        model, state, phase, z_factor, volume, log_phi, residual_enthalpy, standard_state
+    )
+
+
+def _assemble_phase_properties(
+    model: StateModel,
+    state: ChemicalState,
+    phase: PhaseKind,
+    z_factor: Tensor,
+    volume: Tensor,
+    log_phi: Tensor,
+    residual_enthalpy: Tensor | None,
+    standard_state: StandardState | None = None,
+) -> PhaseProperties:
+    """Complete the public properties without repeating a converged root search."""
+    gas_constant = _gas_constant(model)
+    temperature, pressure, composition = state.temperature, state.pressure, state.composition
     log_fugacity = _log_fugacities_from_coefficients(log_phi, pressure, composition)
     fugacity = STANDARD_PRESSURE * torch.exp(log_fugacity)
     chemical_potentials = _chemical_potentials_from_log_fugacities(

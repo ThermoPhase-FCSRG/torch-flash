@@ -23,7 +23,7 @@ from torch_flash.types import ChemicalState, PhaseKind, StabilityResult
 
 from ._fugacity import _fixed_tp_log_phi
 from ._implicit import _attach_roots, _tracked
-from ._multifluid import binary_model, binary_stability
+from ._multifluid import binary_model, binary_stability, multicomponent_equilibrium
 from ._scalar_cubic import scalar_equilibrium
 
 _DEFAULT_TOLERANCE = 1.0e-9
@@ -196,6 +196,8 @@ def is_stable_tp(model: StateModel, state: ChemicalState) -> bool:
     minimum and trial composition use :func:`tangent_plane_stability`.
     """
     decision = scalar_equilibrium(model, state, "decision", _DEFAULT_TOLERANCE, 40)
+    if decision is None:
+        decision = multicomponent_equilibrium(model, state, "decision", _DEFAULT_TOLERANCE, 40)
     if isinstance(decision, bool):
         return decision
     if state.composition.ndim == 1 and _trial_proves_instability(model, state):
@@ -272,13 +274,19 @@ def tangent_plane_stability(
     it combines normalized substitution
     and constrained Newton steps, then checks the curvature of the selected
     minimum. The converged interior minimum is differentiated implicitly.
+    The same multicomponent search applies to fixed multiparameter tables
+    with ideal terms. It eliminates molar volume from the Helmholtz Hessian
+    at fixed pressure and retains the feed and trial roots for implicit
+    differentiation. Unresolved searches use the general minimizer.
     See Michelsen (1982), Part I, Eqs. (11)-(13) and (19),
     doi:10.1016/0378-3812(82)85001-2. A change of minimum or phase root
     can make the derivative discontinuous.
 
     ``StabilityResult.converged`` describes the local minimization associated
     with the reported minimum. Callers should not interpret a non-converged
-    nonnegative TPD as conclusive evidence of stability.
+    nonnegative TPD as conclusive evidence of stability. On a positive
+    feed, the log-ratio search also checks potential differences when a
+    trial fraction falls below the gradient tolerance.
     """
     if state.composition.ndim != 1:
         raise ValueError("stability analysis currently accepts one composition vector")
@@ -291,6 +299,10 @@ def tangent_plane_stability(
         and minimizer == "line-search-newton"
     ):
         result = scalar_equilibrium(model, state, "stability", tolerance, max_iterations)
+        if result is None:
+            result = multicomponent_equilibrium(
+                model, state, "stability", tolerance, max_iterations
+            )
         if isinstance(result, StabilityResult):
             return result
         multifluid = binary_model(model, state)
@@ -378,6 +390,19 @@ def tangent_plane_stability(
             best_composition = composition
             best_iterations = iterations
             best_converged = converged
+
+    # For trace fractions the log-ratio gradient contains a tiny factor
+    # x_i. It can pass the stopping test even when the physical stationarity
+    # equations fail. A negative trial still proves instability in this case.
+    if (
+        best_converged
+        and minimizer == "line-search-newton"
+        and bool((best_composition <= tolerance).any())
+        and bool((z > 0).all())
+    ):
+        # Michelsen (1982), Part I, Eqs. (11)-(12), on the interior simplex.
+        difference = _reduced_potentials(log_phi, best_composition, "stable") - reference
+        best_converged = bool(difference.max() - difference.min() <= 10 * tolerance)
 
     if (
         best_converged

@@ -28,7 +28,7 @@ from torch_flash.types import ChemicalState, FlashResult, PhaseKind
 from ._binary_split import binary_split
 from ._fugacity import _equilibrium_residual, _isothermal_phases
 from ._implicit import _attach_roots, _tracked
-from ._multifluid import binary_model, phase_evaluator
+from ._multifluid import binary_model, multicomponent_equilibrium, phase_evaluator
 from ._scalar_cubic import scalar_equilibrium
 from .stability import _trial_proves_instability, tangent_plane_stability
 
@@ -211,6 +211,14 @@ def two_phase_flash(
     ``"binary-multifluid"`` on success. Two Newton corrections recover
     derivatives through second order on a smooth, separated branch.
 
+    For three or more components, fixed multiparameter tables with ideal
+    terms can use the same C++ stability and split search as cubic models
+    on CPU float64. The diagnostic is ``"multicomponent-multifluid"``.
+    The solver checks the selected density roots and local phase curvature.
+    It differentiates the equilibrium and pressure equations together on
+    a regular branch. Conflicting root selections and unresolved searches
+    return to the general solver.
+
     The reported equilibrium residual is
     ``max_i |log(K_i) - (log(phi_i^L) - log(phi_i^V))|``. A converged
     Rachford--Rice solve is necessary but is not by itself evidence of phase
@@ -222,6 +230,8 @@ def two_phase_flash(
     if initial_k_values is None and max_iterations == 100:
         mode = "flash" if check_stability else "split"
         result = scalar_equilibrium(model, state, mode, tolerance, max_iterations)
+        if result is None:
+            result = multicomponent_equilibrium(model, state, mode, tolerance, max_iterations)
         if isinstance(result, FlashResult):
             return result
     if check_stability and not _trial_proves_instability(model, state):

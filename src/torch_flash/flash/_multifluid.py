@@ -1,16 +1,27 @@
-"""Numerical callbacks for scalar binary multiparameter equilibrium searches."""
+"""Scalar multiparameter equilibrium searches and their implicit derivatives."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch import Tensor
 
+from torch_flash.components import ComponentSet
+from torch_flash.eos import _helmholtz_cpu
 from torch_flash.eos.multiparameter import MultiparameterEOS
 from torch_flash.exceptions import ConvergenceError
-from torch_flash.types import ChemicalState, PhaseKind, StabilityResult
+from torch_flash.initialization import wilson_k_values
+from torch_flash.properties import identify_flash_phases
+from torch_flash.properties.state import _assemble_phase_properties
+from torch_flash.types import (
+    ChemicalState,
+    FlashResult,
+    PhaseKind,
+    PhaseProperties,
+    StabilityResult,
+)
 
 from ._binary_tpd import minimize_tpd
 
@@ -114,3 +125,193 @@ def binary_stability(
         trial = torch.stack((fraction, 1.0 - fraction))
         distance = torch.dot(trial, potentials(trial) - reference)
     return StabilityResult(bool(distance >= -10 * tolerance), distance, trial, iterations, True)
+
+
+def _linearize(ctx: Any) -> tuple[Tensor, Tensor]:
+    """Differentiate the two homogeneous states at their selected density roots."""
+    rows, inputs = ctx.saved_tensors
+    model: MultiparameterEOS = ctx.model
+    if not ctx.kernel.current(model._buffers, True):
+        raise RuntimeError("Helmholtz coefficients changed between forward and backward")
+
+    def energy(t: Tensor, v: Tensor, x: Tensor) -> Tensor:
+        return model._reduced_energy_from_amounts(t, v, x).sum()
+
+    def equations(solution: Tensor, state: Tensor) -> Tensor:
+        t, pressure, feed = state[0], state[1], state[2:]
+        n = feed.numel()
+        x, log_phi, fields = solution.split((n, n, 3), dim=1)
+        z, enthalpy, amount = fields.unbind(1)
+        volume = z * model.gas_constant * t / pressure
+
+        # Kunz & Wagner (2012), Eq. (18), Tables B1 and B3. Differentiate
+        # extensive A^r/(RT) on a one-mole basis for both phases at once.
+        dt, dv, dn = torch.func.grad(energy, argnums=(0, 1, 2))(t.expand_as(z), volume, x)
+        eos = (
+            z - 1 + volume * dv,
+            enthalpy - z + 1 + t * dt,
+            (log_phi + z.log()[:, None] - dn).flatten(),
+        )
+        potentials = x.log() + log_phi
+        difference = potentials[1] - potentials[0]
+        if ctx.split:
+            # Michelsen (1982), Part II, Eq. (5) and component balances.
+            # The two unit sums and all balances also imply sum(amount)=1.
+            conditions = (difference, amount @ x - feed, x.sum(1) - 1)
+        else:
+            # Part I, Eqs. (11)-(12). At an interior stationary point
+            # every potential difference equals the common TPD.
+            conditions = (
+                x[0] - feed,
+                difference - amount[1],
+                torch.stack((x[1].sum() - 1, amount[0] - 1)),
+            )
+        return torch.cat((*eos, *conditions))
+
+    jacobian, forcing = torch.func.jacrev(equations, argnums=(0, 1))(rows, inputs)
+    return jacobian.flatten(1), forcing
+
+
+class _Equilibrium(torch.autograd.Function):
+    """Attach the implicit differential to the solution, including higher orders."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(
+        inputs: Tensor,
+        model: MultiparameterEOS,
+        mode: str,
+        tolerance: float,
+        limit: int,
+    ) -> tuple[Tensor, bool, int, int, float | None, Any]:
+        # Only forward sees unwrapped tensor storage under torch.func.
+        kernel = _helmholtz_cpu._kernel(model, with_ideal=True)
+        if kernel is None:
+            raise ValueError("Multifluid tables need tensor evaluation")
+        t, p = inputs[:2].unbind()
+        wilson = wilson_k_values(cast(ComponentSet, model), t, p)
+        # The discrete search is outside AD. Its initial guesses do not
+        # enter the implicit equations on a fixed, converged branch.
+        rows, split, iterations, count, curvature = kernel.equilibrium(
+            float(t), float(p), inputs[2:].tolist(), wilson.tolist(), mode, tolerance, limit
+        )
+        return torch.from_numpy(rows), split, iterations, count, curvature, kernel
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple[Any, ...]) -> None:
+        state, ctx.model, mode, _, _ = inputs
+        rows, ctx.split, _, _, _, ctx.kernel = output
+        if mode == "decision":
+            ctx.mark_non_differentiable(rows)
+            return
+        # Save the output itself. A higher derivative must include the
+        # motion of the solution whenever the Jacobian is differentiated.
+        ctx.save_for_backward(rows, state)
+        ctx.save_for_forward(rows, state)
+
+    @staticmethod
+    def backward(ctx: Any, gradient: Tensor, *unused: Any) -> tuple[Any, ...]:
+        jacobian, forcing = _linearize(ctx)
+        adjoint = torch.linalg.solve(jacobian.T, -gradient.flatten())
+        return forcing.T @ adjoint, None, None, None, None
+
+    @staticmethod
+    def jvp(ctx: Any, direction: Tensor, *unused: Any) -> tuple[Any, ...]:
+        if not ctx.saved_tensors:
+            return (None,) * 6
+        jacobian, forcing = _linearize(ctx)
+        tangent = torch.linalg.solve(jacobian, -(forcing @ direction))
+        return tangent.view_as(ctx.saved_tensors[0]), None, None, None, None, None
+
+
+def multicomponent_equilibrium(
+    model: object, state: ChemicalState, mode: str, tolerance: float, limit: int
+) -> FlashResult | StabilityResult | bool | None:
+    """Try the shared Eigen search for fixed multifluid tables on CPU float64."""
+    if type(model) is not MultiparameterEOS or len(model.names) < 3:
+        return None
+    t, p, feed = state.temperature, state.pressure, state.composition
+    if (
+        torch.compiler.is_compiling()
+        or not hasattr(_helmholtz_cpu.Kernel, "equilibrium")
+        or not model.has_ideal_terms
+        or t.ndim
+        or p.ndim
+        or feed.shape != (len(model.names),)
+        or any(v.dtype != torch.float64 or v.device.type != "cpu" for v in (t, p, feed))
+        or {
+            "select_z",
+            "log_fugacity_coefficients",
+            "molar_volume",
+            "_phase_values",
+            "reducing_functions",
+            "_reduced_chemical_potentials",
+            "_bracketed_log_densities",
+            "_admissible_density_roots",
+        }.intersection(vars(model))
+    ):
+        return None
+    # A model constructed within a transform may have storage-free buffers.
+    # Its coefficients must remain in the tensor equations as well.
+    if _helmholtz_cpu._transformed() and any(
+        torch._C._functorch.is_functorch_wrapped_tensor(b) for b in model.buffers()
+    ):
+        return None
+    inputs = torch.cat((t[None], p[None], feed))
+    try:
+        rows, split, iterations, count, curvature, _ = _Equilibrium.apply(
+            inputs, model, mode, tolerance, limit
+        )
+    except ValueError:
+        # A missing density root, singular minimum or unresolved split
+        # must return to the general solver, never become a stable feed.
+        return None
+    if mode == "decision":
+        return bool(rows[0, 0] >= -1e-8)
+
+    n = feed.numel()
+    x, log_phi, fields = rows.split((n, n, 3), dim=1)
+    z, enthalpy, amount = fields.unbind(1)
+    distance = amount[1]
+    if mode == "stability":
+        return StabilityResult(bool(distance >= -10 * tolerance), distance, x[1], iterations, True)
+
+    def phase(i: int, kind: PhaseKind) -> PhaseProperties:
+        phase_state = ChemicalState(t, p, x[i]) if split else state
+        rt = model.gas_constant * t
+        return _assemble_phase_properties(
+            model,
+            phase_state,
+            kind,
+            z[i],
+            z[i] * rt / p,
+            log_phi[i],
+            None if split else enthalpy[i] * rt,
+        )
+
+    solver = "multicomponent-multifluid"
+    if not split:
+        return FlashResult(
+            feed.new_ones(1),
+            (phase(0, "stable"),),
+            True,
+            iterations,
+            distance.clamp_min(0),
+            True,
+            {"solver": solver, "minimum_tpd": float(distance.detach())},
+        )
+    liquid, vapor = phase(0, "liquid"), phase(1, "vapor")
+    mismatch = (liquid.log_fugacities - vapor.log_fugacities).abs().max()
+    balance = (amount[0] * liquid.composition + amount[1] * vapor.composition - feed).abs().max()
+    if not bool((mismatch <= tolerance) & (balance <= 1e-13)):
+        return None
+    return FlashResult(
+        amount,
+        identify_flash_phases((liquid, vapor)),
+        True,
+        iterations,
+        mismatch,
+        curvature > 1e-10,
+        {"solver": solver, "rachford_rice_iterations": count, "minimum_phase_curvature": curvature},
+    )

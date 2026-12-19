@@ -837,6 +837,50 @@ increased peak live storage for some binary calls. The notebook shows
 these costs alongside the gains. The two-GPU measurements cover
 independent states with inputs already on each device.
 
+### Scalar stability and TP flash for multicomponent Helmholtz models
+
+For a single CPU float64 state with at least three components, GERG-2008
+and EOS-CG-2021 can use the same C++ search as the cubic models.
+Both the portable and LibTorch builds provide it. Use the usual
+`tangent_plane_stability` and `two_phase_flash` calls with the default
+initialization. A flash that uses this search reports
+`result.diagnostics["solver"] == "multicomponent-multifluid"`.
+
+For each trial composition, the model selects a density root and evaluates
+the fugacity coefficients from the residual Helmholtz energy. The stability
+search checks the pressure slope and total isochoric heat capacity before
+comparing Gibbs energies. At constant temperature and pressure, the solver
+eliminates volume from the Helmholtz Hessian and projects the result onto
+the composition simplex. Eigen solves the Newton equations and computes
+the lowest eigenvalue of this projected Hessian. A positive eigenvalue
+establishes local curvature only.
+
+The flash checks the component balances, the log fugacity residual and the
+separation of the two phases. If either phase occupies a different density
+root from the one selected by the Gibbs criterion, the general solver
+repeats the calculation using the requested liquid and vapor branches.
+This can occur in cold, carbon-dioxide-rich mixtures with several density
+roots. Inspect the phase volumes and stability diagnostics before using
+such a split.
+
+On a smooth branch, PyTorch differentiates the pressure equations together
+with either the stationary tangent-plane conditions or the two-phase
+balances and fugacity equalities. Higher derivatives include the motion
+of both density roots. A change of phase count, root or local minimum can
+make these derivatives discontinuous. Trainable coefficients, custom
+initial estimates and unsupported states retain the tensor solver.
+
+For a reproducible two-phase check, use carbon dioxide, nitrogen and
+methane in that order, with mole fractions (0.95, 0.01, 0.04) at 295 K
+and 7 MPa. With the packaged parameters, the vapor mole fraction is
+approximately 0.31625 for GERG-2008 and 0.31736 for EOS-CG-2021.
+The regression in `tests/test_flash_multifluid.py` checks both phases
+against a tensor solve initialized with explicit Wilson ratios. It also
+checks pressure, fugacity equality and component balances. These are
+numerical verification cases. When timing them, measure the full TPD
+minimum separately from the flash. A flash can start the phase split
+as soon as a negative trial establishes instability.
+
 ### Scalar stability and TP flash across cubic models
 
 The scalar CPU solver supports PR76, PR78 and SRK in float64 with

@@ -41,6 +41,7 @@ _overrides = frozenset(
         "residual_helmholtz_properties",
         "alpha_residual",
         "_alpha_residual_normalized",
+        "_reduced_energy_from_amounts",
         "alpha_residual_delta",
         "alpha_ideal",
         "_alpha_ideal_normalized",
