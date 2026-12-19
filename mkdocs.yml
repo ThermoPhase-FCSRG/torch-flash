@@ -132,6 +132,7 @@ nav:
           - CO2 pre-salt model comparison: validation-reports/34-co2-presalt-all-models.md
           - Trust-Region phase envelopes: validation-reports/35-nichita-trust-region-phase-envelopes.md
           - Transport properties: validation-reports/36-transport-properties.md
+          - Normal hydrogen viscosity: validation-reports/51-normal-hydrogen-viscosity.md
   - Reference:
       - Model scope: model-scope.md
       - Scientific references: references.md

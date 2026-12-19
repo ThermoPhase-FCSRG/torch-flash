@@ -23,6 +23,7 @@ Published model sets are separate YAML documents under
 
 | Identifier | Contents |
 |---|---|
+| `transport.muzny-2013-normal-hydrogen` | Normal hydrogen viscosity with the 2022 erratum |
 | `cubic.srk-1972` | SRK constants and alpha coefficients |
 | `cubic.pr-1976` | original PR constants and alpha coefficients |
 | `cubic.pr-1978` | PR high-acentric-factor extension |
@@ -911,6 +912,16 @@ model-specific units. The bundled `transport.pedersen-2024` document contains
 the chapter 10 methane-reference, viscosity, thermal-conductivity,
 surface/interfacial-tension, and n-paraffin-diffusion constants used by the
 public transport functions.
+
+`transport.muzny-2013-normal-hydrogen` (alias `muzny`, version
+`2013-erratum-2022`) stores the scales and coefficients of the
+[normal hydrogen correlation](theory/transport-properties.md#normal-hydrogen).
+The arrays `a` and `b` use ascending powers of \(\ln T^*\) and \(1/T^*\),
+respectively. The six entries of `c` follow Table 4 in order, with the
+first converted to Pa·s. The density scale and Avogadro constant are
+specific to the [erratum](https://doi.org/10.1021/acs.jced.2c00523).
+`evaluate_muzny_normal_hydrogen_viscosity` accepts a bundled identifier,
+a compatible YAML path or a `ModelParameterSet` via `parameter_set`.
 
 Fit-ready quantities remain explicit function arguments. For example,
 `lbc_viscosity(..., coefficients=...)` accepts the five LBC coefficients, and
