@@ -644,12 +644,33 @@ def test_muzny_hydrogen_experimental_tables(num_regression):
         for row, outside in zip(measurements, absolute > uncertainty, strict=True)
         if outside
     ] == ["11", "15", "16", "20"]
+    # The generic component entry has no critical volume. Use the physical
+    # value from Leachman (2009), Table 7, without fitting transport data.
+    components = component_set(("hydrogen",), dtype=DTYPE)
+    z = torch.ones_like(t)[:, None]
+    vc = eos.critical_density.reciprocal().reshape(1)
+    assert vc.item() == 1.0 / 15508.0
     results = {}
+    predictions = {
+        "muzny": eta,
+        "lee": lee_gas_viscosity(t, rho, eos.molar_mass),
+        "lbc": lbc_viscosity(t, volume.reciprocal(), z, components, critical_volume=vc),
+        "pedersen": corresponding_states_viscosity(t, p, z, components, phase="vapor"),
+    }
+    for family, factory in (("pr76", peng_robinson_1976), ("srk", soave_redlich_kwong)):
+        cubic = factory(components)
+        v = cubic.molar_volume(t, p, z, phase="stable")
+        torch.testing.assert_close(cubic.pressure(t, v, z), p, rtol=1e-10, atol=0)
+        predictions[family] = friction_theory_viscosity(
+            t, p, z, cubic, phase="stable", critical_volume=vc
+        )
     for name, predicted in (
-        ("muzny", eta),
+        *predictions.items(),
         ("coolprop", column(software, "coolprop_viscosity_Pa_s")),
         ("neqsim", column(software, "neqsim_viscosity_Pa_s")),
     ):
+        assert predicted.shape == observed.shape
+        assert torch.all(torch.isfinite(predicted) & (predicted > 0))
         error = 100.0 * (predicted / observed - 1.0)
         for source in ("betken2024", "betken2025", "owuna2024", "sakoda2015"):
             mask = torch.tensor([row["source"] == source for row in measurements])
