@@ -432,12 +432,16 @@ def test_five_component_multifluid_permutation_and_closure():
 
 
 @_NATIVE_MULTIFLUID
-def test_cold_multifluid_minimum_and_conflicting_density_roots():
-    model = gerg2008(("carbon_dioxide", "hydrogen", "nitrogen"))
+@pytest.mark.parametrize("factory", (gerg2008, eoscg2021), ids=("gerg", "eoscg"))
+def test_cold_multifluid_minimum_and_conflicting_density_roots(
+    factory, num_regression, monkeypatch
+):
+    model = factory(("carbon_dioxide", "hydrogen", "nitrogen"))
     state = _tp(torch.tensor([260.0, 4.0, 0.94, 0.05, 0.01], dtype=DTYPE))
-    minimum = tangent_plane_stability(model, state)
-    assert not minimum.stable and minimum.minimum_tpd < -2.58
-    _verify_minimum(model, state, minimum)
+    if factory is gerg2008:
+        minimum = tangent_plane_stability(model, state)
+        assert not minimum.stable and minimum.minimum_tpd < -2.58
+        _verify_minimum(model, state, minimum)
     # The explicit liquid branch differs from the Gibbs-selected homogeneous
     # root here. The general flash retains its phase-specific initialization.
     result = two_phase_flash(model, state)
@@ -445,6 +449,69 @@ def test_cold_multifluid_minimum_and_conflicting_density_roots():
     liquid = result.phases[0]
     stable = model.molar_volume(state.temperature, state.pressure, liquid.composition, "stable")
     assert stable > 2 * liquid.molar_volume
+    assert not result.stable and result.diagnostics["density_root_conflict"]
+    assert result.diagnostics["liquid_reduced_gibbs_gap"] > 0
+    assert result.diagnostics["liquid_branch_curvature"] > 0
+    assert result.diagnostics["liquid_gibbs_root_curvature"] < 0
+    assert result.residual_norm < 1e-8
+    vapor = result.phases[1]
+    compositions = torch.stack((liquid.composition, vapor.composition))
+    torch.testing.assert_close(
+        result.phase_fractions @ compositions, state.composition, rtol=0, atol=5e-15
+    )
+    torch.testing.assert_close(liquid.log_fugacities, vapor.log_fugacities, rtol=0, atol=1e-8)
+    t, p = state.temperature, state.pressure
+    densities = torch.stack((liquid.molar_volume.reciprocal(), stable.reciprocal()))
+    assert result.diagnostics["liquid_gibbs_root_density"] == float(densities[1])
+    # Both liquid candidates pass the homogeneous tests. The large pressure
+    # slope at the EOS-CG interior crossing amplifies density rounding.
+    pressures, _, slopes = model.pressure_and_derivatives(t, densities, liquid.composition)
+    torch.testing.assert_close(pressures, p.expand_as(pressures), rtol=1e-9, atol=0)
+    assert (slopes > 0).all()
+    assert (model.molar_heat_capacity_cv(t, densities, liquid.composition) > 0).all()
+
+    # Gernert, Jäger & Span (2014), Eqs. (51)-(52). Follow the isotherm
+    # beyond each root. A single positive slope misses the interior loop.
+    def outer_branch(x, start, stop, sign):
+        grid = torch.linspace(start, stop, 60, dtype=t.dtype)
+        slope = model.pressure_and_derivatives(t, grid, x)[2]
+        curvature = model.pressure_hessian(t, grid, x)[:, 1, 1]
+        return bool((slope > 0).all() & (sign * curvature > 0).all())
+
+    upper = 3 * model.reducing_functions(liquid.composition)[1]
+    assert outer_branch(liquid.composition, densities[0], upper, 1)
+    assert not outer_branch(liquid.composition, densities[1], upper, 1)
+    assert outer_branch(vapor.composition, 1e-3, vapor.molar_volume.reciprocal(), -1)
+    num_regression.check(
+        {
+            "density": densities.numpy(),
+            "min_curvature": [
+                result.diagnostics["liquid_branch_curvature"],
+                result.diagnostics["liquid_gibbs_root_curvature"],
+            ],
+            "phase_fractions": result.phase_fractions.numpy(),
+        },
+        default_tolerance={"rtol": 1e-8, "atol": 1e-12},
+    )
+
+    # The interior and outer liquid roots enclose a mechanically unstable
+    # crossing. A negative slope cannot define an isobaric minimum.
+    grid = torch.linspace(0.99 * densities[1], 1.01 * densities[0], 191, dtype=t.dtype)
+    roots = model._bracketed_log_densities(
+        grid.log(), model._density_residual(t, p, liquid.composition)
+    ).exp()
+    assert len(roots) == 3
+    assert model.pressure_and_derivatives(t, roots[1], liquid.composition)[2] < 0
+    with pytest.raises(ConvergenceError, match="unstable root"):
+        _multifluid._minimum_isobaric_curvature(model, t, roots[1], liquid.composition)
+
+    def absent_root(*args):
+        raise ConvergenceError("no locally admissible density root")
+
+    monkeypatch.setattr(model, "molar_volume", absent_root)
+    assert _multifluid.density_root_conflicts(model, state, result.phases) == {
+        "density_root_check_failed": True
+    }
 
 
 def test_trace_fraction_cannot_hide_failed_tpd_stationarity():

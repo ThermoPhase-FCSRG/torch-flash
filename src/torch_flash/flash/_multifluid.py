@@ -316,6 +316,65 @@ class _Equilibrium(torch.autograd.Function):
         return tangent.view_as(ctx.saved_tensors[0]), None, None, None, None, None
 
 
+def _minimum_isobaric_curvature(
+    model: MultiparameterEOS, t: Tensor, rho: Tensor, x: Tensor
+) -> Tensor:
+    """Lowest eigenvalue of the reduced Gibbs Hessian along e_i - e_last."""
+    # Kunz & Wagner (2012), Eqs. (10)-(11), Table B3. Include the ideal
+    # contribution to d(mu/RT)/d(rho_i) before eliminating density at dP=0.
+    h = model.residual_helmholtz_density_hessian(t, rho * x) * (rho / (model.gas_constant * t))
+    h = h + torch.diag(x.reciprocal())
+    # Gibbs-Duhem at fixed T gives dP = rho x^T dmu. The denominator is
+    # the isothermal pressure slope divided by RT on this density root.
+    cross = h @ x
+    stiffness = x @ cross
+    if not bool(torch.isfinite(stiffness) & (stiffness > 0)):
+        raise ConvergenceError("Cannot eliminate density at a singular or unstable root")
+    g = h - torch.outer(cross, cross) / stiffness
+    projected = g[:-1, :-1] - g[-1:, :-1] - g[:-1, -1:] + g[-1, -1]
+    eigenvalues: Tensor = torch.linalg.eigvalsh(projected)
+    return eigenvalues[0]
+
+
+@torch.no_grad()
+def density_root_conflicts(
+    model: MultiparameterEOS, state: ChemicalState, phases: tuple[PhaseProperties, ...]
+) -> dict[str, float | int | bool | str]:
+    """Diagnose a split on explicit branches independently of its fugacity residual."""
+    t, p = state.temperature, state.pressure
+    details: dict[str, float | int | bool | str] = {}
+    for phase in phases:
+        x, volume = phase.composition, phase.molar_volume
+        try:
+            selected = model.molar_volume(t, p, x, "stable")
+            # Same Z comparison as the native search. At lower precision
+            # allow for rounding of both compressibility factors.
+            rt = model.gas_constant * t
+            if bool(
+                ((selected - volume) * p / rt).abs() <= max(1e-10, 8 * torch.finfo(x.dtype).eps)
+            ):
+                continue
+            # Kunz & Wagner (2012), Table B1. At common T, P and x the
+            # ideal-gas reference cancels from the difference in Gibbs energy.
+            z = p * selected / rt
+            g = model.residual_helmholtz_rt(t, selected, x) + z - 1 - z.log()
+            key = phase.kind
+            details["density_root_conflict"] = True
+            details[f"{key}_gibbs_root_density"] = float(selected.reciprocal())
+            details[f"{key}_reduced_gibbs_gap"] = float(phase.reduced_residual_gibbs_energy - g)
+            details[f"{key}_branch_curvature"] = float(
+                _minimum_isobaric_curvature(model, t, volume.reciprocal(), x)
+            )
+            details[f"{key}_gibbs_root_curvature"] = float(
+                _minimum_isobaric_curvature(model, t, selected.reciprocal(), x)
+            )
+        except (ConvergenceError, torch.linalg.LinAlgError):
+            # A missing competing root or singular curvature cannot certify
+            # stability. Keep the branch values and convergence diagnostics.
+            details["density_root_check_failed"] = True
+    return details
+
+
 def multicomponent_equilibrium(
     model: object, state: ChemicalState, mode: str, tolerance: float, limit: int
 ) -> FlashResult | StabilityResult | bool | None:

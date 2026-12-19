@@ -28,7 +28,12 @@ from torch_flash.types import ChemicalState, FlashResult, PhaseKind
 from ._binary_split import binary_split
 from ._fugacity import _equilibrium_residual, _isothermal_phases
 from ._implicit import _attach_roots, _tracked
-from ._multifluid import binary_model, multicomponent_equilibrium, phase_evaluator
+from ._multifluid import (
+    binary_model,
+    density_root_conflicts,
+    multicomponent_equilibrium,
+    phase_evaluator,
+)
 from ._scalar_cubic import scalar_equilibrium
 from .stability import _trial_proves_instability, tangent_plane_stability
 
@@ -217,7 +222,14 @@ def two_phase_flash(
     The solver checks the selected density roots and local phase curvature.
     It differentiates the equilibrium and pressure equations together on
     a regular branch. Conflicting root selections and unresolved searches
-    return to the general solver.
+    return to the general solver. For a converged multicomponent
+    multiparameter split with positive fractions and ideal terms, the
+    general solver compares each explicit branch with the homogeneous
+    Gibbs choice. A conflict or failed comparison sets ``stable=False``
+    without changing ``converged``. The diagnostics report the competing
+    density in mol/m³, the branch minus competing Gibbs energy divided
+    by RT and both minimum projected curvatures. Root selection and
+    stability against composition fluctuations are distinct tests.
 
     The reported equilibrium residual is
     ``max_i |log(K_i) - (log(phi_i^L) - log(phi_i^V))|``. A converged
@@ -340,14 +352,27 @@ def two_phase_flash(
         warnings.warn(message, ConvergenceWarning, stacklevel=2)
     fractions = torch.stack((rr.liquid_fraction, rr.vapor_fraction))
     identified_phases = identify_flash_phases((liquid, vapor))
+    diagnostics: dict[str, float | int | bool | str] = {"rachford_rice_iterations": rr.iterations}
+    stable = converged
+    if (
+        converged
+        and type(model) is MultiparameterEOS
+        and len(model.names) >= 3
+        and state.temperature.ndim == state.pressure.ndim == 0
+        and model.has_ideal_terms
+        and bool((z > 0).all())
+    ):
+        conflicts = density_root_conflicts(model, state, (liquid, vapor))
+        diagnostics.update(conflicts)
+        stable = not conflicts
     return FlashResult(
         fractions,
         identified_phases,
         converged,
         iteration,
         residual_norm,
-        converged,
-        {"rachford_rice_iterations": rr.iterations},
+        stable,
+        diagnostics,
     )
 
 
