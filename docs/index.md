@@ -155,7 +155,7 @@ thermal = thermal_properties(
 )
 ```
 
-Version 0.1 is an alpha research release. Read [model scope](model-scope.md)
+`torch-flash` is alpha-stage research software. Read [model scope](model-scope.md)
 before selecting a model and [validation](validation.md) before relying on it
 outside the tested range.
 The [Getting Started guide](getting-started.md) gives complete runnable
