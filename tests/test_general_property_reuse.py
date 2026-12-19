@@ -162,3 +162,83 @@ def test_external_model_keeps_public_methods_and_one_fugacity_evaluation():
         rtol=1e-12,
         atol=1e-12,
     )
+
+
+def test_cpa_mixing_enthalpy_shares_pure_references(monkeypatch, num_regression):
+    model = cpa_folas_2005(("water", "methanol"))
+    t = torch.tensor(350.0, dtype=torch.float64)
+    p = t.new_tensor(1e5)
+    amounts = t.new_tensor([[[1, 0], [1, 1]], [[1, 3], [0, 1]]]).transpose(0, 1)
+    solve = Mock(wraps=model.molar_volume)
+    monkeypatch.setattr(model, "molar_volume", solve)
+    result = molar_enthalpy_of_mixing(model, t, p, amounts, "vapor")
+    assert solve.call_count == result.numel() + model.ncomponents
+    assert result.shape == amounts.shape[:-1]
+    torch.testing.assert_close(result.diagonal(), t.new_zeros(2), rtol=0, atol=1e-10)
+    scalar = molar_enthalpy_of_mixing(model, t, p, amounts[0, 1], "vapor")
+    torch.testing.assert_close(result[0, 1], scalar, rtol=0, atol=0)
+
+    def departure(x):
+        return phase_properties(model, ChemicalState(t, p, x), "vapor").residual_enthalpy
+
+    # Independent evaluation on a unit-mole basis at x_water = 1/4.
+    pure = torch.stack([departure(row) for row in torch.eye(2, dtype=t.dtype)])
+    fractions = amounts / amounts.sum(-1, keepdim=True)
+    x = fractions[0, 1]
+    torch.testing.assert_close(scalar, departure(x) - x @ pure, rtol=1e-12, atol=1e-10)
+    num_regression.check(
+        {
+            "water_fraction": fractions[..., 0].flatten().numpy(),
+            "mixing_enthalpy_J_mol": result.flatten().numpy(),
+        },
+        default_tolerance={"rtol": 1e-10, "atol": 1e-10},
+    )
+
+
+def test_cpa_mixing_enthalpy_matches_temperature_tangent_and_fitted_derivatives(monkeypatch):
+    model = cpa_folas_2005(("water", "methanol"), trainable=True)
+    t = torch.tensor(350.0, dtype=torch.float64, requires_grad=True)
+    p = t.new_tensor(1e5, requires_grad=True)
+    amounts = t.new_tensor([1.0, 1.0], requires_grad=True)
+    actual = molar_enthalpy_of_mixing(model, t, p, amounts, "vapor")
+
+    # An instance override must use the public fugacity method and its
+    # forward-mode temperature tangent for each of the three states.
+    coefficients = Mock(wraps=model.log_fugacity_coefficients)
+    monkeypatch.setattr(model, "log_fugacity_coefficients", coefficients)
+    expected = molar_enthalpy_of_mixing(model, t, p, amounts, "vapor")
+    assert coefficients.call_count == 3
+    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-10)
+    inputs = t, p, amounts, model.mixing.raw_kij
+    gradients = torch.autograd.grad(actual, inputs, create_graph=True)
+    reference = torch.autograd.grad(expected, inputs, create_graph=True)
+    torch.testing.assert_close(gradients, reference, rtol=1e-11, atol=1e-12)
+    torch.testing.assert_close(
+        torch.autograd.grad(gradients[0], inputs),
+        torch.autograd.grad(reference[0], inputs),
+        rtol=1e-11,
+        atol=1e-12,
+    )
+
+
+def test_multiparameter_mixing_enthalpy_preserves_state_and_fit_derivatives(monkeypatch):
+    model = gerg2008(("methane", "nitrogen"), trainable=True)
+    t = torch.tensor(320.0, dtype=torch.float64, requires_grad=True)
+    p = t.new_tensor(2e6, requires_grad=True)
+    amounts = t.new_tensor([[[8, 2], [1, 3]], [[1, 1], [1, 9]]], requires_grad=True)
+    solve = Mock(wraps=model.molar_volume)
+    monkeypatch.setattr(model, "molar_volume", solve)
+    result = molar_enthalpy_of_mixing(model, t, p, amounts, "vapor")
+    solve.assert_called_once()
+    assert solve.call_args.args[2].shape == (6, 2)
+    expected = torch.stack(
+        [molar_enthalpy_of_mixing(model, t, p, row, "vapor") for row in amounts.flatten(0, 1)]
+    ).reshape(2, 2)
+    torch.testing.assert_close(result, expected, rtol=1e-11, atol=1e-10)
+    inputs = t, p, amounts, model.pure_n
+    torch.testing.assert_close(
+        torch.autograd.grad(result.sum(), inputs),
+        torch.autograd.grad(expected.sum(), inputs),
+        rtol=1e-11,
+        atol=1e-10,
+    )

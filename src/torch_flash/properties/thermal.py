@@ -15,7 +15,7 @@ import torch
 from torch import Tensor
 
 from torch_flash.constants import STANDARD_PRESSURE
-from torch_flash.eos import CubicEOS
+from torch_flash.eos import CPAEOS, CubicEOS, MultiparameterEOS
 from torch_flash.exceptions import InvalidStateError
 from torch_flash.properties.state import (
     StateModel,
@@ -130,7 +130,8 @@ def molar_enthalpy_of_mixing(
     composition
         Nonnegative mole fractions with components on the final axis. Leading
         dimensions are evaluated as a batch of independent compositions at
-        the supplied temperature and pressure.
+        the supplied temperature and pressure. CPA solves each composition
+        separately and shares the pure-component references across the batch.
     phase
         Root-selection request applied independently to the mixture and every
         pure-component reference state.
@@ -204,12 +205,26 @@ def molar_enthalpy_of_mixing(
     )
 
     def residual_enthalpy(x: Tensor) -> Tensor:
+        if (
+            type(model) is CPAEOS
+            and _has_shared_root(model)
+            and solve_temperature.dtype == model.critical_temperature.dtype
+        ):
+            return _caloric_phase_values(model, solve_temperature, solve_pressure, x, phase)[3]
         return _residual_terms(model, solve_temperature, solve_pressure, x, phase)[0]
 
-    if type(model) is CubicEOS:
-        # One temperature tangent covers both the mixtures and pure references.
+    # Multiparameter models use a separate scalar root search. Preserve
+    # that branch for a single mixture and only combine existing batches.
+    if type(model) in (CubicEOS, CPAEOS) or (
+        type(model) is MultiparameterEOS and normalized.ndim > 1
+    ):
         combined = torch.cat((normalized.reshape(-1, component_count), pure_compositions))
-        enthalpies = residual_enthalpy(combined)
+        if type(model) is CPAEOS:
+            # The CPA volume solver accepts one composition at a time.
+            enthalpies = torch.stack([residual_enthalpy(row) for row in combined])
+        else:
+            # One temperature tangent covers both the mixtures and pure references.
+            enthalpies = residual_enthalpy(combined)
         mixture_enthalpy = enthalpies[:-component_count].reshape(normalized.shape[:-1])
         pure_enthalpies = enthalpies[-component_count:]
     else:
