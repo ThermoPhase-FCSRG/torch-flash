@@ -82,6 +82,36 @@ def test_batched_tangent_plane_stability_matches_scalar_classification(
     assert batched_custom.iterations == 1
 
 
+def test_sparse_stability_keeps_all_starts_and_truncated_rows(binary_model):
+    # Mix early homogeneous solutions, negative TPD and slowly converging
+    # trials. The dense implementation is the oracle for every diagnostic.
+    t = torch.linspace(220.0, 470.0, 512, dtype=torch.float64)
+    state = ChemicalState(t, torch.full_like(t, 3e6), t.new_tensor([0.5, 0.5]))
+    for limit in (4, 40):
+        compact = batched_tangent_plane_stability(binary_model, state, max_iterations=limit)
+        with patch.object(
+            binary_model, "log_fugacity_coefficients", binary_model.log_fugacity_coefficients
+        ):
+            dense = batched_tangent_plane_stability(binary_model, state, max_iterations=limit)
+        assert compact.stable.any() and not compact.stable.all()
+        assert compact.converged.any()
+        assert bool(compact.converged.all()) == (limit == 40)
+        torch.testing.assert_close(vars(compact), vars(dense), rtol=0, atol=0)
+
+    # An additive reference shift must cancel between the feed and every
+    # active trial, including after compaction.
+    original = binary_model._fixed_tp_log_phi
+
+    def shifted_reference(temperature, pressure):
+        evaluate = original(temperature, pressure)
+        return lambda x, phase: evaluate(x, phase) + 0.3
+
+    with patch.object(binary_model, "_fixed_tp_log_phi", shifted_reference):
+        shifted = batched_tangent_plane_stability(binary_model, state, max_iterations=40)
+    torch.testing.assert_close(shifted.stable, dense.stable)
+    torch.testing.assert_close(shifted.minimum_tpd, dense.minimum_tpd, rtol=0, atol=1e-13)
+
+
 def test_batched_tangent_plane_stability_validates_inputs(
     binary_model, single_state_batch, subtests
 ):
@@ -154,6 +184,11 @@ def test_batch_matches_separate_phases_and_gradients(binary_components, rule, su
             assert result.iterations > 1 and bool(result.converged.all())
             value = result.residual_norm
         inputs = (temperature, pressure, feed, *model.parameters())
+        if operation == "substitution":
+            # Both phases use the stable root here. Check the shared
+            # evaluation through mixed T, P, feed and parameter derivatives.
+            gradient = torch.autograd.grad(value.sum(), inputs, create_graph=True)
+            return vars(result), (gradient, torch.autograd.grad(gradient[0].sum(), inputs))
         return vars(result), torch.autograd.grad(value.sum(), inputs)
 
     original = model.log_fugacity_coefficients

@@ -1,7 +1,7 @@
 """Batched stability-tested one-, two-, and three-phase grid flashes.
 
 The fast hierarchy combines tangent-plane stability, vectorized two-phase
-flash, sparse Gibbs-allocation minimization, and autodiff Newton refinement.
+flash, sparse Gibbs-allocation minimization, and Newton refinement.
 A full multistart Gibbs calculation remains available as a correctness oracle.
 """
 
@@ -19,17 +19,20 @@ from torch import Tensor
 
 from torch_flash.components import ComponentSet
 from torch_flash.exceptions import InvalidStateError
+from torch_flash.flash._binary_cubic import coefficients
 from torch_flash.flash._fugacity import (
     _fixed_tp_log_phi,
     _isothermal_phases,
     _PhaseEvaluator,
     _uses_standard_cubic_phases,
 )
+from torch_flash.flash._scalar_cubic import _can_use_native_cubic, _interaction_matrices
 from torch_flash.flash.batched import (
     batched_tangent_plane_stability,
     batched_two_phase_flash,
 )
 from torch_flash.initialization import wilson_k_values
+from torch_flash.material_balance.rachford_rice import _native
 from torch_flash.properties.state import StateModel
 from torch_flash.solvers import (
     batched_damped_newton,
@@ -122,8 +125,7 @@ class GridFlashOptions:
         Adam iterations applied simultaneously to the sparse difficult-state
         component-allocation problems.
     three_phase_newton_iterations
-        Maximum batched autodiff-Newton corrections for candidate three-phase
-        states.
+        Maximum Newton corrections per three-phase candidate.
 
     Raises
     ------
@@ -1241,7 +1243,7 @@ def _allocation_quantities(
     phase_compositions = phase_moles / phase_fractions[..., None]
     phase_compositions = torch.clamp_min(phase_compositions, 1.0e-30)
     # Gibbs-Duhem at fixed T, P (Matsoukas, CHE 524, 2019, Eq. 1.54):
-    # dG = sum(mu_i dn_i). L-BFGS needs only the first derivative in
+    # dG = sum(mu_i dn_i). Adam and L-BFGS need only the first derivative in
     # allocation logits. Differentiate the full objective at any active floor.
     hold_potentials = first_order_logits_only and bool(
         (phase_fractions > 1.0e-30).all() & (phase_compositions > 1.0e-30).all()
@@ -1332,9 +1334,9 @@ def _logits_from_phases(
     fractions: Tensor,
     compositions: Tensor,
 ) -> Tensor:
-    component_allocations = fractions[:, None] * compositions
+    component_allocations = fractions[..., None] * compositions
     component_allocations = component_allocations / component_allocations.sum(
-        dim=0,
+        dim=-2,
         keepdim=True,
     )
     return torch.log(torch.clamp_min(component_allocations, 1.0e-12))
@@ -1423,6 +1425,47 @@ def _backtrack_three_phase(
     return next_variables
 
 
+def _native_three_phase_variables(
+    model: StateModel,
+    temperatures: Tensor,
+    pressures: Tensor,
+    feeds: Tensor,
+    variables: Tensor,
+    options: GridFlashOptions,
+) -> Tensor | None:
+    """Correct ordinary CPU float64 seeds. Leave all tracked inputs in PyTorch."""
+    if not hasattr(_native, "refine_grid") or not _can_use_native_cubic(
+        model, temperatures, pressures, feeds, variables
+    ):
+        return None
+    interactions = _interaction_matrices(model, temperatures)
+    if interactions is None:
+        return None
+    # Volume translations cancel in the difference at fixed T,P. The
+    # caller evaluates the translated Gibbs energy and all residuals.
+    tables = (
+        temperatures,
+        pressures,
+        feeds,
+        variables,
+        model.critical_temperature,
+        model.critical_pressure,
+        model.acentric_factor,
+        *interactions,
+    )
+    try:
+        corrected = _native.refine_grid(
+            *(v.numpy() for v in tables),
+            coefficients(model.constants),
+            options.flash_newton_tolerance,
+            options.three_phase_newton_iterations,
+        )
+    except ValueError:
+        # Coalescing roots and unresolved linear solves use the tensor path.
+        return None
+    return torch.from_numpy(corrected)
+
+
 def _batched_refine_three_phase(
     model: StateModel,
     temperatures: Tensor,
@@ -1432,7 +1475,7 @@ def _batched_refine_three_phase(
     initial_compositions: Tensor,
     options: GridFlashOptions,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Polish independent three-phase seeds with block-diagonal autodiff Newton."""
+    """Polish independent three-phase seeds, then verify the tensor residuals."""
     log_k = torch.log(
         torch.clamp_min(
             initial_compositions[:, 1:] / initial_compositions[:, :1],
@@ -1446,6 +1489,14 @@ def _batched_refine_three_phase(
         )
     )
     variables = torch.cat((log_k, fraction_coordinates), dim=-1)
+    log_phi = _fixed_tp_log_phi(model, temperatures[:, None], pressures[:, None])
+    native = _native_three_phase_variables(
+        model, temperatures, pressures, feeds, variables, options
+    )
+    if native is not None:
+        residual, fractions, compositions, gibbs = _flash_quantities(log_phi, feeds, native, 3)
+        return fractions, compositions, gibbs, residual.abs().amax(dim=-1)
+
     variable_count = variables.shape[-1]
     identity = torch.eye(
         variable_count,
@@ -1453,7 +1504,6 @@ def _batched_refine_three_phase(
         device=variables.device,
     )
 
-    log_phi = _fixed_tp_log_phi(model, temperatures[:, None], pressures[:, None])
     vectorize = _uses_standard_cubic_phases(model)
     # Bound the simultaneous three-phase trial compositions to 45 * 1024 values.
     half_steps = None
@@ -1504,6 +1554,11 @@ def _batched_refine_three_phase(
         variables = _backtrack_three_phase(
             log_phi, feeds, current.detach(), direction.detach(), norm, active, half_steps
         )
+        # A rejected line search leaves the same Jacobian, regularization
+        # and step on the next pass. Keep the unresolved residual for the
+        # independent fallback instead of repeating an identical solve.
+        if vectorize and torch.equal(variables, current.detach()):
+            break
 
     residual, fractions, compositions, gibbs = _flash_quantities(log_phi, feeds, variables, 3)
     return (
@@ -2009,6 +2064,37 @@ def solve_batched_binary_three_phase_invariants(
     )
 
 
+def _invariant_matches(
+    invariant: BinaryThreePhaseInvariant, temperature: Tensor, pressure: Tensor
+) -> Tensor:
+    """Apply identical SI tolerances to scalar and batched invariant checks."""
+    return torch.isclose(
+        temperature, invariant.temperature, rtol=1.0e-10, atol=1.0e-8
+    ) & torch.isclose(pressure, invariant.pressure, rtol=1.0e-10, atol=1.0e-3)
+
+
+def _binary_invariant_indices(
+    invariants: tuple[BinaryThreePhaseInvariant, ...],
+    temperatures: Tensor,
+    pressures: Tensor,
+    feeds: Tensor,
+    options: GridFlashOptions,
+) -> list[int]:
+    """Only matching cells can require a centered lever-rule split."""
+    if not invariants or feeds.shape[-1] != 2:
+        return []
+    matches = torch.zeros_like(temperatures, dtype=torch.bool)
+    for invariant in invariants:
+        if invariant.converged:
+            matches |= _invariant_matches(invariant, temperatures, pressures)
+    return [
+        i
+        for i in torch.nonzero(matches).flatten().tolist()
+        if _binary_invariant_split(invariants, temperatures[i], pressures[i], feeds[i], options)
+        is not None
+    ]
+
+
 def _binary_invariant_split(
     invariants: tuple[BinaryThreePhaseInvariant, ...],
     temperature: Tensor,
@@ -2022,11 +2108,7 @@ def _binary_invariant_split(
     for invariant in invariants:
         if not invariant.converged:
             continue
-        state_matches = bool(
-            torch.isclose(temperature, invariant.temperature, rtol=1.0e-10, atol=1.0e-8)
-            & torch.isclose(pressure, invariant.pressure, rtol=1.0e-10, atol=1.0e-3)
-        )
-        if not state_matches:
+        if not bool(_invariant_matches(invariant, temperature, pressure)):
             continue
         phase_coordinate = invariant.phase_compositions[:, 0]
         feed_coordinate = feed[0]
@@ -2115,37 +2197,21 @@ def _bracketed_lower_phase_indices(
     isolated single-pixel holes.
     """
     counts = phase_counts.reshape(vertical_count, horizontal_count)
-    indices: list[int] = []
-    for vertical_index in range(vertical_count):
-        for horizontal_index in range(horizontal_count):
-            current_count = int(counts[vertical_index, horizontal_index])
-            if current_count >= MAX_PHASES:
-                continue
-            if current_count == 1:
-                horizontally_bracketed = (
-                    0 < horizontal_index < horizontal_count - 1
-                    and int(counts[vertical_index, horizontal_index - 1]) > 1
-                    and int(counts[vertical_index, horizontal_index + 1]) > 1
-                )
-                vertically_bracketed = (
-                    0 < vertical_index < vertical_count - 1
-                    and int(counts[vertical_index - 1, horizontal_index]) > 1
-                    and int(counts[vertical_index + 1, horizontal_index]) > 1
-                )
-            else:
-                horizontally_bracketed = (
-                    0 < horizontal_index < horizontal_count - 1
-                    and int(counts[vertical_index, :horizontal_index].max()) == MAX_PHASES
-                    and int(counts[vertical_index, horizontal_index + 1 :].max()) == MAX_PHASES
-                )
-                vertically_bracketed = (
-                    0 < vertical_index < vertical_count - 1
-                    and int(counts[:vertical_index, horizontal_index].max()) == MAX_PHASES
-                    and int(counts[vertical_index + 1 :, horizontal_index].max()) == MAX_PHASES
-                )
-            if horizontally_bracketed or vertically_bracketed:
-                indices.append(vertical_index * horizontal_count + horizontal_index)
-    return indices
+    # Single-phase holes require immediate neighbors. For a two-phase
+    # cell, a prefix count strictly between zero and the line total
+    # places at least one three-phase cell on each side of it.
+    split = counts > 1
+    isolated = torch.zeros_like(split)
+    isolated[:, 1:-1] = split[:, :-2] & split[:, 2:]
+    isolated[1:-1] |= split[:-2] & split[2:]
+    three = counts == MAX_PHASES
+    horizontal = three.cumsum(dim=1)
+    vertical = three.cumsum(dim=0)
+    between = ((horizontal > 0) & (horizontal < horizontal[:, -1:])) | (
+        (vertical > 0) & (vertical < vertical[-1:])
+    )
+    bracketed = ((counts == 1) & isolated) | ((counts == 2) & between)
+    return torch.nonzero(bracketed.flatten()).flatten().tolist()
 
 
 def _three_phase_boundary_indices(
@@ -2581,11 +2647,25 @@ def _gibbs_fallback_grid_states(
     """Discover up to three phases for a sparse difficult-state subset."""
     if not state_indices:
         return {}
-    indices = torch.tensor(
-        sorted(set(state_indices)),
-        dtype=torch.long,
-        device=feeds.device,
-    )
+    ordered = sorted(set(state_indices))
+    # A prescribed invariant already fixes all three equilibrium compositions.
+    # Its lever-rule split is checked by the same installation gates as before.
+    invariant_results: dict[int, tuple[Tensor, Tensor, Tensor]] = {}
+    if binary_invariants:
+        for i in ordered:
+            split = _binary_invariant_split(
+                binary_invariants, temperatures[i], pressures[i], feeds[i], options
+            )
+            if split is not None:
+                fractions, compositions = split
+                gibbs = _candidate_gibbs_energy(
+                    model, temperatures[i], pressures[i], fractions, compositions
+                )
+                invariant_results[i] = fractions, compositions, gibbs
+        ordered = [i for i in ordered if i not in invariant_results]
+        if not ordered:
+            return invariant_results
+    indices = torch.tensor(ordered, dtype=torch.long, device=feeds.device)
     subset_temperature = temperatures[indices]
     subset_pressure = pressures[indices]
     subset_feed = feeds[indices]
@@ -2598,8 +2678,7 @@ def _gibbs_fallback_grid_states(
     )
     if seed_logits:
         targeted = initial_logits[:, 0].clone()
-        for local_index, global_index_tensor in enumerate(indices):
-            global_index = int(global_index_tensor)
+        for local_index, global_index in enumerate(ordered):
             if global_index in seed_logits:
                 targeted[local_index] = seed_logits[global_index]
         initial_logits = torch.cat((initial_logits, targeted[:, None]), dim=1)
@@ -2609,9 +2688,12 @@ def _gibbs_fallback_grid_states(
         lr=0.08,
     )
     log_phi = _allocation_log_phi(model, subset_temperature, subset_pressure, logits)
+    use_gibbs_duhem = _uses_standard_cubic_phases(model)
     for _ in range(options.gibbs_fallback_adam_iterations):
         optimizer.zero_grad(set_to_none=True)
-        candidate_gibbs, _, _ = _allocation_quantities(log_phi, subset_feed, logits)
+        candidate_gibbs, _, _ = _allocation_quantities(
+            log_phi, subset_feed, logits, first_order_logits_only=use_gibbs_duhem
+        )
         loss = candidate_gibbs.sum()
         loss.backward(inputs=(logits,))
         optimizer.step()
@@ -2676,34 +2758,6 @@ def _gibbs_fallback_grid_states(
         torch.sum(batched_fractions[..., None] * batched_compositions, dim=1) - subset_feed
     ).amax(dim=-1)
     batched_reduction = one_phase_gibbs[indices] - batched_gibbs
-    invariant_results: dict[
-        int,
-        tuple[Tensor, Tensor, Tensor],
-    ] = {}
-    invariant_split = torch.zeros_like(batched_newton_residual, dtype=torch.bool)
-    for local_index, global_index_tensor in enumerate(indices):
-        result = _binary_invariant_split(
-            binary_invariants,
-            subset_temperature[local_index],
-            subset_pressure[local_index],
-            subset_feed[local_index],
-            options,
-        )
-        if result is not None:
-            fractions, compositions = result
-            invariant_split[local_index] = True
-            invariant_results[int(global_index_tensor)] = (
-                fractions,
-                compositions,
-                _candidate_gibbs_energy(
-                    model,
-                    subset_temperature[local_index],
-                    subset_pressure[local_index],
-                    fractions,
-                    compositions,
-                ),
-            )
-
     direct_three_phase = (
         (batched_newton_residual <= options.fugacity_tolerance)
         & (batched_balance_residual <= options.material_balance_tolerance)
@@ -2712,29 +2766,25 @@ def _gibbs_fallback_grid_states(
         & (batched_reduction > options.gibbs_reduction_tolerance)
         & torch.isfinite(batched_gibbs)
         & torch.isfinite(batched_compositions).all(dim=(-1, -2))
-        & ~invariant_split
     )
     promising_candidate = (
         best_candidate_gibbs < current_gibbs[indices] - options.gibbs_reduction_tolerance
     )
     requires_failure_resolution = ~current_converged[indices]
-    resolved_without_scalar = direct_three_phase | invariant_split
-    scalar_refinement = ~resolved_without_scalar & (
-        promising_candidate | requires_failure_resolution
-    )
+    scalar_refinement = ~direct_three_phase & (promising_candidate | requires_failure_resolution)
     if options.debug:
         print(
             "Fallback candidates:",
-            int(resolved_without_scalar.sum()),
+            int(direct_three_phase.sum()),
             "accepted in batch,",
             int(scalar_refinement.sum()),
             "sent to scalar refinement,",
-            int((~resolved_without_scalar & ~scalar_refinement).sum()),
+            int((~direct_three_phase & ~scalar_refinement).sum()),
             "rejected without a lower Gibbs candidate",
             flush=True,
         )
     direct_results = {
-        int(indices[local_index]): (
+        ordered[local_index]: (
             batched_fractions[local_index].detach(),
             batched_compositions[local_index].detach(),
             batched_gibbs[local_index].detach(),
@@ -2944,11 +2994,8 @@ def _gibbs_fallback_grid_states(
             return global_index, (fractions, compositions, split_gibbs)
         return global_index, None
 
-    items = [
-        (local_index, global_index)
-        for local_index, global_index in enumerate(indices)
-        if bool(scalar_refinement[local_index] & ~alternative_two_phase[local_index])
-    ]
+    unresolved = torch.nonzero(scalar_refinement & ~alternative_two_phase).flatten()
+    items = [(local_index, indices[local_index]) for local_index in unresolved.tolist()]
     if not items:
         return direct_results
     if options.fallback_workers == 1 or len(items) == 1:
@@ -3540,7 +3587,7 @@ def flash_grid(
     1. batched tangent-plane stability screening;
     2. a batched known-two-phase flash for unstable feeds;
     3. stability screening of both returned phases;
-    4. sparse three-phase Gibbs-allocation minimization and autodiff Newton
+    4. sparse three-phase Gibbs-allocation minimization and Newton
        refinement for failed or child-unstable states; and
     5. for two-dimensional batches, an independent reflash of lower-phase
        cells bracketed by higher-phase states and of two-phase cells on the
@@ -3553,7 +3600,11 @@ def flash_grid(
     overrides the thermodynamic gates.
 
     Forward-only screening runs without graph retention. Gibbs minimization
-    uses PyTorch autograd and Newton Jacobians use ``torch.func.jacrev``.
+    uses PyTorch autograd. For untracked CPU float64 cubic mixtures, the
+    three-phase Newton corrector can use analytical composition derivatives
+    of Peng and Robinson (1976), Eqs. (4), (19)-(22), doi:10.1021/i160057a011,
+    generalized to the selected cubic. Other cases use autodiff. The tensor
+    model checks the resulting splits against the same residual tolerances.
     Phase-count decisions, merging, and padded output assembly are discrete,
     so call-level gradients through ``GridEquilibrium`` are not defined. Use
     homogeneous property APIs and :func:`identify_phase` when a differentiable
@@ -3638,7 +3689,7 @@ def flash_grid(
         )
         converged_two_phase = two_phase.converged
         failed_local = torch.nonzero(~converged_two_phase).flatten()
-        difficult_indices.update(int(index) for index in unstable_indices[failed_local])
+        difficult_indices.update(unstable_indices[failed_local].tolist())
 
         if bool(converged_two_phase.any()):
             local = torch.nonzero(converged_two_phase).flatten()
@@ -3720,43 +3771,30 @@ def flash_grid(
                 )
                 child_unstable = (child_tpd < -resolved_options.stability_tolerance).any(dim=0)
                 child_candidates = torch.nonzero(child_unstable).flatten()
-                difficult_indices.update(
-                    int(index) for index in active_split_indices[child_candidates]
-                )
-                for child_index_tensor in child_candidates:
-                    child_index = int(child_index_tensor)
-                    unstable_phase = int(torch.argmin(child_tpd[:, child_index]))
+                child_indices = active_split_indices[child_candidates].tolist()
+                difficult_indices.update(child_indices)
+                if child_indices:
+                    unstable_phase = child_tpd[:, child_candidates].argmin(dim=0)
                     seed_fractions = torch.cat(
                         (
-                            0.95 * active_fractions[child_index],
-                            active_fractions.new_tensor([0.05]),
-                        )
+                            0.95 * active_fractions[child_candidates],
+                            active_fractions.new_full((len(child_indices), 1), 0.05),
+                        ),
+                        dim=1,
                     )
                     seed_compositions = torch.cat(
                         (
-                            active_compositions[child_index],
-                            child_composition[unstable_phase, child_index][None, :],
-                        )
+                            active_compositions[child_candidates],
+                            child_composition[unstable_phase, child_candidates, None, :],
+                        ),
+                        dim=1,
                     )
-                    fallback_seed_logits[int(active_split_indices[child_index])] = (
-                        _logits_from_phases(
-                            seed_fractions,
-                            seed_compositions,
-                        )
-                    )
+                    seeds = _logits_from_phases(seed_fractions, seed_compositions)
+                    fallback_seed_logits = dict(zip(child_indices, seeds.unbind(), strict=True))
 
-    invariant_indices = [
-        state_index
-        for state_index in range(state_count)
-        if _binary_invariant_split(
-            binary_invariants,
-            temperatures[state_index],
-            pressures[state_index],
-            feeds[state_index],
-            resolved_options,
-        )
-        is not None
-    ]
+    invariant_indices = _binary_invariant_indices(
+        binary_invariants, temperatures, pressures, feeds, resolved_options
+    )
     difficult_indices.update(invariant_indices)
     if invariant_indices:
         converged[invariant_indices] = False
