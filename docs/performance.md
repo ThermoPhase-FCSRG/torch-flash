@@ -9,7 +9,7 @@ application actually uses.
 
 The studies in `notebooks/performance` use float64. The measurements
 used two Xeon Silver 4216 processors and up to two RTX A5000 GPUs with
-24 GiB each. All reported times below are warmed medians. The notebooks
+24 GiB each. Unless marked as first calls, times below are warmed medians. The notebooks
 also report first calls and quartiles.
 
 ### Automatic selection and scalar gradients
@@ -51,6 +51,136 @@ EOS-CG do the same for batched compositions and retain the scalar density
 solver for a single mixture. CPA solves for one composition at a time.
 These operations preserve the PyTorch graph for the supplied state and
 trainable parameters. They require no runtime option.
+
+### Envelopes, grid flashes and phase identification
+
+[Study 06](https://github.com/ThermoPhase-FCSRG/torch-flash/blob/main/notebooks/performance/06_phase_envelope_performance.ipynb)
+compares a methane/n-butane envelope with independent TP flashes.
+It times the envelope, the equilibrium calculation and the six phase
+identification methods separately. The grid returns phase counts before
+any method assigns a liquid or vapor label. A difference between labels
+near a critical point need not imply a different equilibrium.
+
+For a smooth cubic branch, `phase_envelope` reuses the previous solutions
+to predict the next pressure and equilibrium ratios. At a temperature
+turn, `continue_saturation_branch` can prescribe one log equilibrium ratio
+instead. The equations follow
+[Michelsen (1980), Eq. (18)](https://doi.org/10.1016/0378-3812(80)80001-X).
+On CPU, the float64 corrector uses the same derivatives of log fugacity
+for phase boundaries and three-phase grid refinement. Fixed quadratic
+interactions permit an entire branch to run in one native call.
+Temperature-dependent interactions are evaluated at each new temperature.
+Differentiable inputs keep the tensor equations. A collapsed solution
+with equal compositions on a single root cannot establish coexistence.
+The local directional curvature check on short tie lines does not
+establish global stability.
+
+For binary Helmholtz models, the bubble solver reuses residual Helmholtz
+derivatives at the two trial volumes. During pressure continuation, a
+sudden collapse of the tie line or an exchange of phase compositions
+triggers refinement. Inspect the convergence flags before plotting.
+Use a separate criticality test to interpret the highest accepted pressure.
+
+#### CPU verification
+
+The following float64 measurements use one Xeon Silver 4216 core and
+PyTorch 2.12.1. Each row compares the same inputs with the implementation
+at `91e9a38`. The first call to each workload precedes seven timed repeats.
+The input model and arrays already exist at the start of each call.
+
+| Envelope workload | First, reference / current (ms) | Median, reference / current (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| PR78 methane/n-butane, 32 bubble and 32 dew | 1022 / 3.05 | 1019 / 2.87 | 355× |
+| PR78 methane/ethane/n-butane, 32 bubble and 32 dew | 1015 / 2.89 | 1013 / 2.91 | 348× |
+| PR78 CO₂/N₂, 48 bubble | 1492 / 3.43 | 689 / 1.71 | 403× |
+| PR78 CO₂/N₂, 59 log-ratio steps | 915 / 1.26 | 913 / 1.47 | 621× |
+| GERG-2008 N₂/H₂, 70.4 K | 1578 / 797 | 786 / 342 | 2.30× |
+| GERG with 2021 H₂ terms, CO₂/H₂, 235 K | 546 / 248 | 548 / 249 | 2.20× |
+| EOS-CG-2021 CO₂/H₂, 260 K | 351 / 67 | 352 / 65.5 | 5.37× |
+| GERG with 2021 H₂ terms, methane/H₂, fixed composition | 787 / 486 | 804 / 487 | 1.65× |
+
+The hydrocarbon feeds were (0.5, 0.5) and (0.3, 0.2, 0.5) at 235–300 K
+with zero interactions. The CO₂/N₂ case uses the translated 90/10 PR78
+parameters in `tests/test_co2_pr78_study.py`, first from 250 to 296.4 K
+then to ln K(CO₂) = 0.03. Across the 235 cubic points all solves
+converged with the same iteration counts. Maximum absolute differences
+were 0.174 Pa, 9.4 × 10⁻⁷ K and 1.7 × 10⁻¹³ in incipient mole fraction.
+The largest absolute residual was below 10⁻⁸. The sampled maximum
+temperature was 297.19425 K at 8.53922 MPa.
+
+For the first two Helmholtz isotherms, the H₂ grid was
+`0.002 + 0.978 * linspace(0, 1, n)**2.5`, with 61 and 31 starting
+compositions. Pressure continuation used 10 and 4 points, with 0 and
+20 refinement steps, respectively. The pressure limits were 105 and
+315 MPa. EOS-CG used 31 equally spaced H₂ fractions from 0.02 to 0.12.
+The equimolar methane/H₂ calculation used seven temperatures from 155 to
+60 K and a 70 MPa reporting limit. The four traces retained their
+convergence masks, including rejected trials. The largest absolute
+differences on accepted states were 2.33 × 10⁻¹⁰ Pa and 1.12 × 10⁻¹⁶
+in mole fraction. These timings characterize regular traces. They do
+not predict the cost of a restart or of tracing a different branch.
+
+#### Grid equilibrium and phase labels
+
+`flash_grid` compacts the remaining stability trials when fewer than half
+are active in a large CPU batch with constant quadratic mixing. The
+three-phase corrector rechecks the log-fugacity equations in PyTorch.
+The topology audit uses neighboring states as initial estimates and
+accepts a replacement only after testing the target state.
+
+The grid timings below include phase discovery, refinement and topology
+checks. Each pair shows the reference followed by the current solver,
+with three repeats after the first call. For CUDA, both implementations
+ran in alternating order in one process, with synchronization before
+and after each measurement.
+
+| Grid | Device | First (s) | Median (s) | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| PR78 methane/n-butane, 48 × 48 | CPU | 3.16 / 2.05 | 2.23 / 1.17 | 1.91× |
+| PR78 methane/n-butane, 96 × 96 | CPU | 6.39 / 3.65 | 5.85 / 3.52 | 1.66× |
+| SRK methane/CO₂, 24 × 24 | CPU | 3.52 / 1.55 | 3.60 / 1.54 | 2.34× |
+| PR78 North Ward Estes, 12 × 12 | CPU | 4.71 / 1.36 | 4.97 / 1.35 | 3.68× |
+| PR78 North Ward Estes, 32 × 32 | CPU | 7.16 / 2.68 | 7.34 / 2.44 | 3.01× |
+| PR78 North Ward Estes, 64 × 64 | CPU | 16.86 / 7.94 | 15.54 / 8.53 | 1.82× |
+| PR78 methane/n-butane, 96 × 96 | CUDA | 12.78 / 5.53 | 10.56 / 5.66 | 1.86× |
+| PR78 North Ward Estes, 12 × 12 | CUDA | 27.10 / 21.01 | 27.42 / 21.21 | 1.29× |
+
+The methane/n-butane grids used the equimolar feed at 200–420 K and
+0.1–10 MPa. The SRK grid used 180 K, 0.05–7 MPa and methane fractions
+from 0.001 to 0.999, with the nearest pressure set to the three-phase
+invariant. The seven-component North Ward Estes grids used 301.48 K,
+5–20 MPa and injection fractions from 0.001 to 0.999. The mixture
+parameters, invariant and feed streams are defined in
+`tests/conftest.py` and `tests/test_grid.py`. All axes were linear.
+
+All 17,360 CPU cells converged with the same phase counts and maximum
+differences below 1.4 × 10⁻¹¹ in phase fraction and 1.8 × 10⁻¹² in
+component mole fraction. The 32 × 32 oil grid retained 17 three-phase
+cells. Independent Gibbs minimization confirmed all 17. One cell needed
+16 independent refinements and 32 random starts to resolve the third
+phase. The CUDA grids shown here were slower than the corresponding
+CPU grids, especially when only a few states remained for refinement.
+
+For a separate measurement of `identify_grid_phases`, both versions
+received the same equilibrium compositions. The table reports the
+elapsed time for all six methods together, with nine repeats after the
+first call. CPU conditions match the envelope study. CUDA used one
+RTX A5000 with PyTorch 2.9.1+cu128 and device synchronization.
+
+| Grid | Device | First, reference / current (ms) | Median, reference / current (ms) |
+| --- | --- | ---: | ---: |
+| SRK methane/CO₂, 24 × 24 | CPU | 891 / 18.9 | 31.5 / 17.3 |
+| PR78 North Ward Estes, 32 × 32 | CPU | 39.5 / 24.0 | 40.8 / 22.6 |
+| PR78 methane/n-butane, 96 × 96 | CPU | 233 / 136 | 230 / 137 |
+| SRK methane/CO₂, 24 × 24 | CUDA | 1511 / 459 | 36.8 / 22.3 |
+| PR78 North Ward Estes, 32 × 32 | CUDA | 40.8 / 24.5 | 38.5 / 23.2 |
+| PR78 methane/n-butane, 96 × 96 | CUDA | 206 / 112 | 206 / 113 |
+
+The inputs comprise 17,103 active phases per device. Identities, ambiguity
+flags and region codes matched for every criterion. The maximum absolute
+difference in the dimensionless phase identification parameter was
+3.02 × 10⁻¹⁴. See the [phase identification guide](theory/phase-identification.md)
+for definitions and limitations.
 
 ### Differentiable Helmholtz operators
 
