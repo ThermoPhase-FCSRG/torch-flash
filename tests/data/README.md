@@ -34,9 +34,9 @@ redistribution status is unresolved live only under
 as excluded from package distributions. Keeping data out of a package does
 not by itself grant permission to publish it in a public Git repository.
 
-The machine-readable [`rights.yaml`](rights.yaml) ledger covers all 42
-declared CSV artifacts. Of these, 5 have a verified open basis, 13 are project-generated
-software outputs, and 24 are marked `not-cleared`. The audit scans recursively,
+The machine-readable [`rights.yaml`](rights.yaml) ledger covers all 51
+declared CSV artifacts. Of these, 5 have a verified open basis, 15 are project-generated
+software outputs, and 31 are marked `not-cleared`. The audit scans recursively,
 fails if a CSV is added without an explicit rights decision, and enforces that
 locally present `not-cleared` files are confined to the ignored subdirectory.
 Tests that require those inputs skip when it is absent.
@@ -139,6 +139,31 @@ The source authors do not endorse `torch-flash`.
   calibration-domain validation rather than a blind predictive test.
   [Databank article](https://doi.org/10.1021/acs.iecr.0c01734);
   [Jaubert and Mutelet PPR78 correlation](https://doi.org/10.1016/j.fluid.2004.06.059).
+- `thermo_methane_decane_bubbles.csv` and
+  `thermo_methane_decane_critical.csv` contain only PR78 and PPR78 predictions.
+  Run `scripts/generate_ppr78_reference.py` in the `benchmarks` environment
+  with the preceding hydrocarbon CSV and the two output paths in that order.
+  The generator uses `thermo` 0.6.1 (PR78MIX and PPR78_kij), NumPy 2.4.6 and
+  SciPy 1.18.0. It specifies the pure-component constants and group counts.
+  Both models use the same constants. PR78 uses zero binary interaction.
+  PPR78 uses the temperature-dependent group contribution.
+  For each of the 65 methane/n-decane rows, the generator fixes temperature
+  and liquid composition and solves for pressure (Pa) and vapor methane mole
+  fraction. Dividing the log-fugacity differences by the methane mole-fraction
+  difference excludes the homogeneous solution. The maximum absolute scaled
+  residual was below 7 × 10⁻¹⁴ across the bubble and fixed-pressure calculations.
+  At 410.93, 477.59 and 510.93 K, the critical calculation sets the first two
+  composition derivatives of the chemical potential difference to zero.
+  Halving the finite-difference step from 0.0004 to 0.0002 changed critical
+  pressure by less than 0.004 Pa and methane mole fraction by less than 7 × 10⁻¹⁰.
+  These independent calculations verify the numerical implementation.
+  The experimental comparison follows
+  [Jaubert and Mutelet (2004), Section 3](https://doi.org/10.1016/j.fluid.2004.06.059).
+  For the 62 coexistence states in this subset, the test compares liquid and
+  vapor compositions at the measured temperature and pressure. For the three
+  critical states, it compares pressure and composition at the measured
+  temperature. Each state contributes two terms to Eq. (7). The separate
+  bubble calculations do not enter that score.
 - `jaubert_mutelet_2004_ppr78_kij.csv` records all 15 PPR78 interaction values
   printed in Figure 3 for propane/n-butane, methane/ethane, and
   methane/n-decane. They are rounded outputs of the published model, not
