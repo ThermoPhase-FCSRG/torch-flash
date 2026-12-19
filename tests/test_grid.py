@@ -25,6 +25,7 @@ from torch_flash import (
     solve_binary_three_phase_invariant,
 )
 from torch_flash.constants import R
+from torch_flash.exceptions import InvalidStateError
 from torch_flash.flash import grid as grid_module
 
 
@@ -162,7 +163,7 @@ def test_grid_flash_recovers_published_north_ward_estes_three_phase_state(
 
 @pytest.mark.serial
 def test_grid_continuation_recovers_north_ward_estes_llv_boundary_state(
-    north_ward_estes_streams, north_ward_estes_model
+    north_ward_estes_streams, north_ward_estes_model, monkeypatch
 ):
     model = north_ward_estes_model
     oil, injection_gas = north_ward_estes_streams
@@ -199,6 +200,66 @@ def test_grid_continuation_recovers_north_ward_estes_llv_boundary_state(
         rtol=0.0,
     )
 
+    # Perturb both equilibria so the comparison exercises the Newton directions.
+    # An overridden fugacity method uses separate reverse passes per equation.
+    temperature = result.temperatures.detach().requires_grad_(True)
+    interaction = model.mixing.raw_kij.detach().clone().requires_grad_(True)
+    monkeypatch.setattr(model.mixing, "raw_kij", interaction)
+
+    def polish():
+        refined = grid_module._batched_refine_three_phase(
+            model,
+            temperature,
+            result.pressures,
+            result.feeds,
+            0.99 * result.phase_fractions + 0.01 / 3,
+            result.phase_compositions,
+            GridFlashOptions(),
+        )
+
+        # The grid selects a discrete split. Check Gibbs derivatives at that fixed split.
+        slope, sensitivity = torch.autograd.grad(
+            refined[2].sum(), (temperature, interaction), create_graph=True
+        )
+        mixed = torch.autograd.grad(slope.sum(), interaction)[0]
+        return refined, slope, sensitivity, mixed
+
+    batched = polish()
+    monkeypatch.setattr(model, "log_fugacity_coefficients", model.log_fugacity_coefficients)
+    torch.testing.assert_close(batched, polish(), rtol=2e-12, atol=1e-12)
+    refined, slope, sensitivity, mixed = batched
+    assert all(torch.isfinite(value).all() for value in (slope, sensitivity, mixed))
+    assert refined[-1].amax() <= GridFlashOptions().flash_newton_tolerance
+    torch.testing.assert_close(refined[0], result.phase_fractions, rtol=0.0, atol=1e-9)
+
+
+def test_three_phase_backtracking_retains_first_decrease_and_skips_unused_roots(monkeypatch):
+    # A quarter step improves the second state, though an eighth is closer.
+    target = torch.tensor([1.0, 0.13, -1.0, 1.0, 2.0**-15], dtype=torch.float64)
+    current = target.new_zeros((5, 6))
+    active = torch.tensor([True, True, True, False, True])
+    half_steps = target.new_tensor([0.5**i for i in range(1, 16)])[:, None]
+
+    def residual(_log_phi, _feeds, trial, _phase_count):
+        if invalid_batch and trial.ndim == 3:
+            raise InvalidStateError("inadmissible root on an unused trial")
+        return (trial - target[:, None],)
+
+    monkeypatch.setattr(grid_module, "_flash_quantities", residual)
+    expected = target.new_tensor([1.0, 0.25, 0.0, 0.0, 2.0**-15])
+    for reject_unused in (False, True):
+        invalid_batch = reject_unused
+        step = grid_module._backtrack_three_phase(
+            None,
+            target.new_full((5, 2), 0.5),
+            current,
+            torch.ones_like(current),
+            target.abs(),
+            active,
+            half_steps,
+        )
+        torch.testing.assert_close(step, expected[:, None].expand_as(step), rtol=0, atol=0)
+
 
 def test_binary_invariant_shares_terms_across_three_phases(
     srk_initial_phases, monkeypatch, num_regression, srk_methane_co2
@@ -208,6 +269,15 @@ def test_binary_invariant_shares_terms_across_three_phases(
     pressure = temperature.new_full((2,), 2.73e6)
     phases = srk_initial_phases
     pure_parameters = model.pure_parameters
+    root_solves = 0
+    roots = model._z_factors_from_dimensionless
+
+    def counted_roots(a, b):
+        nonlocal root_solves
+        root_solves += 1
+        return roots(a, b)
+
+    monkeypatch.setattr(model, "_z_factors_from_dimensionless", counted_roots)
     calls = 0
 
     def counted(t):
@@ -227,12 +297,16 @@ def test_binary_invariant_shares_terms_across_three_phases(
 
     monkeypatch.setattr(model, "pure_parameters", counted)
     actual = solve()
-    shared_calls = calls
+    shared_roots = root_solves
+    assert calls == 1
+    root_solves = 0
     # A user-supplied fugacity function evaluates each phase independently.
     monkeypatch.setattr(model, "log_fugacity_coefficients", model.log_fugacity_coefficients)
     calls = 0
     torch.testing.assert_close(actual, solve(), rtol=2e-12, atol=5e-14)
-    assert shared_calls > 0 and calls == 3 * shared_calls
+    # Temperature terms are invariant for all trials. Each trial still needs
+    # one polynomial per phase, evaluated together in a single root call.
+    assert shared_roots > 1 and calls == root_solves == 3 * shared_roots
     num_regression.check(
         {
             "P_Pa": actual[0].detach().numpy(),
@@ -1024,7 +1098,7 @@ def test_grid_two_phase_batch_isolates_non_straddling_k_values(srk_methane_co2):
 
 
 def test_grid_internal_phase_merge_refinement_and_topology_helpers(
-    north_ward_estes_state, srk_methane_co2, north_ward_estes_model
+    north_ward_estes_state, srk_methane_co2, north_ward_estes_model, monkeypatch
 ):
     options = GridFlashOptions(random_allocation_starts=0)
     fractions, _compositions = grid_module._merge_candidate_phases(
@@ -1147,6 +1221,41 @@ def test_grid_internal_phase_merge_refinement_and_topology_helpers(
         nwe_feeds,
         options,
     )
+    # A custom model can require one T and P per phase and initialization.
+    # Compare both paths on the same starts before reducing the phase count.
+    logits = starts.detach().requires_grad_()
+
+    def allocation(logits, *, logits_only=False):
+        evaluate = grid_module._allocation_log_phi(
+            nwe_model, nwe_temperatures, nwe_pressures, logits
+        )
+        gibbs, fractions, compositions = grid_module._allocation_quantities(
+            evaluate, nwe_feeds, logits, first_order_logits_only=logits_only
+        )
+        gradient = torch.autograd.grad(gibbs.sum(), logits)[0]
+        return gibbs, fractions, compositions, gradient
+
+    original = nwe_model.log_fugacity_coefficients
+
+    def custom(t, p, x, phase):
+        assert t.shape == p.shape == x.shape[:-1] == logits.shape[:-1]
+        return original(t, p, x, phase)
+
+    shared = allocation(logits)
+    with monkeypatch.context() as patch:
+        patch.setattr(nwe_model, "log_fugacity_coefficients", custom)
+        torch.testing.assert_close(shared, allocation(logits), rtol=2e-12, atol=1e-14)
+
+    # Compare the L-BFGS derivative to full autodiff for interior starts
+    # and a disappearing phase where the mole-fraction floor is active.
+    interior = (0.1 * logits).detach().requires_grad_()
+    vanishing = torch.full_like(logits, 60.0)
+    vanishing[..., 0, :] = -60.0
+    for trial in (interior, vanishing.requires_grad_()):
+        torch.testing.assert_close(
+            allocation(trial, logits_only=True), allocation(trial), rtol=2e-12, atol=1e-14
+        )
+
     _, fast_fractions, fast_compositions = grid_module._refine_and_reduce_candidate(
         nwe_model,
         nwe_temperatures[0],
@@ -1299,7 +1408,7 @@ def test_sparse_gibbs_fallback_vectorized_two_phase_and_scalar_paths(
             device=feed.device,
         )
 
-    def allocation_quantities(_model, temperature, _pressure, feed, logits):
+    def allocation_quantities(_log_phi, feed, logits):
         state_count, start_count = logits.shape[:2]
         gibbs = logits.square().sum(dim=(-1, -2)) - 1.0
         fractions = torch.softmax(logits.sum(dim=-1), dim=-1)
