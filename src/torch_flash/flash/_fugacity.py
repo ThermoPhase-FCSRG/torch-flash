@@ -9,6 +9,7 @@ from torch import Tensor
 
 from torch_flash.eos.cubic import CubicEOS
 from torch_flash.material_balance import rachford_rice
+from torch_flash.mixing import PPR78Mixing, QuadraticMixing, TemperatureDependentQuadraticMixing
 from torch_flash.properties.state import StateModel
 from torch_flash.types import PhaseKind, RachfordRiceResult
 
@@ -16,6 +17,15 @@ from torch_flash.types import PhaseKind, RachfordRiceResult
 def _uses_cubic_fugacity(model: StateModel) -> TypeGuard[CubicEOS]:
     """Only the built-in implementation accepts the shared cubic intermediates."""
     return type(model) is CubicEOS and "log_fugacity_coefficients" not in vars(model)
+
+
+def _uses_standard_cubic_phases(model: StateModel) -> TypeGuard[CubicEOS]:
+    """Restrict phase batching and thermodynamic shortcuts to built-in mixing rules."""
+    return _uses_cubic_fugacity(model) and type(model.mixing) in (
+        QuadraticMixing,
+        TemperatureDependentQuadraticMixing,
+        PPR78Mixing,
+    )
 
 
 def _fixed_tp_log_phi(
@@ -27,19 +37,39 @@ def _fixed_tp_log_phi(
     return partial(model.log_fugacity_coefficients, temperature, pressure)
 
 
+_PhaseEvaluator = Callable[[Tensor, tuple[Tensor, ...]], tuple[Tensor, ...]]
+
+
+def _isothermal_phases(
+    model: StateModel,
+    temperature: Tensor,
+    phase_kinds: tuple[PhaseKind, ...],
+) -> _PhaseEvaluator:
+    """Reuse temperature terms across pressure trials and retain each phase's root."""
+    if _uses_standard_cubic_phases(model):
+        # A singleton phase axis broadcasts T and P across compositions.
+        evaluate = model._isothermal_log_phi(temperature[..., None])
+        roots = tuple(phase_kinds)
+
+        def together(pressure: Tensor, compositions: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
+            values = evaluate(pressure[..., None], torch.stack(compositions, dim=-2), roots)
+            return values.unbind(dim=-2)
+
+        return together
+
+    def separate(pressure: Tensor, compositions: tuple[Tensor, ...]) -> tuple[Tensor, ...]:
+        log_phi = _fixed_tp_log_phi(model, temperature, pressure)
+        return tuple(log_phi(x, kind) for x, kind in zip(compositions, phase_kinds, strict=True))
+
+    return separate
+
+
 def _log_fugacity_residual(
-    log_phi: Callable[[Tensor, PhaseKind], Tensor],
-    first: Tensor,
-    second: Tensor,
-    phase_kinds: tuple[PhaseKind, PhaseKind],
+    log_phi: _PhaseEvaluator, pressure: Tensor, first: Tensor, second: Tensor
 ) -> Tensor:
-    """Return the component log fugacity differences for two normalized phases at fixed T and P."""
-    return (
-        torch.log(first)
-        + log_phi(first, phase_kinds[0])
-        - torch.log(second)
-        - log_phi(second, phase_kinds[1])
-    )
+    """Return the component log fugacity differences between two phases at fixed T and P."""
+    first_phi, second_phi = log_phi(pressure, (first, second))
+    return torch.log(first) + first_phi - torch.log(second) - second_phi
 
 
 def _equilibrium_residual(

@@ -114,7 +114,14 @@ def test_volume_bubble_continuation_matches_pressure_form(
             tolerance=1.0e-10,
         ).pressure
 
+    # The eager solve can use the fused chemical potentials. A torch.func
+    # transform evaluates the tensor equations at the same Newton tolerance.
     autodiff = torch.func.grad(continued_pressure)(temperature)
+    tracked_temperature = temperature.clone().requires_grad_()
+    (eager_gradient,) = torch.autograd.grad(
+        continued_pressure(tracked_temperature), tracked_temperature
+    )
+    torch.testing.assert_close(eager_gradient, autodiff, rtol=1.0e-10, atol=0.0)
     finite_difference = (
         continued_pressure(temperature + temperature_step)
         - continued_pressure(temperature - temperature_step)
@@ -351,6 +358,44 @@ def nitrogen_hydrogen_bubble():
     )
     assert initial.converged
     return model, temperature, initial
+
+
+def test_helmholtz_volume_jacobians_match_residual_autodiff(nitrogen_hydrogen_bubble, monkeypatch):
+    _, temperature, initial = nitrogen_hydrogen_bubble
+    model = gerg2008(("nitrogen", "hydrogen"), trainable=True)
+    temperature = temperature.clone().requires_grad_()
+    pressure = temperature.new_tensor(40.0e6)
+    solve = envelope.damped_newton
+    sizes = []
+
+    def check_jacobian(residual, variables, **options):
+        # Isolate the partials of this Newton system from earlier pressure matches.
+        state = variables.detach().requires_grad_()
+        sizes.append(state.numel())
+        actual = options["jacobian_function"](state)
+        expected = torch.func.jacrev(residual)(state)
+        torch.testing.assert_close(actual, expected, rtol=1.0e-10, atol=1.0e-11)
+        inputs = (state, temperature, model.gamma_temperature)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.sum(), inputs),
+            torch.autograd.grad(expected.sum(), inputs),
+            rtol=1.0e-10,
+            atol=1.0e-11,
+        )
+        return solve(residual, variables, **options)
+
+    monkeypatch.setattr(envelope, "damped_newton", check_jacobian)
+    assert binary_helmholtz_vle_point(model, temperature, pressure, initial).converged
+    assert binary_helmholtz_bubble_point(
+        model, temperature, initial.liquid_composition, initial_point=initial
+    ).converged
+    assert sizes == [1, 1, 4, 3]
+
+    # User-supplied equations must keep the Jacobian of the actual residual.
+    for name in ("pressure", "residual_helmholtz_rt"):
+        with monkeypatch.context() as patch:
+            patch.setattr(model, name, getattr(model, name))
+            assert envelope._helmholtz_volume_jacobian(model, temperature, pressure) is None
 
 
 def test_helmholtz_volume_vle_point_matches_pressure_form(nitrogen_hydrogen_bubble):

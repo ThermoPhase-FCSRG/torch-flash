@@ -227,6 +227,27 @@ def test_binary_critical_point_matches_frozen_thermopack_reference(co2_n2_pr78):
         rel=4.0e-7,
     )
 
+    # The protocol adapter forces direct differentiation of the full Gibbs
+    # energy at the critical point obtained from the Gibbs-Duhem relation.
+    class WrappedModel:
+        critical_temperature = model.critical_temperature
+        critical_pressure = model.critical_pressure
+        acentric_factor = model.acentric_factor
+        log_fugacity_coefficients = model.log_fugacity_coefficients
+        molar_volume = model.molar_volume
+        select_z = model.select_z
+
+    direct = binary_critical_point(
+        WrappedModel(),
+        result.composition,
+        initial_temperature=result.temperature,
+        initial_pressure=result.pressure,
+        tolerance=1.0e-10,
+    )
+    assert direct.converged and direct.residual_norm <= 1.0e-10
+    torch.testing.assert_close(result.temperature, direct.temperature, rtol=1.0e-12, atol=0)
+    torch.testing.assert_close(result.pressure, direct.pressure, rtol=1.0e-12, atol=0)
+
 
 def test_batched_two_phase_flash_matches_scalar_grid(co2_n2_pr78):
     model = co2_n2_pr78

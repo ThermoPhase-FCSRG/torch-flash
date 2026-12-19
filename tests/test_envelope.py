@@ -204,6 +204,29 @@ def test_saturation_points_and_envelope(equimolar_270_k, binary_model, monkeypat
         )
 
 
+def test_ternary_log_k_continuation_preserves_local_derivatives(monkeypatch):
+    model = peng_robinson_1978(component_set(("methane", "ethane", "n_butane")))
+    z = torch.tensor([0.3, 0.2, 0.5], dtype=DTYPE)
+    seed = saturation_point(model, z.new_tensor(270.0), z, "bubble")
+    assert seed.converged
+    target = (seed.k_values[0].log() - 0.02).requires_grad_()
+
+    def solve():
+        (point,) = envelope.continue_saturation_branch(
+            model, z, seed, target[None], tolerance=1e-12
+        )
+        assert point.converged and point.residual_norm <= 1e-12
+        assert (point.incipient_composition - z).abs().max() > 0.1
+        torch.testing.assert_close(point.k_values[0].log(), target, atol=1e-12, rtol=0)
+        slope = torch.autograd.grad(point.pressure, target, create_graph=True)[0]
+        curvature = torch.autograd.grad(slope, target)[0]
+        return point.temperature, point.pressure, point.incipient_composition, slope, curvature
+
+    actual = solve()
+    monkeypatch.setattr(model, "log_fugacity_coefficients", model.log_fugacity_coefficients)
+    torch.testing.assert_close(actual, solve(), rtol=2e-12, atol=1e-13)
+
+
 def test_saturation_point_validates_inputs(binary_model):
     composition = torch.tensor([0.5, 0.5], dtype=DTYPE)
     temperature = composition.new_tensor(270.0)
@@ -1185,6 +1208,15 @@ def test_envelope_reuses_interactions_at_each_trial_state(
     liquid = temperature.new_tensor([0.2, 0.8])
     vapor = temperature.new_tensor([0.95, 0.05])
     cross_a = model.mixing.cross_a
+    root_solves = 0
+    roots = model._z_factors_from_dimensionless
+
+    def counted_roots(a, b):
+        nonlocal root_solves
+        root_solves += 1
+        return roots(a, b)
+
+    monkeypatch.setattr(model, "_z_factors_from_dimensionless", counted_roots)
     calls = 0
 
     def counted(*args):
@@ -1208,15 +1240,16 @@ def test_envelope_reuses_interactions_at_each_trial_state(
 
     monkeypatch.setattr(model.mixing, "cross_a", counted)
     actual = solve()
-    shared_calls = calls
+    shared_roots = root_solves
+    assert calls == 1
+    root_solves = 0
     # An override must keep calling the user-supplied method, separately per phase.
     monkeypatch.setattr(model, "log_fugacity_coefficients", model.log_fugacity_coefficients)
     calls = 0
     expected = solve()
-    if fixed_pressure:
-        assert shared_calls == 1 and calls > 2
-    else:
-        assert shared_calls > 1 and calls == 2 * shared_calls
+    # Temperature terms are invariant for all trials. Each trial still needs
+    # one polynomial per phase, evaluated together in a single root call.
+    assert shared_roots > 1 and calls == root_solves == 2 * shared_roots
     torch.testing.assert_close(actual, expected, rtol=2e-12, atol=5e-14)
 
 
