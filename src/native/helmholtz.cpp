@@ -18,6 +18,9 @@ namespace helmholtz {
 py::tuple equilibrium_search(const HelmholtzTables&, const Ideal&, double, double, const Vector&,
                              Vector, const std::string&, double, int);
 
+py::array_t<double> equilibrium_jacobian(const HelmholtzTables&, int, const py::array_t<double>&,
+                                         const py::array_t<double>&, bool);
+
 // Keep both extension ABIs on the same numerical code. The portable
 // module returns numbers. LibTorch writes tensors with one shared node
 // for every requested field, in the same order as the public tuple.
@@ -675,6 +678,11 @@ PYBIND11_MODULE(_torch_flash_helmholtz_v1, module) {
                 throw py::value_error("Inconsistent component count");
             return helmholtz::equilibrium_search(kernel, kernel.ideal, t, p, feed,
                                                   std::move(wilson), mode, tol, limit);
+        })
+        .def("equilibrium_jacobian", [](const Kernel& kernel, const py::array_t<double>& rows,
+                                         const py::array_t<double>& state, bool split) {
+            return helmholtz::equilibrium_jacobian(kernel, static_cast<int>(kernel.count), rows,
+                                                    state, split);
         })
         .def("curvature_action", &Kernel::curvature_action, py::arg("task"), py::arg("temperature"),
              py::arg("coordinate"), py::arg("amounts"), py::arg("direction"),

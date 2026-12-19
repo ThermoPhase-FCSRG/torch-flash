@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any, cast
 
 import torch
@@ -127,12 +128,10 @@ def binary_stability(
     return StabilityResult(bool(distance >= -10 * tolerance), distance, trial, iterations, True)
 
 
-def _linearize(ctx: Any) -> tuple[Tensor, Tensor]:
-    """Differentiate the two homogeneous states at their selected density roots."""
-    rows, inputs = ctx.saved_tensors
-    model: MultiparameterEOS = ctx.model
-    if not ctx.kernel.current(model._buffers, True):
-        raise RuntimeError("Helmholtz coefficients changed between forward and backward")
+def _equilibrium_equations(
+    model: MultiparameterEOS, split: bool
+) -> Callable[[Tensor, Tensor], Tensor]:
+    """Smooth equations at the two density roots, independent of the discrete search."""
 
     def energy(t: Tensor, v: Tensor, x: Tensor) -> Tensor:
         return model._reduced_energy_from_amounts(t, v, x).sum()
@@ -154,7 +153,7 @@ def _linearize(ctx: Any) -> tuple[Tensor, Tensor]:
         )
         potentials = x.log() + log_phi
         difference = potentials[1] - potentials[0]
-        if ctx.split:
+        if split:
             # Michelsen (1982), Part II, Eq. (5) and component balances.
             # The two unit sums and all balances also imply sum(amount)=1.
             conditions = (difference, amount @ x - feed, x.sum(1) - 1)
@@ -168,8 +167,100 @@ def _linearize(ctx: Any) -> tuple[Tensor, Tensor]:
             )
         return torch.cat((*eos, *conditions))
 
+    return equations
+
+
+def _tensor_jacobian(model: MultiparameterEOS, split: bool, rows: Tensor, inputs: Tensor) -> Tensor:
+    equations = _equilibrium_equations(model, split)
     jacobian, forcing = torch.func.jacrev(equations, argnums=(0, 1))(rows, inputs)
-    return jacobian.flatten(1), forcing
+    return torch.cat((jacobian.flatten(1), forcing), dim=1)
+
+
+class _EquilibriumJacobian(torch.autograd.Function):
+    """Evaluate [F_solution | F_state] once, retaining both inputs for higher orders."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(
+        rows: Tensor, inputs: Tensor, model: MultiparameterEOS, kernel: Any, split: bool
+    ) -> Tensor:
+        # Function.forward is the only storage boundary. The native evaluation
+        # reads the two selected roots and never repeats the phase search.
+        matrix = kernel.equilibrium_jacobian(rows.detach().numpy(), inputs.detach().numpy(), split)
+        return torch.from_numpy(matrix)
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Tensor) -> None:
+        rows, state, ctx.model, ctx.kernel, ctx.split = inputs
+        ctx.save_for_backward(rows, state)
+        ctx.save_for_forward(rows, state)
+
+    @staticmethod
+    def backward(ctx: Any, gradient: Tensor) -> tuple[Any, ...]:
+        # Differentiating the Jacobian needs third Helmholtz derivatives.
+        # Replay only the smooth equations, including motion of both roots.
+        _, pullback, *_ = torch.func.vjp(_replay(ctx), *ctx.saved_tensors)
+        return *pullback(gradient), None, None, None
+
+    @staticmethod
+    def jvp(ctx: Any, drows: Tensor, dstate: Tensor, *unused: Any) -> Tensor:
+        tangent: Tensor = torch.func.jvp(_replay(ctx), ctx.saved_tensors, (drows, dstate))[1]
+        return tangent
+
+
+def _check_tables(ctx: Any) -> None:
+    if not ctx.kernel.current(ctx.model._buffers, True):
+        raise RuntimeError("Helmholtz coefficients changed between forward and backward")
+
+
+def _replay(ctx: Any) -> Callable[[Tensor, Tensor], Tensor]:
+    _check_tables(ctx)
+    return partial(_tensor_jacobian, ctx.model, ctx.split)
+
+
+def _linearize(ctx: Any) -> tuple[Tensor, Tensor]:
+    """Use the same analytic blocks for the adjoint and the forward tangent."""
+    _check_tables(ctx)
+    rows, inputs = ctx.saved_tensors
+    return _jacobian_blocks(ctx.model, ctx.kernel, ctx.split, rows, inputs)
+
+
+def _jacobian_blocks(
+    model: MultiparameterEOS, kernel: Any, split: bool, rows: Tensor, inputs: Tensor
+) -> tuple[Tensor, Tensor]:
+    if not hasattr(kernel, "equilibrium_jacobian"):
+        # Editable installs can still contain the original search-only module.
+        matrix = _tensor_jacobian(model, split, rows, inputs)
+    elif torch.is_grad_enabled() or _helmholtz_cpu._transformed():
+        matrix = _EquilibriumJacobian.apply(rows, inputs, model, kernel, split)
+    else:
+        # A terminal reverse pass needs no additional autograd node.
+        matrix = _EquilibriumJacobian.forward(rows, inputs, model, kernel, split)
+    jacobian, forcing = matrix.split((rows.numel(), inputs.numel()), dim=1)
+    return jacobian, forcing
+
+
+def _restore_nested_tangents(
+    model: MultiparameterEOS, kernel: Any, split: bool, rows: Tensor, inputs: Tensor
+) -> Tensor:
+    """Recover cross derivatives when multiple forward transforms are nested."""
+    transforms = torch._C._functorch
+    stack = transforms.get_interpreter_stack() or ()
+    depth = sum(layer.key() == transforms.TransformType.Jvp for layer in stack)
+    if depth < 2:
+        return rows
+    # Function.jvp provides the first tangent, but forward-over-forward
+    # can lose the outer dual on saved tensors. As in _attach_roots, the
+    # fixed-Jacobian map has zero solution derivative at a simple root.
+    # Each centered correction restores one order without moving the root.
+    jacobian, _ = _jacobian_blocks(model, kernel, split, rows, inputs)
+    equations = _equilibrium_equations(model, split)
+    for _ in range(depth - 1):
+        residual = equations(rows, inputs)
+        correction = torch.linalg.solve(jacobian, residual - residual.detach())
+        rows = rows - correction.view_as(rows)
+    return rows
 
 
 class _Equilibrium(torch.autograd.Function):
@@ -260,7 +351,7 @@ def multicomponent_equilibrium(
         return None
     inputs = torch.cat((t[None], p[None], feed))
     try:
-        rows, split, iterations, count, curvature, _ = _Equilibrium.apply(
+        rows, split, iterations, count, curvature, kernel = _Equilibrium.apply(
             inputs, model, mode, tolerance, limit
         )
     except ValueError:
@@ -269,6 +360,8 @@ def multicomponent_equilibrium(
         return None
     if mode == "decision":
         return bool(rows[0, 0] >= -1e-8)
+    if _helmholtz_cpu._transformed():
+        rows = _restore_nested_tangents(model, kernel, split, rows, inputs)
 
     n = feed.numel()
     x, log_phi, fields = rows.split((n, n, 3), dim=1)

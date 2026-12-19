@@ -336,7 +336,8 @@ struct HelmholtzTables {
 
     Vector curvature(const std::string& task, double temperature, double coordinate,
                      const Vector& x, double total, bool active_amounts,
-                     const Vector* vector = nullptr, const ResidualSlopes* saved = nullptr) const {
+                     const Vector* vector = nullptr, const ResidualSlopes* saved = nullptr,
+                     Vector* gradient = nullptr) const {
         if (vector && task == "psir_hessian")
             return amount_product(task, temperature, coordinate, x, total, *vector);
         const Direction direction(vector, x, total);
@@ -426,6 +427,9 @@ struct HelmholtzTables {
                                               rho.value * (delta.slope(0) * change + d * dchange));
             }
         }
+        // The implicit equilibrium residuals use both orders at the same root.
+        if (gradient)
+            *gradient = std::move(result.gradient);
         return std::move(result.hessian);
     }
 };

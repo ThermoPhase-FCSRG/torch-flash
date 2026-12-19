@@ -334,6 +334,9 @@ def test_multicomponent_implicit_derivatives_through_third_order(ternary, operat
 
     hessian = torch.func.hessian(scalar)(point)
     torch.testing.assert_close(hessian, hessian.T, rtol=1e-10, atol=1e-11)
+    # Nested forward AD previously returned a zero pressure curvature.
+    forward = torch.func.jacfwd(torch.func.jacfwd(scalar))(point)
+    torch.testing.assert_close(forward, hessian, rtol=1e-10, atol=1e-11)
     grad = torch.func.grad(scalar)
     numerical = (grad(plus) - grad(minus)) / (2 * step)
     torch.testing.assert_close(hessian @ direction, numerical, rtol=2e-6, atol=2e-8)
@@ -353,6 +356,29 @@ def test_multicomponent_implicit_derivatives_through_third_order(ternary, operat
 
 
 @_NATIVE_MULTIFLUID
+def test_multifluid_equilibrium_jacobian(ternary, subtests):
+    model, point = ternary
+    # Inspect every column, including the enthalpy fields and derivatives
+    # normal to the simplex that a normalized feed alone would not probe.
+    for mode, temperature in (("flash", 295.0), ("stability", 295.0), ("flash", 340.0)):
+        with subtests.test(mode=mode, temperature=temperature):
+            inputs = point.clone()
+            inputs[0] = temperature
+            inputs[1] *= 1e6
+            rows, split, _, _, _, kernel = _multifluid._Equilibrium.apply(
+                inputs, model, mode, 1e-9, 100
+            )
+            assert split == (mode == "flash" and temperature == 295.0)
+            actual = torch.from_numpy(
+                kernel.equilibrium_jacobian(rows.numpy(), inputs.numpy(), split)
+            )
+            expected = _multifluid._tensor_jacobian(model, split, rows, inputs)
+            torch.testing.assert_close(actual, expected, rtol=2e-12, atol=2e-13)
+            with pytest.raises(ValueError, match="dimensions"):
+                kernel.equilibrium_jacobian(rows[:, :-1].numpy(), inputs.numpy(), split)
+
+
+@_NATIVE_MULTIFLUID
 def test_native_search_limits_and_coefficient_versions(ternary, monkeypatch):
     model, point = ternary
     state = _tp(point)
@@ -369,6 +395,12 @@ def test_native_search_limits_and_coefficient_versions(ternary, monkeypatch):
     split = two_phase_flash(model, _tp(point), check_stability=False)
     assert split.diagnostics["solver"] == "multicomponent-multifluid"
     fraction = split.phase_fractions[1]
+    native = torch.autograd.grad(fraction, point, retain_graph=True)[0]
+    with monkeypatch.context() as patch:
+        # An older editable extension only has the equilibrium search.
+        patch.delattr(_helmholtz_cpu.Kernel, "equilibrium_jacobian")
+        reference = torch.autograd.grad(fraction, point, retain_graph=True)[0]
+        torch.testing.assert_close(native, reference, rtol=2e-12, atol=2e-13)
     model.departure_scale.add_(0.1)
     with pytest.raises(RuntimeError, match="coefficients changed"):
         torch.autograd.grad(fraction, point)

@@ -82,6 +82,7 @@ def _check_helmholtz(label, eos, feed, linked):
 def _check_multifluid_equilibrium() -> None:
     """Exercise the installed Eigen search and its implicit derivative."""
     assert hasattr(_helmholtz_cpu.Kernel, "equilibrium")
+    assert hasattr(_helmholtz_cpu.Kernel, "equilibrium_jacobian")
     temperature = torch.tensor(295.0, dtype=torch.float64, requires_grad=True)
     state = tf.ChemicalState(
         temperature, temperature.new_tensor(7.0e6), temperature.new_tensor([0.95, 0.01, 0.04])
