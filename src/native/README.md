@@ -19,13 +19,15 @@ The shared equilibrium solver uses unmodified Eigen 3.4.1 headers from cmeel-eig
   a compensated correction for both fractions and compositions. It falls
   back to double-double arithmetic when the correction is unreliable or
   the compiled module is unavailable.
-- Cubic and multiparameter mixtures with at least three components share
-  the [stability and TP flash search](equilibrium.hpp). Eigen solves the
+- Cubic mixtures with at least three components and multiparameter mixtures
+  with at least two components share the [stability and TP flash search](equilibrium.hpp). Eigen solves the
   constrained Newton equations and checks the lowest curvature. The
   [Helmholtz phase evaluator](helmholtz_phase.hpp) screens the outer
   density branches before comparing Gibbs energies, following
   [Gernert, Jäger and Span (2014), Sec. 5](https://doi.org/10.1016/j.fluid.2014.05.012).
-  It eliminates volume from the free-energy Hessian at fixed pressure.
+  The homogeneous volume kernel applies the same branch checks to each
+  state in a batch. It retries unresolved rows in PyTorch. At equilibrium
+  the solver eliminates volume from the free-energy Hessian at fixed pressure.
   The [equilibrium adapter](helmholtz_equilibrium.cpp) keeps Eigen and
   LibTorch in separate translation units. PyTorch differentiates the
   converged equations on the selected branch.

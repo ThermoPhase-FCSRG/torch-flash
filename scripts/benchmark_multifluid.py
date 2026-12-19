@@ -55,6 +55,7 @@ def _outer_branches(cfg, factory):
     """Run cold CO2-rich feeds with an internal pressure loop."""
     components = ("carbon_dioxide", "hydrogen", "nitrogen", "methane", "oxygen")
     for feed in (
+        [0.94, 0.06],
         [0.94, 0.05, 0.01],
         [0.94, 0.03, 0.01, 0.02],
         [0.94, 0.02, 0.01, 0.02, 0.01],

@@ -151,14 +151,32 @@ The source and validity of the ideal-gas polynomial matter just as much as the
 residual equation of state. See the [parameter guide](../parameters.md) and
 [reference index](../references.md).
 
+## Homogeneous density selection
+
+For GERG and EOS-CG, `model.molar_volume(T, P, x, "stable")` compares
+Gibbs energies on admissible outer branches. The default
+`model.density_root_policy` is `"outer-branches"`. This policy follows the
+pressure slope and curvature along each branch, as described by
+[Gernert, Jäger and Span (2014), Sec. 5, Eqs. (46)–(52)](https://doi.org/10.1016/j.fluid.2014.05.012).
+It also requires positive total isochoric heat capacity when the ideal
+terms are available. If only one root qualifies, `"liquid"` and `"vapor"`
+return the same volume. These requests alone cannot identify a phase
+or establish coexistence.
+
+The policy applies to scalar and batched states, including trial states
+in stability analysis and TP flash. To reproduce the previous Gibbs
+comparison, set `model.density_root_policy = "homogeneous-gibbs"`.
+See [the low-temperature example](../performance.md#competing-density-roots-at-low-temperature)
+for the effect of an interior crossing on the equilibrium calculation.
+
 ## Numerical cautions
 
-- For native multiparameter models, the density search selects the root
-  outside the differentiation graph. Two differentiable Newton corrections
-  at a converged simple root recover its local slope and curvature. One
-  correction can leave a second-order error that affects heat capacity.
-- A derivative of a selected root is local to that branch; it is not a
-  derivative through a phase switch.
+- The search for a pressure root runs outside the differentiation graph.
+  At a simple root, three corrections with the local pressure slope held
+  fixed recover derivatives through third order, including sensitivities
+  to fitted coefficients.
+- Derivatives apply locally to a fixed branch. They can be discontinuous
+  at a switch between roots or between local minima.
 - Root coalescence and critical conditions can make response functions
   ill-conditioned.
 - Float32 is a separate accuracy study, not an interchangeable equilibrium
