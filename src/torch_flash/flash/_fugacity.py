@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from functools import partial
+from typing import TypeGuard
 
 import torch
 from torch import Tensor
@@ -12,13 +13,33 @@ from torch_flash.properties.state import StateModel
 from torch_flash.types import PhaseKind, RachfordRiceResult
 
 
+def _uses_cubic_fugacity(model: StateModel) -> TypeGuard[CubicEOS]:
+    """Only the built-in implementation accepts the shared cubic intermediates."""
+    return type(model) is CubicEOS and "log_fugacity_coefficients" not in vars(model)
+
+
 def _fixed_tp_log_phi(
     model: StateModel, temperature: Tensor, pressure: Tensor
 ) -> Callable[[Tensor, PhaseKind], Tensor]:
     """Keep the fixed-state terms in this solve's graph and respect overrides."""
-    if type(model) is CubicEOS and "log_fugacity_coefficients" not in vars(model):
+    if _uses_cubic_fugacity(model):
         return model._fixed_tp_log_phi(temperature, pressure)
     return partial(model.log_fugacity_coefficients, temperature, pressure)
+
+
+def _log_fugacity_residual(
+    log_phi: Callable[[Tensor, PhaseKind], Tensor],
+    first: Tensor,
+    second: Tensor,
+    phase_kinds: tuple[PhaseKind, PhaseKind],
+) -> Tensor:
+    """Return the component log fugacity differences for two normalized phases at fixed T and P."""
+    return (
+        torch.log(first)
+        + log_phi(first, phase_kinds[0])
+        - torch.log(second)
+        - log_phi(second, phase_kinds[1])
+    )
 
 
 def _equilibrium_residual(

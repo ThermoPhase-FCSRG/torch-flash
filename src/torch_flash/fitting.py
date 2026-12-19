@@ -20,6 +20,7 @@ from torch_flash.envelope import (
 )
 from torch_flash.exceptions import InvalidStateError
 from torch_flash.flash import solve_batched_binary_three_phase_invariants
+from torch_flash.flash._fugacity import _fixed_tp_log_phi, _log_fugacity_residual
 from torch_flash.properties.state import StateModel
 from torch_flash.types import PhaseKind, normalize_composition
 
@@ -446,24 +447,9 @@ def _cubic_observed_state_fugacity_residuals(
             raw_composition,
             minimum_phase_separation=minimum_phase_separation,
         )
-        model = models[batch.system_index]
-        parent_log_phi = model.log_fugacity_coefficients(
-            batch.temperature,
-            batch.pressure,
-            batch.parent_composition,
-            batch.phase_kinds[0],
-        )
-        incipient_log_phi = model.log_fugacity_coefficients(
-            batch.temperature,
-            batch.pressure,
-            incipient,
-            batch.phase_kinds[1],
-        )
+        log_phi = _fixed_tp_log_phi(models[batch.system_index], batch.temperature, batch.pressure)
         residuals.append(
-            torch.log(batch.parent_composition)
-            + parent_log_phi
-            - torch.log(incipient)
-            - incipient_log_phi
+            _log_fugacity_residual(log_phi, batch.parent_composition, incipient, batch.phase_kinds)
         )
     return tuple(residuals)
 
@@ -1293,22 +1279,8 @@ def phase_equilibrium_residual(
         & (phase2 > 0.0).all()
     ):
         raise ValueError("phase-equilibrium compositions must be finite and positive")
-    return (
-        torch.log(phase1)
-        + model.log_fugacity_coefficients(
-            temperature,
-            pressure,
-            phase1,
-            phase_kinds[0],
-        )
-        - torch.log(phase2)
-        - model.log_fugacity_coefficients(
-            temperature,
-            pressure,
-            phase2,
-            phase_kinds[1],
-        )
-    )
+    log_phi = _fixed_tp_log_phi(model, temperature, pressure)
+    return _log_fugacity_residual(log_phi, phase1, phase2, phase_kinds)
 
 
 def fit_parameters(

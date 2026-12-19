@@ -26,7 +26,7 @@ from torch_flash.types import (
     RachfordRiceResult,
 )
 
-from ._fugacity import _equilibrium_residual, _fixed_tp_log_phi
+from ._fugacity import _equilibrium_residual, _fixed_tp_log_phi, _uses_cubic_fugacity
 from ._implicit import _attach_roots, _blocks, _tracked
 
 
@@ -134,12 +134,14 @@ def batched_tangent_plane_stability(
     temperature, pressure, composition = _batch_inputs(state)
     batch_size, ncomponents = composition.shape
     log_composition = torch.log(torch.clamp_min(composition, 1.0e-30))
-    reference = log_composition + model.log_fugacity_coefficients(
-        temperature,
-        pressure,
-        composition,
-        "stable",
-    )
+    log_phi = _fixed_tp_log_phi(model, temperature[:, None], pressure[:, None])
+    if _uses_cubic_fugacity(model):
+        # A singleton trial axis lets the feed share the same pure and pair terms.
+        feed_log_phi = log_phi(composition[:, None, :], "stable")[:, 0, :]
+    else:
+        # Preserve the original batch rank for user-defined models and overrides.
+        feed_log_phi = model.log_fugacity_coefficients(temperature, pressure, composition, "stable")
+    reference = log_composition + feed_log_phi
 
     if initial_compositions is None:
         k_values = wilson_k_values(
@@ -183,8 +185,6 @@ def batched_tangent_plane_stability(
         if bool((trials.sum(dim=-1) <= 0.0).any()):
             raise ValueError("every trial composition must have a positive sum")
         trials = trials.to(dtype=composition.dtype, device=composition.device)
-
-    log_phi = _fixed_tp_log_phi(model, temperature[:, None], pressure[:, None])
 
     def trial_properties(log_moles: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         composition = torch.softmax(log_moles, dim=-1)
