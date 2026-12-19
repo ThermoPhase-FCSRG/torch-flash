@@ -12,20 +12,20 @@ DTYPE = torch.float64
 
 
 def _observable(point, model, operation, n):
-    t, p, q = point
+    t, p, q = point.unbind(-1)
     feed = (
-        torch.stack((q, 1 - q))
+        torch.stack((q, 1 - q), dim=-1)
         if n == 2
-        else torch.stack((0.8 * q, 0.8 * (1 - q), q.new_tensor(0.2)))
+        else torch.stack((0.8 * q, 0.8 * (1 - q), torch.full_like(q, 0.2)), dim=-1)
     )
-    state = tf.ChemicalState(t[None], p[None] * 1e6, feed)
+    state = tf.ChemicalState(t.reshape(-1), p.reshape(-1) * 1e6, feed)
     if operation == "stability":
         result = tf.batched_tangent_plane_stability(model, state, tolerance=1e-12)
         assert bool(result.converged.all() & ~result.stable.any())
-        return result.minimum_tpd[0]
+        return result.minimum_tpd.reshape(t.shape)
     result = tf.batched_two_phase_flash(model, state, substitution_iterations=0, tolerance=1e-12)
     assert bool(result.converged.all()) and result.iterations > 1
-    return result.vapor_fraction[0]
+    return result.vapor_fraction.reshape(t.shape)
 
 
 def test_batched_equilibrium_derivatives(num_regression):
@@ -42,15 +42,16 @@ def test_batched_equilibrium_derivatives(num_regression):
             assert jacobian[0].abs() > 1e-4
             hessian = torch.func.hessian(evaluate)(point)
             torch.testing.assert_close(hessian.T, hessian, atol=1e-12, rtol=1e-10)
-            # Central differences for value and gradient on the same branch.
+            # Evaluate both sides of all three differences together. Differentiate
+            # each difference separately so a wrong Hessian row cannot cancel out.
             step = 1e-5
-            for i, direction in enumerate(torch.eye(3, dtype=DTYPE)):
-                lower, upper = (point + sign * step * direction for sign in (-1, 1))
-                low, high = evaluate(lower), evaluate(upper)
-                fd = (high - low) / (2 * step)
-                torch.testing.assert_close(fd, jacobian[i], rtol=1e-7, atol=2e-10)
-                change = torch.autograd.grad((high - low) / (2 * step), point)[0]
-                torch.testing.assert_close(change, hessian[i], rtol=1e-7, atol=2e-9)
+            directions = torch.eye(3, dtype=DTYPE)
+            offsets = step * directions
+            low, high = evaluate(torch.cat((point - offsets, point + offsets))).chunk(2)
+            fd = (high - low) / (2 * step)
+            torch.testing.assert_close(fd, jacobian, rtol=1e-7, atol=2e-10)
+            change = torch.autograd.grad(fd, point, directions, is_grads_batched=True)[0]
+            torch.testing.assert_close(change, hessian, rtol=1e-7, atol=2e-9)
             rows.append(torch.cat((evaluate(point)[None], jacobian, hessian.diag())).detach())
     fields = ("value", "dT", "dP_MPa", "dq", "dTT", "dPP", "dqq")
     num_regression.check(
@@ -90,40 +91,64 @@ def test_seeds_do_not_change_regular_equilibrium(binary_model, two_phase_state, 
     assert torch.equal(torch.autograd.grad(value.sum(), trial)[0], torch.zeros_like(trial))
 
 
-@pytest.mark.parametrize("kind", ["flash", "line-search-newton", "trust-region"])
-def test_general_branch_matches_implicit_pr78(binary_model, two_phase_state, kind):
-    """Explicit starts force the model-independent paths even on CPU."""
-    t = two_phase_state.temperature.clone().requires_grad_()
-    state = tf.ChemicalState(t, two_phase_state.pressure, two_phase_state.composition)
-    if kind == "flash":
-        actual = tf.two_phase_flash(
-            binary_model,
-            state,
-            initial_k_values=t.new_tensor([3.0, 0.15]),
-            check_stability=False,
-            tolerance=1e-12,
-            raise_on_failure=True,
-        )
-        expected = tf.two_phase_flash(binary_model, state)
-        value, reference = (result.phase_fractions[1] for result in (actual, expected))
-    else:
-        actual = tf.tangent_plane_stability(
-            binary_model,
-            state,
-            initial_compositions=(t.new_tensor([0.95, 0.05]), t.new_tensor([0.05, 0.95])),
-            minimizer=kind,
-            tolerance=1e-10,
-        )
-        expected = tf.tangent_plane_stability(binary_model, state)
-        assert actual.converged and not actual.stable
-        value, reference = actual.minimum_tpd, expected.minimum_tpd
-        if kind == "trust-region":
-            reference = -torch.expm1(-reference)
+def _check_temperature_derivatives(value, reference, temperature):
+    """Compare through curvature and require a finite third derivative on each path."""
     for _ in range(3):
         torch.testing.assert_close(value, reference, rtol=1e-8, atol=2e-11)
         value, reference = (
-            torch.autograd.grad(a, t, create_graph=True)[0] for a in (value, reference)
+            torch.autograd.grad(result, temperature, create_graph=True)[0]
+            for result in (value, reference)
         )
+    assert torch.isfinite(value) and torch.isfinite(reference)
+
+
+@pytest.fixture
+def tracked_state(two_phase_state):
+    """Give each derivative comparison an independent temperature leaf."""
+    temperature = two_phase_state.temperature.clone().requires_grad_()
+    return temperature, tf.ChemicalState(
+        temperature, two_phase_state.pressure, two_phase_state.composition
+    )
+
+
+def test_general_flash_matches_implicit_pr78(binary_model, tracked_state):
+    """An explicit start forces the model-independent flash even on CPU."""
+    temperature, state = tracked_state
+    actual = tf.two_phase_flash(
+        binary_model,
+        state,
+        initial_k_values=temperature.new_tensor([3.0, 0.15]),
+        check_stability=False,
+        tolerance=1e-12,
+        raise_on_failure=True,
+    )
+    expected = tf.two_phase_flash(binary_model, state)
+    assert actual.converged and expected.converged
+    _check_temperature_derivatives(
+        actual.phase_fractions[1], expected.phase_fractions[1], temperature
+    )
+
+
+def test_general_minimizers_match_implicit_pr78(binary_model, tracked_state, subtests):
+    temperature, state = tracked_state
+    trials = (temperature.new_tensor([0.95, 0.05]), temperature.new_tensor([0.05, 0.95]))
+    expected = tf.tangent_plane_stability(binary_model, state)
+    assert expected.converged and not expected.stable
+    # Both minimizers share the same stationary point, expressed in different objectives.
+    for minimizer in ("line-search-newton", "trust-region"):
+        with subtests.test(minimizer=minimizer):
+            actual = tf.tangent_plane_stability(
+                binary_model,
+                state,
+                initial_compositions=trials,
+                minimizer=minimizer,
+                tolerance=1e-10,
+            )
+            assert actual.converged and not actual.stable
+            reference = expected.minimum_tpd
+            if minimizer == "trust-region":
+                reference = -torch.expm1(-reference)
+            _check_temperature_derivatives(actual.minimum_tpd, reference, temperature)
 
 
 def test_unfinished_stability_differentiates_executed_step(binary_model, two_phase_state):

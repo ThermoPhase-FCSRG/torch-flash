@@ -28,7 +28,14 @@ from torch_flash.constants import R
 from torch_flash.flash import grid as grid_module
 
 
-def _north_ward_estes_model():
+@pytest.fixture(scope="module")
+def srk_initial_phases():
+    return torch.tensor([[0.199, 0.801], [0.781, 0.219], [0.958, 0.042]], dtype=torch.float64)
+
+
+@pytest.fixture(scope="module")
+def north_ward_estes_model():
+    """Fixed, read-only seven-component PR78 model for the two oil-grid studies."""
     critical_temperature = torch.tensor(
         [304.2, 190.6, 343.64, 466.41, 603.07, 733.79, 923.2],
         dtype=torch.float64,
@@ -61,7 +68,8 @@ def _north_ward_estes_model():
     return peng_robinson_1978(components, kij=interaction)
 
 
-def _north_ward_estes_streams():
+@pytest.fixture(scope="module")
+def north_ward_estes_streams():
     oil = torch.tensor(
         [0.0077, 0.2025, 0.1180, 0.1484, 0.2863, 0.1490, 0.0881],
         dtype=torch.float64,
@@ -73,8 +81,9 @@ def _north_ward_estes_streams():
     return oil, injection_gas
 
 
-def _north_ward_estes_state() -> ChemicalState:
-    oil, injection_gas = _north_ward_estes_streams()
+@pytest.fixture(scope="module")
+def north_ward_estes_state(north_ward_estes_streams) -> ChemicalState:
+    oil, injection_gas = north_ward_estes_streams
     injection_fraction = (0.80866 - oil[0]) / (injection_gas[0] - oil[0])
     feed = (1.0 - injection_fraction) * oil + injection_fraction * injection_gas
     return ChemicalState(
@@ -85,9 +94,11 @@ def _north_ward_estes_state() -> ChemicalState:
 
 
 @pytest.mark.serial
-def test_grid_flash_recovers_published_north_ward_estes_three_phase_state():
-    model = _north_ward_estes_model()
-    state = _north_ward_estes_state()
+def test_grid_flash_recovers_published_north_ward_estes_three_phase_state(
+    north_ward_estes_state, north_ward_estes_model
+):
+    model = north_ward_estes_model
+    state = north_ward_estes_state
     result = flash_grid(model, state)
     oracle = flash_grid_oracle(model, state)
 
@@ -128,18 +139,15 @@ def test_grid_flash_recovers_published_north_ward_estes_three_phase_state():
         identification.phase_identity_codes[3],
         identification.phase_identity_codes[5],
     )
-    for method_index in range(6):
-        method = identification.methods[method_index]
-        for phase_index in range(3):
-            scalar = identify_phase(
-                model,
-                ChemicalState(
-                    result.temperatures[0],
-                    result.pressures[0],
-                    result.phase_compositions[0, phase_index],
-                ),
-                method=method,
-            )
+    assert len(identification.methods) == 6
+    for phase_index in range(3):
+        phase_state = ChemicalState(
+            result.temperatures[0],
+            result.pressures[0],
+            result.phase_compositions[0, phase_index],
+        )
+        for method_index, method in enumerate(identification.methods):
+            scalar = identify_phase(model, phase_state, method=method)
             assert scalar.criterion_value is not None
             torch.testing.assert_close(
                 identification.criterion_values[method_index, 0, phase_index],
@@ -153,9 +161,11 @@ def test_grid_flash_recovers_published_north_ward_estes_three_phase_state():
 
 
 @pytest.mark.serial
-def test_grid_continuation_recovers_north_ward_estes_llv_boundary_state():
-    model = _north_ward_estes_model()
-    oil, injection_gas = _north_ward_estes_streams()
+def test_grid_continuation_recovers_north_ward_estes_llv_boundary_state(
+    north_ward_estes_streams, north_ward_estes_model
+):
+    model = north_ward_estes_model
+    oil, injection_gas = north_ward_estes_streams
     injected_fraction = torch.tensor([[0.733, 0.775]], dtype=torch.float64)
     feeds = (1.0 - injected_fraction[..., None]) * oil + injected_fraction[
         ..., None
@@ -191,12 +201,12 @@ def test_grid_continuation_recovers_north_ward_estes_llv_boundary_state():
 
 
 def test_binary_invariant_shares_terms_across_three_phases(
-    monkeypatch, num_regression, srk_methane_co2
+    srk_initial_phases, monkeypatch, num_regression, srk_methane_co2
 ):
     model = srk_methane_co2
     temperature = torch.tensor([180.0, 180.2], dtype=torch.float64, requires_grad=True)
     pressure = temperature.new_full((2,), 2.73e6)
-    phases = temperature.new_tensor([[0.199, 0.801], [0.781, 0.219], [0.958, 0.042]])
+    phases = srk_initial_phases
     pure_parameters = model.pure_parameters
     calls = 0
 
@@ -234,7 +244,9 @@ def test_binary_invariant_shares_terms_across_three_phases(
 
 
 @pytest.mark.serial
-def test_binary_invariant_autodiff_newton_and_grid_lever_rule(srk_methane_co2, srk_invariant_180_k):
+def test_binary_invariant_autodiff_newton_and_grid_lever_rule(
+    srk_initial_phases, srk_methane_co2, srk_invariant_180_k
+):
     model = srk_methane_co2
     invariant = srk_invariant_180_k
 
@@ -255,10 +267,7 @@ def test_binary_invariant_autodiff_newton_and_grid_lever_rule(srk_methane_co2, s
         torch.tensor([2.73e6, 2.73e6], dtype=torch.float64),
         torch.stack(
             (
-                torch.tensor(
-                    [[0.199, 0.801], [0.781, 0.219], [0.958, 0.042]],
-                    dtype=torch.float64,
-                ),
+                srk_initial_phases,
                 torch.tensor(
                     [[0.200, 0.800], [0.780, 0.220], [0.960, 0.040]],
                     dtype=torch.float64,
@@ -458,14 +467,11 @@ def test_trust_region_grid_polish_audits_one_two_and_three_phase_states(srk_meth
         )
 
 
-def test_batched_binary_invariant_validates_batch_contract(srk_methane_co2):
+def test_batched_binary_invariant_validates_batch_contract(srk_initial_phases, srk_methane_co2):
     model = srk_methane_co2
     temperature = torch.tensor([180.0], dtype=torch.float64)
     pressure = torch.tensor([2.73e6], dtype=torch.float64)
-    compositions = torch.tensor(
-        [[[0.199, 0.801], [0.781, 0.219], [0.958, 0.042]]],
-        dtype=torch.float64,
-    )
+    compositions = srk_initial_phases[None]
 
     with pytest.raises(ValueError, match="shape"):
         solve_batched_binary_three_phase_invariants(
@@ -549,32 +555,25 @@ def test_pure_grid_oracle_preserves_dtype_device_and_shape(pure_methane_model):
     )
 
 
-@pytest.mark.parametrize(
-    "options",
-    [
-        GridFlashOptions(chunk_size=1),
-        GridFlashOptions(random_allocation_starts=0),
-        GridFlashOptions(fallback_workers=2),
-    ],
-)
-def test_grid_flash_options_accept_valid_controls(options):
-    assert options.chunk_size > 0
-    assert options.random_allocation_starts >= 0
-    assert options.fallback_workers > 0
-
-
-@pytest.mark.parametrize(
-    "keyword,value",
-    [
-        ("chunk_size", 0),
-        ("fallback_workers", 0),
-        ("random_allocation_starts", -1),
-        ("fugacity_tolerance", 0.0),
-    ],
-)
-def test_grid_flash_options_reject_invalid_controls(keyword, value):
-    with pytest.raises(ValueError):
-        GridFlashOptions(**{keyword: value})
+def test_grid_flash_option_bounds(subtests):
+    # Check the accepted and rejected side of each control independently.
+    for field, valid, invalid, message in (
+        ("chunk_size", 1, 0, "counts must be positive"),
+        ("random_allocation_starts", 0, -1, "must be nonnegative"),
+        ("fallback_workers", 2, 0, "counts must be positive"),
+        ("fugacity_tolerance", 1.0e-10, 0.0, "tolerances must be positive"),
+    ):
+        with subtests.test(control=field, valid=valid):
+            options = GridFlashOptions(**{field: valid})
+            assert getattr(options, field) == valid
+            assert options.chunk_size > 0
+            assert options.random_allocation_starts >= 0
+            assert options.fallback_workers > 0
+        with (
+            subtests.test(control=field, invalid=invalid),
+            pytest.raises(ValueError, match=message),
+        ):
+            GridFlashOptions(**{field: invalid})
 
 
 def test_grid_flash_and_identification_validate_batch_inputs(srk_methane_co2, monkeypatch):
@@ -840,9 +839,16 @@ def test_flash_grid_phase_boundary_refinement_localizes_and_connects_curves(
     assert ambiguous.ambiguous_cell_count == 2
 
 
-@pytest.mark.parametrize(
-    ("updates", "match"),
-    [
+def test_flash_grid_phase_boundary_refinement_validates_inputs(srk_methane_co2, subtests):
+    valid = {
+        "model": srk_methane_co2,
+        "temperature_axis": torch.tensor([1.0, 2.0], dtype=torch.float64),
+        "pressure_axis": torch.tensor([1.0, 2.0], dtype=torch.float64),
+        "composition": torch.tensor([0.5, 0.5], dtype=torch.float64),
+        "region_codes": torch.zeros((2, 2), dtype=torch.int8),
+        "converged": torch.ones((2, 2), dtype=torch.bool),
+    }
+    for invalid, message in (
         ({"temperature_axis": torch.tensor([1.0])}, "axes"),
         ({"pressure_axis": torch.tensor([2.0, 1.0])}, "axes"),
         ({"region_codes": torch.zeros((2, 2), dtype=torch.bool)}, "dtypes"),
@@ -851,30 +857,16 @@ def test_flash_grid_phase_boundary_refinement_localizes_and_connects_curves(
         ({"refinement_iterations": 0}, "iterations"),
         ({"region_labels": ("unknown",)}, "labels"),
         ({"identification_method": "unknown"}, "identification"),
-    ],
-)
-def test_flash_grid_phase_boundary_refinement_validates_inputs(updates, match, srk_methane_co2):
-    arguments = {
-        "model": srk_methane_co2,
-        "temperature_axis": torch.tensor([1.0, 2.0], dtype=torch.float64),
-        "pressure_axis": torch.tensor([1.0, 2.0], dtype=torch.float64),
-        "composition": torch.tensor([0.5, 0.5], dtype=torch.float64),
-        "region_codes": torch.zeros((2, 2), dtype=torch.int8),
-        "converged": torch.ones((2, 2), dtype=torch.bool),
-    }
-    arguments.update(updates)
-    with pytest.raises(ValueError, match=match):
-        refine_flash_grid_phase_boundaries(**arguments)
+    ):
+        with subtests.test(**invalid), pytest.raises(ValueError, match=message):
+            refine_flash_grid_phase_boundaries(**(valid | invalid))
 
 
-def test_binary_invariant_validates_inputs(srk_methane_co2):
+def test_binary_invariant_validates_inputs(srk_initial_phases, srk_methane_co2):
     model = srk_methane_co2
     temperature = torch.tensor(180.0, dtype=torch.float64)
     pressure = torch.tensor(2.73e6, dtype=torch.float64)
-    guesses = torch.tensor(
-        [[0.199, 0.801], [0.781, 0.219], [0.958, 0.042]],
-        dtype=torch.float64,
-    )
+    guesses = srk_initial_phases
     with pytest.raises(ValueError, match="scalar"):
         solve_binary_three_phase_invariant(
             model,
@@ -1031,7 +1023,9 @@ def test_grid_two_phase_batch_isolates_non_straddling_k_values(srk_methane_co2):
     torch.testing.assert_close(result.vapor_composition[1], feeds[1])
 
 
-def test_grid_internal_phase_merge_refinement_and_topology_helpers(srk_methane_co2):
+def test_grid_internal_phase_merge_refinement_and_topology_helpers(
+    north_ward_estes_state, srk_methane_co2, north_ward_estes_model
+):
     options = GridFlashOptions(random_allocation_starts=0)
     fractions, _compositions = grid_module._merge_candidate_phases(
         torch.tensor([0.60, 0.399999, 1.0e-6], dtype=torch.float64),
@@ -1144,8 +1138,8 @@ def test_grid_internal_phase_merge_refinement_and_topology_helpers(srk_methane_c
         == {}
     )
 
-    nwe_model = _north_ward_estes_model()
-    nwe_temperatures, nwe_pressures, nwe_feeds = grid_module._grid_states(_north_ward_estes_state())
+    nwe_model = north_ward_estes_model
+    nwe_temperatures, nwe_pressures, nwe_feeds = grid_module._grid_states(north_ward_estes_state)
     starts = grid_module._allocation_initial_logits(
         nwe_model,
         nwe_temperatures,

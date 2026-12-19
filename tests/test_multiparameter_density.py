@@ -247,12 +247,14 @@ def _density_inputs(point):
     return t, 1e6 * p, torch.stack((x, 1 - x), dim=-1)
 
 
-def test_density_branches_before_shared_search(num_regression):
+def test_density_branches_before_shared_search(num_regression, subtests):
+    """Verify pressure closure, phase selection and stable-branch derivatives."""
     # Snapshot from the original, independent vapor and liquid searches.
     bank = {}
     for factory, names, conditions in _DENSITY_CASES:
         model = factory(names)
-        t, p, x = _density_inputs(torch.tensor(conditions, dtype=DTYPE))
+        point = torch.tensor(conditions, dtype=DTYPE)
+        t, p, x = _density_inputs(point)
         volumes = {}
         for phase in ("liquid", "vapor", "stable"):
             volume = model.molar_volume(t, p, x, phase)
@@ -263,14 +265,12 @@ def test_density_branches_before_shared_search(num_regression):
         assert torch.all(
             (volumes["stable"] == volumes["liquid"]) | (volumes["stable"] == volumes["vapor"])
         )
+        with subtests.test(derivatives=factory.__name__):
+            _check_stable_density_gradients_and_curvature(model, point)
     num_regression.check(bank, default_tolerance={"rtol": 1e-11, "atol": 0})
 
 
-@pytest.mark.parametrize(("factory", "names", "conditions"), _DENSITY_CASES)
-def test_stable_density_gradients_and_curvature(factory, names, conditions):
-    model = factory(names)
-    point = torch.tensor(conditions, dtype=DTYPE)
-
+def _check_stable_density_gradients_and_curvature(model, point):
     def volumes(current):
         return 1e3 * model.molar_volume(*_density_inputs(current), "stable")
 
@@ -318,12 +318,10 @@ def test_shared_cold_seeds_have_bounded_detached_workspaces(monkeypatch):
     torch.testing.assert_close(model.pressure(t, v, x), p.expand_as(t), rtol=2e-12, atol=0)
 
 
-@pytest.mark.parametrize("temperatures", [[300.0, 320.0], [315.0, 320.0]])
-def test_scalar_fallback_preserves_the_density_adjoint(monkeypatch, temperatures):
+def test_scalar_fallback_preserves_the_density_adjoint(monkeypatch, subtests):
     model = gerg2008(("methane", "hydrogen"))
-    t = torch.tensor(temperatures, dtype=DTYPE)
-    p = t.new_tensor([1e5, 2e5])
-    x = t.new_tensor([0.5, 0.5])
+    p = torch.tensor([1e5, 2e5], dtype=DTYPE)
+    x = p.new_tensor([0.5, 0.5])
 
     def pressure(temperature, volume, composition):
         # The scalar ideal-gas solve is always well defined. Force an
@@ -339,8 +337,12 @@ def test_scalar_fallback_preserves_the_density_adjoint(monkeypatch, temperatures
         return model.molar_volume(current, p, x, "stable")
 
     expected = torch.diag(model.gas_constant / p)
-    for transform in (torch.func.jacrev, torch.func.jacfwd):
-        torch.testing.assert_close(transform(volumes)(t), expected, rtol=1e-13, atol=0)
+    reverse, forward = torch.func.jacrev(volumes), torch.func.jacfwd(volumes)
+    for temperatures in ([300.0, 320.0], [315.0, 320.0]):
+        with subtests.test(temperatures=temperatures):
+            t = p.new_tensor(temperatures)
+            torch.testing.assert_close(reverse(t), expected, rtol=1e-13, atol=0)
+            torch.testing.assert_close(forward(t), expected, rtol=1e-13, atol=0)
 
 
 def test_hydrogen_gerg_batched_stable_roots_match_scalar_and_reject_discontinuity():

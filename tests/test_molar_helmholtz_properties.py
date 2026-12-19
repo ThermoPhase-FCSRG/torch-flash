@@ -196,8 +196,13 @@ def test_one_residual_evaluation_per_broadcast_batch(monkeypatch):
         torch.testing.assert_close(field, torch.stack(values).reshape(2, 3), **_LIMITS)
 
 
-def test_molar_helmholtz_forward_mode():
-    model, t, rho, n = _state(_CASES[0])
+@pytest.fixture
+def ternary_gerg_state():
+    return _state(_CASES[0])
+
+
+def test_molar_helmholtz_forward_mode(ternary_gerg_state):
+    model, t, rho, n = ternary_gerg_state
     point = (t, rho, n)
     tangent = (0.02 * t, 0.08 * rho, n.roll(1) * 0.04)
     actual = torch.func.jvp(
@@ -230,8 +235,8 @@ def test_selected_outputs_at_constant_density_and_constant_pressure(case):
     torch.testing.assert_close(cp, state.molar_heat_capacity_cp, **_LIMITS)
 
 
-def test_custom_ideal_tau_log_tau_response():
-    model, t, rho, n = _state(_CASES[0])
+def test_custom_ideal_tau_log_tau_response(ternary_gerg_state):
+    model, t, rho, n = ternary_gerg_state
     initial = model.molar_helmholtz_properties(t, rho, n)
     # The published tables here have no tau log(tau) term. Perturb one
     # ideal coefficient to verify that branch against its analytic response.
@@ -299,8 +304,13 @@ def test_pure_hydrogen_and_mapped_states():
     torch.testing.assert_close(cv, state.molar_heat_capacity_cv, **_LIMITS)
 
 
-def test_state_checks_and_missing_ideal_table():
-    model, t, rho, n = _state(_BINARY_GERG)
+@pytest.fixture
+def binary_gerg_state():
+    return _state(_BINARY_GERG)
+
+
+def test_state_checks_and_missing_ideal_table(binary_gerg_state):
+    model, t, rho, n = binary_gerg_state
     for args in (
         (-t, rho, n),
         (t, rho * torch.nan, n),
@@ -316,8 +326,8 @@ def test_state_checks_and_missing_ideal_table():
         model.molar_helmholtz_properties(t, rho, n)
 
 
-def test_model_overrides_and_older_kernel(monkeypatch):
-    model, t, rho, n = _state(_BINARY_GERG)
+def test_model_overrides_and_older_kernel(binary_gerg_state, monkeypatch):
+    model, t, rho, n = binary_gerg_state
     state = model.molar_helmholtz_properties(t, rho, n)
     monkeypatch.setattr(cpu, "Kernel", object)
     torch.testing.assert_close(model.molar_helmholtz_properties(t, rho, n), state, **_LIMITS)
@@ -346,8 +356,8 @@ def test_model_overrides_and_older_kernel(monkeypatch):
     torch.testing.assert_close(model.speed_of_sound(t, rho, n), state.speed_of_sound, **_LIMITS)
 
 
-def test_replay_with_saved_tensor_hooks_and_changed_tables(monkeypatch):
-    model, t, rho, n = _state(_BINARY_GERG)
+def test_replay_with_saved_tensor_hooks_and_changed_tables(binary_gerg_state, monkeypatch):
+    model, t, rho, n = binary_gerg_state
     t.requires_grad_()
     fields = model.molar_helmholtz_properties(t[None], rho, n)
     target = torch.autograd.grad((fields.molar_heat_capacity_cv + fields.molar_enthalpy).sum(), t)
@@ -391,8 +401,8 @@ def test_replay_with_saved_tensor_hooks_and_changed_tables(monkeypatch):
         )
 
 
-def test_compiled_and_inference_molar_properties():
-    model, t, rho, n = _state(_BINARY_GERG)
+def test_compiled_and_inference_molar_properties(binary_gerg_state):
+    model, t, rho, n = binary_gerg_state
     t = torch.stack([t, t + 20.0])
     expected = model.molar_helmholtz_properties(t, rho, n)
     compiled = torch.compile(model.molar_helmholtz_properties, backend="eager", fullgraph=True)

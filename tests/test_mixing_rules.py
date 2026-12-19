@@ -96,7 +96,7 @@ def test_huron_vidal_reduces_to_pure_weighted_alpha():
         HuronVidalMixing(activity, delta1=1.0, delta2=1.0)
 
 
-def test_huron_vidal_cubic_integration_and_factory_validation():
+def test_huron_vidal_cubic_integration_and_factory_validation(binary_components):
     activity = Wilson(
         torch.zeros((2, 2), dtype=torch.float64),
         torch.ones(2, dtype=torch.float64),
@@ -108,7 +108,7 @@ def test_huron_vidal_cubic_integration_and_factory_validation():
         delta2=1.0 - 2.0**0.5,
     )
     model = peng_robinson_1978(
-        component_set(("methane", "n_butane")),
+        binary_components,
         mixing=rule,
         volume_translation=torch.tensor([1.0e-7, 2.0e-7], dtype=torch.float64),
     )
@@ -120,7 +120,7 @@ def test_huron_vidal_cubic_integration_and_factory_validation():
     assert activity.interaction.grad is not None
     with pytest.raises(ValueError, match="mutually exclusive"):
         peng_robinson_1978(
-            component_set(("methane", "n_butane")),
+            binary_components,
             kij=torch.zeros((2, 2), dtype=torch.float64),
             mixing=rule,
         )
@@ -174,7 +174,8 @@ def test_huron_vidal_batched_fugacity_matches_scalar_evaluation():
     assert activity.temperature_coefficient.grad is not None
 
 
-def _jaubert_n_butane_water_hv():
+@pytest.fixture(scope="module")
+def jaubert_n_butane_water_hv():
     system = ("n_butane", "water")
     components = component_set(system)
     activity = activity_model(
@@ -191,9 +192,9 @@ def _jaubert_n_butane_water_hv():
     )
 
 
-def test_huron_vidal_homogeneous_states_match_thermopack_2_2_3():
+def test_huron_vidal_homogeneous_states_match_thermopack_2_2_3(jaubert_n_butane_water_hv):
     """Verify both cubic roots across the complete frozen 24-state grid."""
-    model = _jaubert_n_butane_water_hv()
+    model = jaubert_n_butane_water_hv
     path = Path(__file__).parent / "data" / "thermopack_2_2_3_srk_hv_n_butane_water_states.csv"
     with path.open(newline="") as stream:
         rows = tuple(csv.DictReader(stream))
@@ -241,9 +242,9 @@ def test_huron_vidal_homogeneous_states_match_thermopack_2_2_3():
         )
 
 
-def test_huron_vidal_fixed_tp_branches_match_all_thermopack_states():
+def test_huron_vidal_fixed_tp_branches_match_all_thermopack_states(jaubert_n_butane_water_hv):
     """Verify all 70 positive Jaubert states, including both held-out isotherms."""
-    model = _jaubert_n_butane_water_hv()
+    model = jaubert_n_butane_water_hv
     path = Path(__file__).parent / "data" / "thermopack_2_2_3_srk_hv_n_butane_water_flash.csv"
     with path.open(newline="") as stream:
         rows = tuple(csv.DictReader(stream))
@@ -610,18 +611,16 @@ def test_covolume_validation_and_temperature_dependent_rule():
     )
 
 
-@pytest.mark.parametrize(
-    "factory",
-    [soave_redlich_kwong, peng_robinson_1976, peng_robinson_1978],
-)
-def test_covolume_supported_by_all_cubic_factories(factory, binary_components):
+def test_covolume_supported_by_all_cubic_factories(binary_components, subtests):
     lij = torch.tensor([[0.0, 0.07], [0.07, 0.0]], dtype=torch.float64)
-    model = factory(binary_components, lij=lij)
-    temperature = torch.tensor(320.0, dtype=torch.float64)
-    composition = torch.tensor([0.4, 0.6], dtype=torch.float64)
-    _, pure_b = model.pure_parameters(temperature)
-    _, mixed_b = model.mixture_parameters(temperature, composition)
-    assert mixed_b < torch.dot(composition, pure_b)
+    temperature = lij.new_tensor(320.0)
+    composition = lij.new_tensor([0.4, 0.6])
+    for factory in (soave_redlich_kwong, peng_robinson_1976, peng_robinson_1978):
+        with subtests.test(model=factory.__name__):
+            model = factory(binary_components, lij=lij)
+            _, pure_b = model.pure_parameters(temperature)
+            _, mixed_b = model.mixture_parameters(temperature, composition)
+            assert mixed_b < torch.dot(composition, pure_b)
 
 
 def test_pr78_covolume_matches_frozen_thermopack_223_baseline(num_regression):

@@ -7,7 +7,7 @@ import torch
 
 import torch_flash.eos.cpa_heavy_end as cpa_heavy_module
 from torch_flash import PseudoComponentCut
-from torch_flash.database import ModelParameterSet, load_model_parameters
+from torch_flash.database import ModelParameterSet
 from torch_flash.eos.cpa import CPAEOS
 from torch_flash.eos.cpa_heavy_end import (
     cpa_components_from_cuts,
@@ -18,7 +18,7 @@ from torch_flash.eos.cpa_heavy_end import (
 from torch_flash.exceptions import ConvergenceError, ParameterDatabaseError
 
 
-def test_cpa_heavy_end_adapter_and_custom_correlation_set():
+def test_cpa_heavy_end_adapter_and_custom_correlation_set(yan_cpa_parameters):
     correlations = cpa_heavy_end_correlations()
     assert correlations.srk_omega_a == pytest.approx(0.42748)
     normal = cpa_monomer_properties(371.58, 0.684)
@@ -44,7 +44,7 @@ def test_cpa_heavy_end_adapter_and_custom_correlation_set():
         torch.tensor([0.4, 0.6], dtype=torch.float32),
     )
 
-    custom = load_model_parameters("cpa-yan-2009").as_dict()
+    custom = yan_cpa_parameters.as_dict()
     custom["heavy_end_correlations"]["srk_omega_a"] = 0.5
     parameter_set = ModelParameterSet(
         "cpa.custom-heavy-end",
@@ -57,7 +57,7 @@ def test_cpa_heavy_end_adapter_and_custom_correlation_set():
     assert changed.a0 / normal.a0 == pytest.approx(0.5 / 0.42748)
 
 
-def test_cpa_heavy_end_input_and_payload_errors():
+def test_cpa_heavy_end_input_and_payload_errors(yan_cpa_parameters):
     with pytest.raises(ValueError, match="name"):
         cpa_pseudocomponent("", 400.0, 0.8, 0.2)
     with pytest.raises(ValueError, match="molar mass"):
@@ -73,33 +73,33 @@ def test_cpa_heavy_end_input_and_payload_errors():
     wrong_kind = ModelParameterSet("wrong.kind", "activity", "NRTL", "1", {})
     with pytest.raises(ParameterDatabaseError, match="not a CPA"):
         cpa_heavy_end_correlations(wrong_kind)
-    base = load_model_parameters("cpa-yan-2009").as_dict()
+    base = yan_cpa_parameters.as_dict()
     missing = dict(base)
     missing.pop("heavy_end_correlations")
     with pytest.raises(ParameterDatabaseError, match="heavy_end_correlations"):
         cpa_heavy_end_correlations(
             ModelParameterSet("cpa.missing-heavy", "cpa", "CPA", "1", missing)
         )
-    malformed = load_model_parameters("cpa-yan-2009").as_dict()
+    malformed = yan_cpa_parameters.as_dict()
     malformed["heavy_end_correlations"]["srk_m"] = [1.0]
     with pytest.raises(ParameterDatabaseError, match="requires 3"):
         cpa_heavy_end_correlations(ModelParameterSet("cpa.bad-heavy", "cpa", "CPA", "1", malformed))
 
-    nonfinite = load_model_parameters("cpa-yan-2009").as_dict()
+    nonfinite = yan_cpa_parameters.as_dict()
     nonfinite["heavy_end_correlations"]["srk_m"] = [1.0, float("nan"), 1.0]
     with pytest.raises(ParameterDatabaseError, match="must be finite"):
         cpa_heavy_end_correlations(
             ModelParameterSet("cpa.nonfinite-heavy", "cpa", "CPA", "1", nonfinite)
         )
 
-    nonpositive = load_model_parameters("cpa-yan-2009").as_dict()
+    nonpositive = yan_cpa_parameters.as_dict()
     nonpositive["heavy_end_correlations"]["srk_omega_a"] = 0.0
     with pytest.raises(ParameterDatabaseError, match="finite and positive"):
         cpa_heavy_end_correlations(
             ModelParameterSet("cpa.nonpositive-heavy", "cpa", "CPA", "1", nonpositive)
         )
 
-    missing_ratio = load_model_parameters("cpa-yan-2009").as_dict()
+    missing_ratio = yan_cpa_parameters.as_dict()
     missing_ratio["heavy_end_correlations"].pop("critical_temperature_ratio")
     with pytest.raises(ParameterDatabaseError, match="critical_temperature_ratio"):
         cpa_heavy_end_correlations(
@@ -112,7 +112,7 @@ def test_cpa_heavy_end_input_and_payload_errors():
         cpa_components_from_cuts((invalid_cut,))
 
 
-def test_cpa_heavy_end_correlation_domain_and_boiling_match_paths(monkeypatch):
+def test_cpa_heavy_end_correlation_domain_and_boiling_match_paths(monkeypatch, yan_cpa_parameters):
     correlations = cpa_heavy_end_correlations()
     assert (
         cpa_heavy_module._pure_srk_fugacity_difference(
@@ -126,7 +126,7 @@ def test_cpa_heavy_end_correlation_domain_and_boiling_match_paths(monkeypatch):
         is None
     )
 
-    invalid_domain = load_model_parameters("cpa-yan-2009").as_dict()
+    invalid_domain = yan_cpa_parameters.as_dict()
     invalid_domain["heavy_end_correlations"]["critical_temperature_ratio"]["numerator"] = [
         -100.0,
         0.0,
@@ -144,7 +144,7 @@ def test_cpa_heavy_end_correlation_domain_and_boiling_match_paths(monkeypatch):
             ModelParameterSet("cpa.invalid-domain", "cpa", "CPA", "1", invalid_domain),
         )
 
-    extrapolated = load_model_parameters("cpa-yan-2009").as_dict()
+    extrapolated = yan_cpa_parameters.as_dict()
     extrapolated["heavy_end_correlations"]["normal_alkane_temperature"] = [
         1.0,
         0.0,

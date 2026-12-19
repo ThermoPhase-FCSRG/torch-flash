@@ -209,74 +209,39 @@ def test_fugacity_and_chemical_potential_derivatives_match_finite_differences(
     binary_model, binary_vapor_state
 ):
     state = binary_vapor_state
-    dtype = state.temperature.dtype
     derivatives = state_derivatives(binary_model, state, "vapor")
+    # Evaluate both signs for T, P and x1 in a single batch. Perturbing x1
+    # at fixed total requires x2 = 1 - x1 for each of the six states.
+    center = torch.stack((state.temperature, state.pressure, state.composition[0]))
+    steps = center.new_tensor([1.0e-3, 10.0, 1.0e-5])
+    offsets = torch.diag(steps)
+    temperature, pressure, x1 = torch.cat((center + offsets, center - offsets)).unbind(-1)
+    compositions = torch.stack((x1, 1 - x1), dim=-1)
+    states = ChemicalState(temperature, pressure, compositions)
+    properties = phase_properties(binary_model, states, "vapor", caloric=False)
 
-    def values(
-        temperature: torch.Tensor,
-        pressure: torch.Tensor,
-        first_mole_fraction: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        composition = torch.stack((first_mole_fraction, 1.0 - first_mole_fraction))
-        properties = phase_properties(
-            binary_model,
-            ChemicalState(temperature, pressure, composition),
-            "vapor",
-            caloric=False,
-        )
-        return (
-            properties.fugacities,
-            properties.log_fugacities,
-            properties.chemical_potentials,
-            properties.reduced_chemical_potentials,
-        )
-
-    base_arguments = (state.temperature, state.pressure, state.composition[0])
-    steps = (
-        torch.tensor(1.0e-3, dtype=dtype),
-        torch.tensor(10.0, dtype=dtype),
-        torch.tensor(1.0e-5, dtype=dtype),
-    )
-    expected = (
-        (
-            derivatives.dfugacity_dtemperature,
-            derivatives.dlog_fugacity_dtemperature,
-            derivatives.dchemical_potential_dtemperature,
-            derivatives.dreduced_chemical_potential_dtemperature,
-        ),
-        (
-            derivatives.dfugacity_dpressure,
-            derivatives.dlog_fugacity_dpressure,
-            derivatives.dchemical_potential_dpressure,
-            derivatives.dreduced_chemical_potential_dpressure,
-        ),
-        (
-            derivatives.dfugacity_dindependent_composition[:, 0],
-            derivatives.dlog_fugacity_dindependent_composition[:, 0],
-            derivatives.dchemical_potential_dindependent_composition[:, 0],
-            derivatives.dreduced_chemical_potential_dindependent_composition[:, 0],
-        ),
-    )
-    for coordinate, (step, expected_derivatives) in enumerate(zip(steps, expected, strict=True)):
-        upper_arguments = list(base_arguments)
-        lower_arguments = list(base_arguments)
-        upper_arguments[coordinate] = upper_arguments[coordinate] + step
-        lower_arguments[coordinate] = lower_arguments[coordinate] - step
-        upper = values(*upper_arguments)
-        lower = values(*lower_arguments)
-        for upper_value, lower_value, expected_derivative in zip(
-            upper,
-            lower,
-            expected_derivatives,
-            strict=True,
-        ):
-            finite_difference = (upper_value - lower_value) / (2.0 * step)
-            torch.testing.assert_close(
-                finite_difference,
-                expected_derivative,
-                rtol=2.0e-7,
-                atol=2.0e-8,
+    for quantity, values in (
+        ("fugacity", properties.fugacities),
+        ("log_fugacity", properties.log_fugacities),
+        ("chemical_potential", properties.chemical_potentials),
+        ("reduced_chemical_potential", properties.reduced_chemical_potentials),
+    ):
+        upper, lower = values.chunk(2)
+        finite_difference = (upper - lower) / (2.0 * steps[:, None])
+        analytic = torch.stack(
+            (
+                getattr(derivatives, f"d{quantity}_dtemperature"),
+                getattr(derivatives, f"d{quantity}_dpressure"),
+                getattr(derivatives, f"d{quantity}_dindependent_composition")[:, 0],
             )
+        )
+        torch.testing.assert_close(
+            finite_difference,
+            analytic,
+            rtol=2.0e-7,
+            atol=2.0e-8,
+            msg=lambda detail, quantity=quantity: f"{quantity}: {detail}",
+        )
 
 
 def test_direct_free_energies_support_batched_states(binary_model):

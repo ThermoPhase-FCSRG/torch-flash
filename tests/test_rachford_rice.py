@@ -46,19 +46,18 @@ def test_rachford_rice_batch_and_bisection_path():
         )
 
 
-@pytest.mark.parametrize(
-    ("composition", "k_values", "message"),
-    [
-        ([0.5, 0.5], [2.0], "same shape"),
-        ([0.5, 0.5], [2.0, 0.0], "strictly positive"),
-        ([0.5, 0.5], [2.0, float("nan")], "finite"),
-        ([0.5, 0.5], [2.0, 3.0], "Kmin"),
-        ([0.5, 0.5], [0.2, 0.3], "Kmin"),
-    ],
-)
-def test_rachford_rice_validation(composition, k_values, message):
-    with pytest.raises(ValueError, match=message):
-        rachford_rice(torch.tensor(composition), torch.tensor(k_values))
+def test_rachford_rice_validation(subtests):
+    feed = torch.tensor([0.5, 0.5])
+    invalid_ratios = (
+        ([2.0], "same shape"),
+        ([2.0, 0.0], "strictly positive"),
+        ([2.0, float("nan")], "finite"),
+        ([2.0, 3.0], "Kmin"),
+        ([0.2, 0.3], "Kmin"),
+    )
+    for ratios, message in invalid_ratios:
+        with subtests.test(k=ratios), pytest.raises(ValueError, match=message):
+            rachford_rice(feed, torch.tensor(ratios))
 
 
 def test_numpy_contest_wrapper_signature_and_errors():
@@ -110,12 +109,12 @@ def test_phase_jacobians_and_second_derivatives(coordinates):
     jacobian = torch.func.jacrev(_fields)(point)
     torch.testing.assert_close(torch.func.jacfwd(_fields)(point), jacobian, rtol=2e-13, atol=2e-14)
     direction = torch.linspace(-0.3, 0.2, point.numel(), dtype=DTYPE)
-    _, tangent = torch.func.jvp(_fields, (point,), (direction,))
+    values, tangent = torch.func.jvp(_fields, (point,), (direction,))
     torch.testing.assert_close(tangent, jacobian @ direction, rtol=2e-13, atol=2e-14)
     # The residual is at roundoff. A centered perturbation of 1e-6 amplifies
     # that noise by about six orders of magnitude in the numerical Jacobian.
     assert torch.autograd.gradcheck(_fields, point, check_forward_ad=True, atol=3e-9, rtol=1e-7)
-    seed = torch.linspace(-1, 1, _fields(point).numel(), dtype=DTYPE, requires_grad=True)
+    seed = torch.linspace(-1, 1, values.numel(), dtype=DTYPE, requires_grad=True)
     assert torch.autograd.gradgradcheck(
         _fields, point, grad_outputs=seed, check_fwd_over_rev=True, atol=5e-9, rtol=2e-7
     )

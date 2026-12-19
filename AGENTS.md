@@ -211,8 +211,15 @@ parameterization.
   checked and group related cases in that file. Use these exceptions sparingly.
 - Minimize redundant tests while maximizing meaningful coverage. Identify the
   specific failure each case detects. Reuse a solve for related assertions,
-  parameterize distinct inputs with readable IDs and share immutable fixtures.
-  Isolate mutable models and graphs. Preserve independent reference calculations.
+  parameterize distinct inputs with readable IDs and preserve independent
+  reference calculations.
+- Prefer `@pytest.fixture` for repeated setup. Keep mutable models, trainable
+  tensors and autograd graphs function-scoped. Use module or session scope
+  only for read-only inputs and results. Put fixtures in the owning test
+  module unless several modules need them.
+- Use named `subtests` for related checks that share setup or a solution.
+  Keep independent scenarios separately selectable. Report collected cases,
+  subtests and actual reductions in repeated work separately.
 - Before consolidating, compare states, tolerances, assertions, failure modes,
   derivative orders, snapshots and markers. Keep every distinct scientific or
   numerical check. Move unchanged snapshots with their tests. Do not hide

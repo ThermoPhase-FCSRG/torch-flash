@@ -853,51 +853,29 @@ def test_fixed_composition_boundary_clips_pressure(monkeypatch, converged, rich_
     assert result.bubble_converged.tolist() == [False]
 
 
-_ISOTHERM = torch.tensor(90.8, dtype=DTYPE)
-_LIQUID = torch.tensor([[0.8, 0.2]], dtype=DTYPE)
-_TEMPERATURES = torch.tensor([100.0], dtype=DTYPE)
-_FEED = torch.tensor([0.5, 0.5], dtype=DTYPE)
-
-
-@pytest.mark.parametrize(
-    ("temperature", "liquid", "options", "message"),
-    [
-        (torch.tensor([90.8], dtype=DTYPE), _LIQUID, {}, "one finite positive temperature"),
-        (_ISOTHERM, torch.tensor([[8, 2]]), {}, "floating dtype"),
-        (_ISOTHERM, torch.empty((0, 2), dtype=DTYPE), {}, r"shape \(points, 2\)"),
-        (_ISOTHERM, torch.tensor([[1.0, 0.0]], dtype=DTYPE), {}, "finite and positive"),
-        (_ISOTHERM, _LIQUID, {"tolerance": 0.0}, "tolerance"),
-        (_ISOTHERM, _LIQUID, {"max_iterations": 0}, "max_iterations"),
-        (_ISOTHERM, _LIQUID, {"minimum_phase_separation": -1.0}, "phase separation"),
+def test_trace_binary_helmholtz_pxy_isotherm_validates_high_level_inputs(
+    nitrogen_hydrogen, subtests
+):
+    temperature = torch.tensor(90.8, dtype=DTYPE)
+    valid = {
+        "temperature": temperature,
+        "liquid_compositions": temperature.new_tensor([[0.8, 0.2]]),
+    }
+    for invalid, message in (
+        ({"temperature": temperature[None]}, "one finite positive temperature"),
+        ({"liquid_compositions": torch.tensor([[8, 2]])}, "floating dtype"),
+        ({"liquid_compositions": temperature.new_empty((0, 2))}, r"shape \(points, 2\)"),
+        ({"liquid_compositions": temperature.new_tensor([[1.0, 0.0]])}, "finite and positive"),
+        ({"tolerance": 0.0}, "tolerance"),
+        ({"max_iterations": 0}, "max_iterations"),
+        ({"minimum_phase_separation": -1.0}, "phase separation"),
+        ({"minimum_pressure_step_separation_ratio": 0.0}, "pressure-step separation ratio"),
+        ({"minimum_pressure_step_separation_ratio": 1.01}, "pressure-step separation ratio"),
+        ({"composition_failure_refinement_steps": -1}, "refinement steps"),
+        ({"pressure_continuation_points": 0}, "continuation points"),
+        ({"pressure_failure_refinement_steps": -1}, "pressure failure refinement steps"),
+        ({"continue_in_pressure_on_failure": True}, "requires maximum_pressure"),
         (
-            _ISOTHERM,
-            _LIQUID,
-            {"minimum_pressure_step_separation_ratio": 0.0},
-            "pressure-step separation ratio",
-        ),
-        (
-            _ISOTHERM,
-            _LIQUID,
-            {"minimum_pressure_step_separation_ratio": 1.01},
-            "pressure-step separation ratio",
-        ),
-        (_ISOTHERM, _LIQUID, {"composition_failure_refinement_steps": -1}, "refinement steps"),
-        (_ISOTHERM, _LIQUID, {"pressure_continuation_points": 0}, "continuation points"),
-        (
-            _ISOTHERM,
-            _LIQUID,
-            {"pressure_failure_refinement_steps": -1},
-            "pressure failure refinement steps",
-        ),
-        (
-            _ISOTHERM,
-            _LIQUID,
-            {"continue_in_pressure_on_failure": True},
-            "requires maximum_pressure",
-        ),
-        (
-            _ISOTHERM,
-            _LIQUID,
             {
                 "continue_in_pressure_on_failure": True,
                 "maximum_pressure": 1.0e8,
@@ -905,67 +883,37 @@ _FEED = torch.tensor([0.5, 0.5], dtype=DTYPE)
             },
             "requires stop_on_failure",
         ),
-    ],
-)
-def test_trace_binary_helmholtz_pxy_isotherm_validates_high_level_inputs(
-    nitrogen_hydrogen,
-    temperature,
-    liquid,
-    options,
-    message,
-):
-    with pytest.raises(ValueError, match=message):
-        trace_binary_helmholtz_pxy_isotherm(
-            nitrogen_hydrogen,
-            temperature,
-            liquid,
-            **options,
-        )
+    ):
+        with subtests.test(**invalid), pytest.raises(ValueError, match=message):
+            trace_binary_helmholtz_pxy_isotherm(nitrogen_hydrogen, **(valid | invalid))
 
 
-@pytest.mark.parametrize(
-    ("temperatures", "composition", "options", "message"),
-    [
-        (torch.tensor([100]), _FEED, {}, "nonempty float vector"),
-        (torch.tensor([[100.0]], dtype=DTYPE), _FEED, {}, "nonempty float vector"),
-        (torch.tensor([torch.nan], dtype=DTYPE), _FEED, {}, "finite and positive"),
-        (_TEMPERATURES, torch.tensor([1, 1]), {}, "floating dtype"),
-        (_TEMPERATURES, torch.tensor([1.0, 0.0], dtype=DTYPE), {}, "two finite positive"),
-        (_TEMPERATURES, _FEED, {"volatile_component_index": 2}, "must be 0 or 1"),
-        (_TEMPERATURES, _FEED, {"lean_scan_points": 1}, "at least two"),
-        (_TEMPERATURES, _FEED, {"max_iterations": 0}, "max_iterations"),
-        (_TEMPERATURES, _FEED, {"minimum_phase_separation": 0.0}, "minimum_phase_separation"),
-        (
-            _TEMPERATURES,
-            _FEED,
-            {"reporting_pressure_limit": torch.tensor([70.0e6], dtype=DTYPE)},
-            "pressure limits",
-        ),
-        (_TEMPERATURES, _FEED, {"maximum_pressure": 60.0e6}, "minimum < reporting <= maximum"),
-        (
-            _TEMPERATURES,
-            torch.tensor([0.999995, 0.000005], dtype=DTYPE),
-            {},
-            "minimum volatile liquid fraction",
-        ),
-    ],
-)
 def test_trace_binary_helmholtz_fixed_composition_boundary_validates_high_level_inputs(
-    methane_hydrogen,
-    temperatures,
-    composition,
-    options,
-    message,
+    methane_hydrogen, subtests
 ):
-    settings = {
+    temperatures = torch.tensor([100.0], dtype=DTYPE)
+    valid = {
+        "temperatures": temperatures,
+        "overall_composition": temperatures.new_tensor([0.5, 0.5]),
         "reporting_pressure_limit": 70.0e6,
         "maximum_pressure": 75.0e6,
     }
-    settings.update(options)
-    with pytest.raises(ValueError, match=message):
-        trace_binary_helmholtz_fixed_composition_boundary(
-            methane_hydrogen,
-            temperatures,
-            composition,
-            **settings,
-        )
+    for invalid, message in (
+        ({"temperatures": temperatures.long()}, "nonempty float vector"),
+        ({"temperatures": temperatures[None]}, "nonempty float vector"),
+        ({"temperatures": temperatures.new_tensor([torch.nan])}, "finite and positive"),
+        ({"overall_composition": torch.tensor([1, 1])}, "floating dtype"),
+        ({"overall_composition": temperatures.new_tensor([1.0, 0.0])}, "two finite positive"),
+        ({"volatile_component_index": 2}, "must be 0 or 1"),
+        ({"lean_scan_points": 1}, "at least two"),
+        ({"max_iterations": 0}, "max_iterations"),
+        ({"minimum_phase_separation": 0.0}, "minimum_phase_separation"),
+        ({"reporting_pressure_limit": temperatures.new_tensor([70.0e6])}, "pressure limits"),
+        ({"maximum_pressure": 60.0e6}, "minimum < reporting <= maximum"),
+        (
+            {"overall_composition": temperatures.new_tensor([0.999995, 0.000005])},
+            "minimum volatile liquid fraction",
+        ),
+    ):
+        with subtests.test(**invalid), pytest.raises(ValueError, match=message):
+            trace_binary_helmholtz_fixed_composition_boundary(methane_hydrogen, **(valid | invalid))

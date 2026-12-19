@@ -74,11 +74,9 @@ def _properties(model, point):
     )
 
 
-@pytest.mark.parametrize("case", _CASES)
-def test_helmholtz_state_gradients_and_curvature(case):
-    model, point = _state(case)
+def _check_state_gradients_and_curvature(model, tensor_model, point):
     values = partial(_values, model)
-    reference = partial(_values, _reference(model))
+    reference = partial(_values, tensor_model)
     weights = point.new_tensor([0.73, -0.41, 0.37])
     direction = torch.linspace(-0.4, 0.7, point.numel(), dtype=point.dtype)
     jacobian = torch.func.jacrev(reference)(point)
@@ -105,9 +103,7 @@ def test_helmholtz_state_gradients_and_curvature(case):
     torch.testing.assert_close(curvature, hessian, rtol=5e-12, atol=2e-12)
 
 
-@pytest.mark.parametrize("case", _CASES)
-def test_pressure_derivatives_follow_extensive_and_molar_energies(case):
-    model, point = _state(case)
+def _check_pressure_from_molar_and_extensive_energies(model, point):
     t, volume, n = (
         value.requires_grad_() for value in (300 * point[0], 1e-4 * point[3], point[4:])
     )
@@ -159,9 +155,14 @@ def test_full_component_tables_and_batch_fallback(factory):
             torch.testing.assert_close(batch, expected, rtol=2e-12, atol=1e-13)
 
 
+@pytest.fixture
+def gerg_state():
+    return _state(_CASES[1])
+
+
 @pytest.mark.parametrize("update", ["replace", "in_place", "delete_pair"])
-def test_updated_helmholtz_tables_are_visible_after_first_call(update):
-    model, point = _state(_CASES[1])
+def test_updated_helmholtz_tables_are_visible_after_first_call(gerg_state, update):
+    model, point = gerg_state
     reference = _reference(model)
     original = deepcopy(model.state_dict())
     with torch.no_grad():
@@ -245,8 +246,13 @@ def _pressure_ad(model, t, rho, amounts):
     return p, *torch.autograd.grad(p, (t, rho), create_graph=True)
 
 
-def test_pressure_and_derivatives_broadcast(num_regression):
-    model, _ = _state(_CASES[3])
+@pytest.fixture
+def eoscg_state():
+    return _state(_CASES[3])
+
+
+def test_pressure_and_derivatives_broadcast(eoscg_state, num_regression):
+    model, _ = eoscg_state
     reference = _reference(model)
     t = torch.tensor([[480.0], [510.0]], dtype=torch.float64)
     rho = t.new_tensor([750.0, 1700.0, 3700.0])
@@ -324,10 +330,18 @@ def _check_fugacities_and_residual_slopes(model, reference, t, rho, n, plain, tr
 
 @pytest.mark.parametrize("case", _CASES)
 @pytest.mark.parametrize("trainable", [False, True])
-def test_pressure_fugacities_and_slopes_match_scalar_autodiff(case, trainable):
+def test_pressure_fugacities_and_slopes_match_scalar_autodiff(case, trainable, subtests):
     """Check the pressure and fugacity responses at the same independent T, rho, n."""
     model, point = _state(case, trainable=trainable)
     reference = _reference(model)
+    if not trainable:
+        # These transformations probe fixed-coefficient scalar kernels.
+        # Only the model and the coordinates are shared, never an active graph.
+        with subtests.test(check="state gradients and curvature"):
+            _check_state_gradients_and_curvature(model, reference, point)
+        with subtests.test(check="pressure from both energy representations"):
+            _check_pressure_from_molar_and_extensive_energies(model, point)
+
     t, rho, n = 300 * point[0], 1e4 * point[1], point[4:]
     pressure = model.pressure_and_derivatives(t, rho, n)
     fields = _density_fields(model, t, rho, n)
@@ -338,8 +352,8 @@ def test_pressure_fugacities_and_slopes_match_scalar_autodiff(case, trainable):
     _check_fugacities_and_residual_slopes(model, reference, t, rho, n, fields, trainable)
 
 
-def test_density_fields_shared_feed_broadcast(num_regression):
-    model, _ = _state(_CASES[3])
+def test_density_fields_shared_feed_broadcast(eoscg_state, num_regression):
+    model, _ = eoscg_state
     reference = _reference(model)
     t = torch.tensor([[480.0], [510.0]], dtype=torch.float64)
     rho = t.new_tensor([750.0, 1700.0, 3700.0])
@@ -369,8 +383,8 @@ def test_density_fields_shared_feed_broadcast(num_regression):
 
 @pytest.mark.skipif(_helmholtz_cpu.Kernel is None, reason="Optional native adapter is absent")
 @pytest.mark.parametrize("replace", [False, True])
-def test_native_graph_replay_rejects_changed_coefficients(replace):
-    model, point = _state(_CASES[1])
+def test_native_graph_replay_rejects_changed_coefficients(gerg_state, replace):
+    model, point = gerg_state
     t = (300 * point[0]).requires_grad_()
     rho, n = 1e4 * point[1], point[4:]
     energy = model.alpha_residual(t, rho, n)
@@ -386,9 +400,9 @@ def test_native_graph_replay_rejects_changed_coefficients(replace):
         torch.autograd.grad(energy, t, create_graph=True)
 
 
-def test_scalar_adapter_chain_rule_without_a_compiler(monkeypatch):
+def test_scalar_adapter_chain_rule_without_a_compiler(gerg_state, monkeypatch):
     """Replay tensor partials through the adapter, even on pure Python installs."""
-    model, point = _state(_CASES[1])
+    model, point = gerg_state
     reference = _reference(model)
     t, rho, n = 300 * point[0], 1e4 * point[1], point[4:]
     inputs = tuple(y.requires_grad_() for y in (t, rho, n))
@@ -421,9 +435,9 @@ def test_scalar_adapter_chain_rule_without_a_compiler(monkeypatch):
         torch.autograd.grad(actual, t, create_graph=True)
 
 
-def test_scalar_adapter_state_and_scan_layout(monkeypatch):
+def test_scalar_adapter_state_and_scan_layout(eoscg_state, monkeypatch):
     """Check the density, volume, derivative order and tensor conversion at the ABI."""
-    model, point = _state(_CASES[3])
+    model, point = eoscg_state
     reference = _reference(model)
     t, rho, n = 300 * point[0], 1e4 * point[1], point[4:]
     x = n / n.sum()
@@ -474,7 +488,7 @@ def test_scalar_adapter_state_and_scan_layout(monkeypatch):
     assert _helmholtz_cpu.evaluate(model, "alpha", t, rho, x) is None
 
 
-def test_optional_adapter_missing(monkeypatch):
+def test_optional_adapter_missing(gerg_state, monkeypatch):
     """An absent binary must be harmless even when other extensions are installed."""
     import runpy
     import sys
@@ -483,7 +497,7 @@ def test_optional_adapter_missing(monkeypatch):
     monkeypatch.setitem(sys.modules, "_torch_flash_helmholtz_v1", None)
     monkeypatch.setitem(sys.modules, "_torch_flash_portable_v1._torch_flash_helmholtz_v1", None)
     portable = runpy.run_path(_helmholtz_cpu.__file__)
-    model, point = _state(_CASES[1])
+    model, point = gerg_state
     assert portable["scalar"](model, "alpha", 300 * point[0], 1e4 * point[1], point[4:]) is None
 
 

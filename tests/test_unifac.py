@@ -270,59 +270,45 @@ def test_unifac_group_assignment_and_record_validation():
         unifac_model(_simple_parameter_set(), group_assignments=())
 
 
-def _base_unifac_tensors():
-    return (
-        torch.tensor([[1.0, 1.0], [2.0, 0.0]], dtype=DTYPE),
-        torch.tensor([1.0, 1.2], dtype=DTYPE),
-        torch.tensor([0.8, 1.1], dtype=DTYPE),
-        torch.tensor([0, 1], dtype=torch.long),
-        torch.tensor([[0.0, 100.0], [-50.0, 0.0]], dtype=DTYPE),
+@pytest.fixture
+def unifac_tensors():
+    return dict(
+        group_counts=torch.tensor([[1.0, 1.0], [2.0, 0.0]], dtype=DTYPE),
+        relative_volume=torch.tensor([1.0, 1.2], dtype=DTYPE),
+        relative_surface_area=torch.tensor([0.8, 1.1], dtype=DTYPE),
+        subgroup_main_indices=torch.tensor([0, 1], dtype=torch.long),
+        interaction=torch.tensor([[0.0, 100.0], [-50.0, 0.0]], dtype=DTYPE),
     )
 
 
-@pytest.mark.parametrize(
-    ("mutator", "match"),
-    [
-        (lambda values: values.__setitem__(0, torch.ones(2)), "component-by-group"),
-        (lambda values: values.__setitem__(1, torch.ones(3)), "one R and Q"),
-        (lambda values: values.__setitem__(3, torch.zeros(3, dtype=torch.long)), "main-group"),
-        (lambda values: values.__setitem__(3, torch.zeros(2)), "torch.long"),
-        (lambda values: values.__setitem__(4, torch.ones(2)), "square directed"),
-        (
-            lambda values: values.__setitem__(
-                4,
-                torch.empty((0, 0), dtype=DTYPE),
-            ),
-            "at least one selected main group",
-        ),
-        (lambda values: values.__setitem__(0, torch.tensor([[math.nan, 1.0]])), "finite"),
-        (lambda values: values.__setitem__(0, -torch.ones((2, 2))), "nonnegative"),
-        (lambda values: values.__setitem__(1, torch.tensor([0.0, 1.0])), "R values"),
-        (lambda values: values.__setitem__(3, torch.tensor([0, 2])), "outside"),
-        (
-            lambda values: values.__setitem__(
-                4, torch.tensor([[1.0, 100.0], [-50.0, 0.0]], dtype=DTYPE)
-            ),
-            "same-main-group",
-        ),
-    ],
-)
-def test_unifac_low_level_validation(mutator, match):
-    values = list(_base_unifac_tensors())
-    mutator(values)
-    with pytest.raises(ValueError, match=match):
-        UNIFAC(*values)
+def test_unifac_low_level_validation(subtests, unifac_tensors):
+    valid = unifac_tensors
+    invalid_fields = (
+        ("group_counts", torch.ones(2), "component-by-group"),
+        ("relative_volume", torch.ones(3), "one R and Q"),
+        ("subgroup_main_indices", torch.zeros(3, dtype=torch.long), "main-group"),
+        ("subgroup_main_indices", torch.zeros(2), "torch.long"),
+        ("interaction", torch.ones(2), "square directed"),
+        ("interaction", torch.empty((0, 0), dtype=DTYPE), "at least one selected main group"),
+        ("group_counts", torch.tensor([[math.nan, 1.0]]), "finite"),
+        ("group_counts", -torch.ones((2, 2)), "nonnegative"),
+        ("relative_volume", torch.tensor([0.0, 1.0]), "R values"),
+        ("subgroup_main_indices", torch.tensor([0, 2]), "outside"),
+        ("interaction", torch.tensor([[1.0, 100.0], [-50.0, 0.0]], dtype=DTYPE), "same-main-group"),
+    )
+    for field, value, message in invalid_fields:
+        with subtests.test(field=field, msg=message), pytest.raises(ValueError, match=message):
+            UNIFAC(**(valid | {field: value}))
 
 
-def test_unifac_low_level_state_validation():
-    values = _base_unifac_tensors()
+def test_unifac_low_level_state_validation(unifac_tensors):
+    values = unifac_tensors
     with pytest.raises(ValueError, match="coordination"):
-        UNIFAC(*values, coordination_number=0.0)
-    zero_q = list(values)
-    zero_q[2] = torch.zeros(2, dtype=DTYPE)
+        UNIFAC(**values, coordination_number=0.0)
+    zero_q = {**values, "relative_surface_area": torch.zeros(2, dtype=DTYPE)}
     with pytest.raises(ValueError, match="positive molecular"):
-        UNIFAC(*zero_q)
-    model = UNIFAC(*values)
+        UNIFAC(**zero_q)
+    model = UNIFAC(**values)
     with pytest.raises(ValueError, match="temperature must be positive"):
         model.interaction_factors(torch.tensor(0.0, dtype=DTYPE))
     with pytest.raises(ValueError, match="temperature must be positive"):

@@ -114,30 +114,25 @@ def test_poling_standard_state_and_ideal_gas_thermal_identities(ideal_model_with
         poling_ideal_gas(["methanol"])
 
 
-@pytest.mark.parametrize(
-    ("temperature_c", "pressure_bar", "reference_c_per_bar"),
-    [
+def test_co2_joule_thomson_against_pedersen_table_8_1(subtests):
+    model = peng_robinson_1978(component_set(("co2",)))
+    standard = poling_ideal_gas(["co2"])
+    composition = torch.ones(1, dtype=DTYPE)
+    for temperature_c, pressure_bar, reference_c_per_bar in (
         (49.85, 74.0, 0.8587),
         (49.85, 101.3, 0.5273),
         (99.85, 141.9, 0.4097),
         (149.85, 202.7, 0.2522),
-    ],
-)
-def test_co2_joule_thomson_against_pedersen_table_8_1(
-    temperature_c,
-    pressure_bar,
-    reference_c_per_bar,
-):
-    components = component_set(("co2",))
-    model = peng_robinson_1978(components)
-    state = ChemicalState(
-        torch.tensor(temperature_c + 273.15, dtype=torch.float64),
-        torch.tensor(pressure_bar * 1.0e5, dtype=torch.float64),
-        torch.tensor([1.0], dtype=torch.float64),
-    )
-    result = thermal_properties(model, state, poling_ideal_gas(["co2"]))
-    predicted_c_per_bar = 1.0e5 * float(result.joule_thomson_coefficient)
-    assert predicted_c_per_bar == pytest.approx(reference_c_per_bar, rel=1.2e-2)
+    ):
+        with subtests.test(temperature_c=temperature_c, pressure_bar=pressure_bar):
+            state = ChemicalState(
+                composition.new_tensor(temperature_c + 273.15),
+                composition.new_tensor(pressure_bar * 1.0e5),
+                composition,
+            )
+            result = thermal_properties(model, state, standard)
+            predicted = 1.0e5 * float(result.joule_thomson_coefficient)
+            assert predicted == pytest.approx(reference_c_per_bar, rel=1.2e-2)
 
 
 def test_propane_vapor_response_functions_remain_finite_in_three_root_region():
@@ -195,10 +190,17 @@ def test_volume_translation_enthalpy_correction():
     torch.testing.assert_close(translated.molar_entropy, base.molar_entropy)
 
 
-def test_molar_enthalpy_of_mixing_matches_epr78_figure2_scale_and_autodiff(ideal_model_with_mass):
-    model = enhanced_predictive_peng_robinson_1978(
+@pytest.fixture(scope="module")
+def nitrogen_methane_epr78():
+    return enhanced_predictive_peng_robinson_1978(
         component_set(("nitrogen", "methane"), dtype=torch.float64)
     )
+
+
+def test_molar_enthalpy_of_mixing_matches_epr78_figure2_scale_and_autodiff(
+    ideal_model_with_mass, nitrogen_methane_epr78
+):
+    model = nitrogen_methane_epr78
     temperature = torch.tensor(91.5, dtype=torch.float64, requires_grad=True)
     pressure = torch.tensor(8.22e5, dtype=torch.float64)
     composition = torch.tensor([0.5, 0.5], dtype=torch.float64)
@@ -234,10 +236,8 @@ def test_molar_enthalpy_of_mixing_matches_epr78_figure2_scale_and_autodiff(ideal
     torch.testing.assert_close(ideal, torch.tensor(0.0, dtype=torch.float64))
 
 
-def test_molar_enthalpy_of_mixing_batches_compositions_with_scalar_parity():
-    model = enhanced_predictive_peng_robinson_1978(
-        component_set(("nitrogen", "methane"), dtype=torch.float64)
-    )
+def test_molar_enthalpy_of_mixing_batches_compositions_with_scalar_parity(nitrogen_methane_epr78):
+    model = nitrogen_methane_epr78
     temperature = torch.tensor(195.15, dtype=torch.float64)
     pressure = torch.tensor(50.66e5, dtype=torch.float64)
     fractions = torch.linspace(0.05, 0.95, 7, dtype=torch.float64)
@@ -265,64 +265,23 @@ def test_molar_enthalpy_of_mixing_batches_compositions_with_scalar_parity():
     torch.testing.assert_close(batched, scalar, rtol=2.0e-13, atol=2.0e-11)
 
 
-@pytest.mark.parametrize(
-    ("temperature", "pressure", "composition", "phase", "match"),
-    [
-        (
-            torch.tensor(-1.0),
-            torch.tensor(1.0e5),
-            torch.tensor([0.5, 0.5]),
-            "stable",
-            "temperature",
-        ),
-        (
-            torch.tensor(300.0),
-            torch.tensor([1.0e5]),
-            torch.tensor([0.5, 0.5]),
-            "stable",
-            "pressure",
-        ),
-        (
-            torch.tensor(300.0),
-            torch.tensor(1.0e5),
-            torch.tensor([1, 1]),
-            "stable",
-            "floating tensor",
-        ),
-        (
-            torch.tensor(300.0),
-            torch.tensor(1.0e5),
-            torch.tensor([0.5, -0.5]),
-            "stable",
-            "nonnegative",
-        ),
-        (
-            torch.tensor(300.0),
-            torch.tensor(1.0e5),
-            torch.tensor([1.0]),
-            "stable",
-            "at least two",
-        ),
-        (
-            torch.tensor(300.0),
-            torch.tensor(1.0e5),
-            torch.tensor([0.5, 0.5]),
-            "solid",
-            "phase",
-        ),
-    ],
-)
-def test_molar_enthalpy_of_mixing_validation(
-    temperature, pressure, composition, phase, match, ideal_model_with_mass
-):
-    with pytest.raises(ValueError, match=match):
-        molar_enthalpy_of_mixing(
-            ideal_model_with_mass,
-            temperature,
-            pressure,
-            composition,
-            phase,
-        )
+def test_molar_enthalpy_of_mixing_validation(ideal_model_with_mass, subtests):
+    state = dict(
+        temperature=torch.tensor(300.0),
+        pressure=torch.tensor(1.0e5),
+        composition=torch.tensor([0.5, 0.5]),
+        phase="stable",
+    )
+    for field, value, match in (
+        ("temperature", torch.tensor(-1.0), "temperature"),
+        ("pressure", torch.tensor([1.0e5]), "pressure"),
+        ("composition", torch.tensor([1, 1]), "floating tensor"),
+        ("composition", torch.tensor([0.5, -0.5]), "nonnegative"),
+        ("composition", torch.tensor([1.0]), "at least two"),
+        ("phase", "solid", "phase"),
+    ):
+        with subtests.test(field=field, condition=match), pytest.raises(ValueError, match=match):
+            molar_enthalpy_of_mixing(ideal_model_with_mass, **(state | {field: value}))
 
 
 def test_thermal_property_validation(ideal_model_with_mass):
@@ -385,11 +344,11 @@ def _check_native_density_solve(model, state, phase, solve):
     )
 
 
-def test_shared_caloric_root_and_response_bank(monkeypatch, num_regression):
+def test_shared_caloric_root_and_response_bank(monkeypatch, num_regression, binary_components):
     # A constant ideal-gas heat capacity isolates the EOS contribution to Cp.
     x = torch.tensor([0.4, 0.6], dtype=torch.float64)
     standard = IdealGasPolynomial(x.new_tensor([[35.0], [45.0]]), x.new_zeros(2), x.new_zeros(2))
-    cubic = soave_redlich_kwong(component_set(("methane", "n_butane")))
+    cubic = soave_redlich_kwong(binary_components)
     bank = []
     for model, t, p, phase in (
         (cubic, 270.0, 1.5e6, "liquid"),
@@ -470,8 +429,8 @@ def test_thermal_response_derivatives_with_fitted_interactions():
     torch.testing.assert_close(gradient, pair * jacobian[:, 3].sum() / 2, rtol=1e-11, atol=1e-11)
 
 
-def test_mixing_enthalpy_batches_pure_and_mixed_compositions(monkeypatch):
-    model = peng_robinson_1978(component_set(("methane", "n_butane")), trainable=True)
+def test_mixing_enthalpy_batches_pure_and_mixed_compositions(monkeypatch, binary_components):
+    model = peng_robinson_1978(binary_components, trainable=True)
     fractions = torch.tensor([[1.0, 0.5, 0.0], [0.1, 0.4, 0.7]], dtype=torch.float64)
     x = torch.stack((fractions, 1 - fractions), dim=-1).transpose(0, 1)
     t, p = x.new_tensor(360.0, requires_grad=True), x.new_tensor(1.5e6)
@@ -496,9 +455,9 @@ def test_mixing_enthalpy_batches_pure_and_mixed_compositions(monkeypatch):
     )
 
 
-def test_mixed_precision_preserves_temperature_tangent_dtype():
+def test_mixed_precision_preserves_temperature_tangent_dtype(binary_model):
     names = ("methane", "n_butane")
-    model = peng_robinson_1978(component_set(names))
+    model = binary_model
     x = torch.tensor([0.4, 0.6], dtype=torch.float64)
     t, p = torch.tensor(270.0, dtype=torch.float32), torch.tensor(1.5e6, dtype=torch.float32)
     thermal = thermal_properties(model, ChemicalState(t, p, x), poling_ideal_gas(names), "liquid")

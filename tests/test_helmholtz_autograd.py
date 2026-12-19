@@ -43,11 +43,20 @@ def _setup(case, method, *, absent=False):
 
 @pytest.mark.parametrize("case", _CASES)
 @pytest.mark.parametrize("method", _METHODS)
-@pytest.mark.parametrize("active", [(2, 0), (1,), (0, 1, 2)])
-def test_reused_graph_respects_hooks_and_requested_inputs(case, method, active):
-    evaluate, reference, inputs = _setup(case, method, absent=True)
-    variables = tuple(inputs[i].requires_grad_() for i in active)
-    expected = torch.autograd.grad(reference(*inputs), variables)
+def test_reused_graph_respects_hooks_and_requested_inputs(case, method, subtests):
+    evaluate, reference, state = _setup(case, method, absent=True)
+    # One full tensor derivative gives all partials at this state, irrespective
+    # of which subset the scalar kernel records or in what order we request it.
+    full = tuple(x.clone().requires_grad_() for x in state)
+    gradient = torch.autograd.grad(reference(*full), full)
+    for active in ((2, 0), (1,), (0, 1, 2)):
+        with subtests.test(active=active):
+            inputs = tuple(x.clone() for x in state)
+            variables = tuple(inputs[i].requires_grad_() for i in active)
+            _check_hooked_gradient(evaluate, inputs, variables, tuple(gradient[i] for i in active))
+
+
+def _check_hooked_gradient(evaluate, inputs, variables, expected):
     value = evaluate(*inputs)
     # A hook on the scalar output changes the cotangent seen by the kernel.
     handle = value.register_hook(lambda seed: -0.375 * seed)
@@ -63,10 +72,7 @@ def test_reused_graph_respects_hooks_and_requested_inputs(case, method, active):
     assert all(v.grad is None for v in variables)
 
 
-@pytest.mark.parametrize("method", _METHODS)
-def test_batched_cotangents_of_one_scalar_output(method):
-    evaluate, reference, inputs = _setup(_CASES[0], method)
-    inputs = tuple(x.requires_grad_() for x in inputs)
+def _check_batched_seeds(evaluate, reference, inputs):
     gradients = torch.autograd.grad(reference(*inputs), inputs)
     seeds = inputs[0].new_tensor([1.0, -1.0, 0.0, 0.34])
     actual = torch.autograd.grad(evaluate(*inputs), inputs, seeds, is_grads_batched=True)
@@ -81,8 +87,16 @@ def _along(gradients, direction):
 
 @pytest.mark.parametrize("case", _CASES)
 @pytest.mark.parametrize("method", _METHODS)
-def test_retained_reverse_graph_through_third_order(case, method):
+def test_scalar_helmholtz_derivatives(case, method, subtests):
     evaluate, reference, inputs = _setup(case, method)
+    with subtests.test(check="finite differences"):
+        _check_finite_differences(evaluate, inputs, method)
+    with subtests.test(check="dependent coordinates"):
+        _check_dependent_arguments(evaluate, reference, inputs)
+    _check_retained_graph(evaluate, reference, inputs, subtests)
+
+
+def _check_retained_graph(evaluate, reference, inputs, subtests):
     t, coordinate, n = inputs
     direction = (t.new_tensor(-17.0), 0.13 * coordinate, n.new_tensor([0.3, -0.15, 0.07]))
 
@@ -91,15 +105,23 @@ def test_retained_reverse_graph_through_third_order(case, method):
 
     # Forward-mode differentiation of the tensor reference along an
     # affine path gives independent first, second and third derivatives.
-    origin = t.new_zeros(())
-    derivative = torch.func.jacfwd(path)
-    curvature = torch.func.jacfwd(derivative)
-    third = torch.func.jacfwd(curvature)
-    target = torch.stack((derivative(origin), curvature(origin), third(origin)))
+    # Return the lower derivatives from the same third-order calculation.
+    def slope(step):
+        first = torch.func.jacfwd(path)(step)
+        return first, first
+
+    def curvature(step):
+        second, first = torch.func.jacfwd(slope, has_aux=True)(step)
+        return second, (first, second)
+
+    third, (first, second) = torch.func.jacfwd(curvature, has_aux=True)(t.new_zeros(()))
+    target = torch.stack((first, second, third))
     _, tangent = torch.func.jvp(evaluate, inputs, direction)
     torch.testing.assert_close(tangent, target[0], rtol=2e-12, atol=1e-14)
 
     inputs = tuple(x.requires_grad_() for x in inputs)
+    with subtests.test(check="batched cotangents"):
+        _check_batched_seeds(evaluate, reference, inputs)
     value = evaluate(*inputs)
     seed = t.new_tensor(-0.73, requires_grad=True)
     fast = torch.autograd.grad(value, inputs, seed, retain_graph=True)
@@ -130,10 +152,9 @@ def test_helmholtz_autograd_regression(num_regression):
     )
 
 
-@pytest.mark.parametrize("method", _METHODS)
-def test_higher_derivatives_with_dependent_arguments(method):
+def _check_dependent_arguments(evaluate, reference, inputs):
     """The local partial must not differentiate a second time through its siblings."""
-    evaluate, reference, (t, y, x) = _setup(_CASES[1], method)
+    t, y, x = inputs
 
     def derivatives(function):
         temperature = t.clone().requires_grad_()
@@ -162,11 +183,9 @@ def test_batched_seeds_keep_a_second_derivative():
     torch.testing.assert_close(second, target * seeds.square().sum(), rtol=2e-12, atol=1e-16)
 
 
-@pytest.mark.parametrize("case", _CASES)
-@pytest.mark.parametrize("method", _METHODS)
-def test_scalar_gradcheck_and_gradgradcheck(case, method):
+def _check_finite_differences(evaluate, state, method):
     """Check finite differences and propagation of undefined incoming gradients."""
-    evaluate, _, (t, y, x) = _setup(case, method)
+    t, y, x = state
     # Perturb dimensionless inputs so that a common step resolves both
     # molar volumes and temperatures. Scale pressure to units of 10 MPa.
     scale = 1e7 if method == "pressure" else 1.0
@@ -194,15 +213,16 @@ def test_scalar_backward_validates_mutation_and_graph_lifetime():
         torch.autograd.grad(value, t)
 
 
-def _retained_state():
+@pytest.fixture
+def retained_state():
     model = gerg2008(("methane", "ethane"), dtype=torch.float64, device="cpu")
     temperature = torch.tensor(315.0, dtype=torch.float64)
     return model, temperature, temperature.new_tensor(1.0), temperature.new_tensor([800.0, 200.0])
 
 
 @pytest.fixture
-def amount_product():
-    model, temperature, volume, amounts = _retained_state()
+def amount_product(retained_state):
+    model, temperature, volume, amounts = retained_state
 
     def energy(n):
         return model.residual_helmholtz_rt(temperature, volume, n)
@@ -243,8 +263,8 @@ def test_sparse_cotangent_of_retained_product(amount_product):
 
 
 @pytest.mark.parametrize("order", [1, 2])
-def test_fixed_composition_dual_scalar_seed(order):
-    model, temperature, volume, amounts = _retained_state()
+def test_fixed_composition_dual_scalar_seed(retained_state, order):
+    model, temperature, volume, amounts = retained_state
 
     def energy(t):
         return model.residual_helmholtz_rt(t, volume, amounts)
@@ -265,8 +285,8 @@ def test_fixed_composition_dual_scalar_seed(order):
         torch.testing.assert_close(torch.stack(result), weights * expected, rtol=2e-12, atol=1e-16)
 
 
-def test_freezing_amounts_preserves_temperature_curvature():
-    model, temperature, volume, amounts = _retained_state()
+def test_freezing_amounts_preserves_temperature_curvature(retained_state):
+    model, temperature, volume, amounts = retained_state
 
     def energy(t):
         return model.residual_helmholtz_rt(t, volume, amounts)
@@ -314,11 +334,7 @@ def _energy_density(model, temperature, concentrations):
     ],
     ids=("gerg1", "eoscg1", "gerg3", "eoscg3", "gerg7", "eoscg5", "gerg21", "eoscg16"),
 )
-@pytest.mark.parametrize(
-    "method",
-    (*_METHODS, "residual_helmholtz_density"),
-)
-def test_amount_graph_radial_tangential_and_mixed_products(factory, names, method):
+def test_amount_graph_radial_tangential_and_mixed_products(factory, names, subtests):
     eos = factory(names, dtype=torch.float64, device="cpu")
     t = eos.gas_constant.new_tensor(450.0)
     density, volume = t.new_tensor(100.0), t.new_tensor(0.0125)
@@ -329,17 +345,25 @@ def test_amount_graph_radial_tangential_and_mixed_products(factory, names, metho
     # perturb both. For one species the tangent space contains only zero.
     tangent = (weights - weights.mean()) / count
     directions = torch.stack((fractions, tangent, 2 * fractions + tangent))
-    point = fractions.clone()
-    if method == "residual_helmholtz_density":
-        point *= density
-    elif method == "residual_helmholtz_rt":
-        point *= density * volume
+    # All five responses describe one physical state. The active variable
+    # is the composition, the amounts in the vessel, or the concentrations.
+    concentrations = density * fractions
+    amounts = density * volume * fractions
+    for method, coordinate, values in (
+        ("alpha_residual", density, fractions),
+        ("alpha_residual_delta", density, fractions),
+        ("pressure", density.reciprocal(), fractions),
+        ("residual_helmholtz_rt", volume, amounts),
+        ("residual_helmholtz_density", None, concentrations),
+    ):
+        with subtests.test(method=method):
+            _check_amount_graph(eos, method, t, coordinate, values.clone(), directions)
 
-    def scalar(q):
-        if method == "residual_helmholtz_density":
-            return eos.residual_helmholtz_density(t, q)
-        coordinate = {"pressure": density.reciprocal(), "residual_helmholtz_rt": volume}
-        return getattr(eos, method)(t, coordinate.get(method, density), q)
+
+def _check_amount_graph(eos, method, t, coordinate, point, directions):
+    count = point.numel()
+    function = getattr(eos, method)
+    scalar = partial(function, t) if coordinate is None else partial(function, t, coordinate)
 
     # A forward derivative of the pure tensor gradient tests both the
     # single direction and the batch of cotangents on the same scalar graph.
@@ -466,18 +490,31 @@ def test_binary_density_gradgradcheck_with_active_seed(binary_gerg):
 
 
 @pytest.mark.parametrize("other", ["water", "hydrogen"])
-@pytest.mark.parametrize("co2", [0.0, 0.98, 1.0 - 1e-12, 1.0])
-def test_binary_density_and_amount_curvature_at_fixed_volume(other, co2):
+def test_binary_density_and_amount_curvature_at_fixed_volume(other, subtests):
     eos = eoscg2021(("carbon_dioxide", other), dtype=torch.float64, device="cpu")
     t = eos.gas_constant.new_tensor(450.0)
     volume = t.new_tensor(0.0125)
-    fractions = t.new_tensor([co2, 1 - co2])
+    co2 = t.new_tensor([0.0, 0.98, 1.0 - 1e-12, 1.0])
+    fractions = torch.stack((co2, 1 - co2), dim=1)
     concentrations = 100.0 * fractions
+
+    # The tensor equations act independently on each row. A shared
+    # two-component displacement recovers all four Hessian blocks at once.
+    def total_energy(c):
+        return _energy_density(eos, t, c).sum()
+
+    gradient = torch.func.grad(total_energy)
+    matrices = torch.func.jacfwd(lambda step: gradient(concentrations + step))(t.new_zeros(2))
+    for x, c, matrix in zip(fractions, concentrations, matrices, strict=True):
+        with subtests.test(co2=float(x[0])):
+            _check_fixed_volume_curvature(eos, t, volume, x, c.clone(), matrix)
+
+
+def _check_fixed_volume_curvature(eos, t, volume, fractions, concentrations, matrix):
     amounts = concentrations * volume
     # Vary total density at fixed composition, then composition at fixed
     # density. The residual term alone has finite pure-component limits.
     directions = torch.stack((fractions, fractions.new_tensor([1.0, -1.0])))
-    matrix = torch.func.hessian(lambda c: _energy_density(eos, t, c))(concentrations)
     expected = directions @ matrix.T
 
     def products(value, variable):

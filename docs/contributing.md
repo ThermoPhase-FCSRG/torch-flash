@@ -59,12 +59,28 @@ Keep both when they test distinct numerical risks.
   from the implementation under test.
 - Parameterize distinct inputs that exercise the same behavior. Use readable
   case IDs so a failure identifies the model or state. Keep separate tests for
-  different failure modes or incompatible setup. Share read-only data through
-  fixtures and give each test its own mutable model or autograd graph.
+  different failure modes or incompatible setup.
 - Before removing a case, compare inputs, assertions, tolerances, references
   and markers. Retain difficult states, derivative orders and failure
   diagnostics. Move existing snapshots with their tests and verify that their
   contents are unchanged.
+
+### Sharing test setup
+
+Use `@pytest.fixture` for setup that several tests repeat. Define it beside
+the tests that use it. Move it to `tests/conftest.py` when multiple modules
+need the same setup. The default function scope gives each test a fresh
+model, trainable tensors and autograd graph. Reserve module or session scope
+for data and solutions that all consumers treat as read-only. Each xdist
+worker creates its own fixtures.
+
+When several checks use the same setup or solution, the `subtests` fixture
+in pytest 9 can identify each failing check and continue with the others.
+For example, `with subtests.test(method=method):` identifies which derivative
+method failed. Keep cases that need independent selection, markers or
+isolation as separate tests or parameters. When comparing suites, report
+subtests separately from collected items and check how many model builds or
+solves the change actually saves.
 
 ### Running and comparing suites
 

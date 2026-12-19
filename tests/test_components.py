@@ -56,8 +56,10 @@ def test_component_errors():
         component_set(())
 
 
-def _component_document(**updates):
-    document = {
+@pytest.fixture
+def component_document():
+    """Fresh YAML payload for field overrides and destructive record tests."""
+    return {
         "format": "torch-flash-component-database",
         "schema_version": 1,
         "id": "components.test",
@@ -85,8 +87,6 @@ def _component_document(**updates):
             }
         },
     }
-    document.update(updates)
-    return document
 
 
 def _write_yaml(path: Path, document) -> Path:
@@ -94,11 +94,7 @@ def _write_yaml(path: Path, document) -> Path:
     return path
 
 
-def _component_units():
-    return _component_document()["units"]
-
-
-def test_default_and_custom_component_databases(tmp_path):
+def test_default_and_custom_component_databases(tmp_path, component_document):
     database = load_component_database()
     assert database is load_component_database("default")
     assert database.identifier == "components.default"
@@ -114,7 +110,7 @@ def test_default_and_custom_component_databases(tmp_path):
     with pytest.raises(ParameterDatabaseError, match="acentric"):
         component_set(("ammonia",))
 
-    path = _write_yaml(tmp_path / "components.yaml", _component_document())
+    path = _write_yaml(tmp_path / "components.yaml", component_document)
     custom = load_component_database(path)
     assert custom is load_component_database(str(path))
     assert custom.lookup("TF").name == "test_fluid"
@@ -133,57 +129,45 @@ def test_default_and_custom_component_databases(tmp_path):
     assert load_component_database(path) is not custom
 
 
-@pytest.mark.parametrize(
-    ("mutator", "match"),
-    [
-        (lambda doc: doc.update(format="wrong"), "component database"),
-        (lambda doc: doc.update(schema_version=2), "schema_version"),
-        (lambda doc: doc.update(unit_system="field"), "unit_system"),
-        (lambda doc: doc.update(units=[]), "units"),
-        (
-            lambda doc: doc["units"].update(critical_pressure="bar"),
-            "critical_pressure",
-        ),
-        (lambda doc: doc.update(components=[]), "components"),
-        (lambda doc: doc.update(references=["bad"]), "references"),
-        (lambda doc: doc.update(id=3), "id and revision"),
-    ],
-)
-def test_component_database_document_validation(tmp_path, mutator, match):
-    document = _component_document()
-    mutator(document)
-    path = _write_yaml(tmp_path / "invalid-components.yaml", document)
-    with pytest.raises(ParameterDatabaseError, match=match):
-        load_component_database(path)
+def test_component_database_document_validation(tmp_path, subtests, component_document):
+    invalid_fields = (
+        ("format", "wrong", "component database"),
+        ("schema_version", 2, "schema_version"),
+        ("unit_system", "field", "unit_system"),
+        ("units", [], "units"),
+        ("units", {**component_document["units"], "critical_pressure": "bar"}, "critical_pressure"),
+        ("components", [], "components"),
+        ("references", ["bad"], "references"),
+        ("id", 3, "id and revision"),
+    )
+    for field, value, message in invalid_fields:
+        with subtests.test(field=field, msg=message):
+            path = _write_yaml(
+                tmp_path / f"{field}-{message}.yaml", {**component_document, field: value}
+            )
+            with pytest.raises(ParameterDatabaseError, match=message):
+                load_component_database(path)
 
 
-def test_component_database_record_validation(tmp_path):
-    cases = []
-    noncanonical = _component_document()
-    noncanonical["components"] = {"Test Fluid": noncanonical["components"]["test_fluid"]}
-    cases.append((noncanonical, "not canonical"))
-    duplicate = _component_document()
-    duplicate["components"]["second"] = {
-        **duplicate["components"]["test_fluid"],
-        "aliases": ["tf"],
-    }
-    cases.append((duplicate, "duplicate"))
-    bad_alias = _component_document()
-    bad_alias["components"]["test_fluid"]["aliases"] = "tf"
-    cases.append((bad_alias, "aliases"))
-    bad_numeric = _component_document()
-    bad_numeric["components"]["test_fluid"]["critical_pressure"] = "5 MPa"
-    cases.append((bad_numeric, "numeric"))
-    nonpositive = _component_document()
-    nonpositive["components"]["test_fluid"]["molar_mass"] = 0.0
-    cases.append((nonpositive, "positive"))
-    for index, (document, match) in enumerate(cases):
-        path = _write_yaml(tmp_path / f"record-{index}.yaml", document)
-        with pytest.raises(ParameterDatabaseError, match=match):
-            load_component_database(path)
+def test_component_database_record_validation(tmp_path, subtests, component_document):
+    record = component_document["components"]["test_fluid"]
+    invalid_records = (
+        ({"Test Fluid": record}, "not canonical"),
+        ({"test_fluid": record, "second": {**record, "aliases": ["tf"]}}, "duplicate"),
+        ({"test_fluid": {**record, "aliases": "tf"}}, "aliases"),
+        ({"test_fluid": {**record, "critical_pressure": "5 MPa"}}, "numeric"),
+        ({"test_fluid": {**record, "molar_mass": 0.0}}, "positive"),
+    )
+    for records, message in invalid_records:
+        with subtests.test(msg=message):
+            path = _write_yaml(
+                tmp_path / f"{message}.yaml", {**component_document, "components": records}
+            )
+            with pytest.raises(ParameterDatabaseError, match=message):
+                load_component_database(path)
 
 
-def test_explicit_component_database_validation_and_api():
+def test_explicit_component_database_validation_and_api(component_document):
     record = Component(
         "test_fluid",
         400.0,
@@ -198,7 +182,7 @@ def test_explicit_component_database_validation_and_api():
         "components.api",
         "1",
         (record,),
-        _component_units(),
+        component_document["units"],
     )
     assert load_component_database(database) is database
     assert component_set(("tf",), database=database).names == ("test_fluid",)
@@ -238,14 +222,14 @@ def test_explicit_component_database_validation_and_api():
             "identifier": "components.test",
             "revision": "1",
             "components": (record,),
-            "units": _component_units(),
+            "units": component_document["units"],
         }
         values.update(update)
         with pytest.raises(ParameterDatabaseError, match=match):
             ComponentDatabase(**values)
 
 
-def test_component_yaml_low_level_errors(tmp_path):
+def test_component_yaml_low_level_errors(tmp_path, component_document):
     malformed = tmp_path / "malformed-components.yaml"
     malformed.write_text("components: [", encoding="utf-8")
     with pytest.raises(ParameterDatabaseError, match="invalid YAML"):
@@ -254,7 +238,7 @@ def test_component_yaml_low_level_errors(tmp_path):
     sequence.write_text("- component", encoding="utf-8")
     with pytest.raises(ParameterDatabaseError, match="mapping"):
         load_component_database(sequence)
-    invalid_record = _component_document()
+    invalid_record = component_document
     invalid_record["components"]["test_fluid"] = []
     with pytest.raises(ParameterDatabaseError, match="invalid component record"):
         load_component_database(_write_yaml(tmp_path / "invalid-record.yaml", invalid_record))

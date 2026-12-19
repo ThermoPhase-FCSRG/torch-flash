@@ -12,6 +12,7 @@ from torch_flash import (
     ComponentSet,
     binary_bubble_point,
     component_set,
+    load_model_parameters,
     peng_robinson_1978,
     soave_redlich_kwong,
     solve_binary_three_phase_invariant,
@@ -37,6 +38,12 @@ def not_cleared_data() -> Path:
     if not directory.is_dir():
         pytest.skip("not-cleared research data are not present in this checkout")
     return directory
+
+
+@pytest.fixture(scope="session")
+def yan_cpa_parameters():
+    """Share the immutable Yan document. Each mutation starts from a fresh as_dict()."""
+    return load_model_parameters("cpa-yan-2009")
 
 
 @pytest.fixture

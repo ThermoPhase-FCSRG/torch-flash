@@ -33,6 +33,17 @@ def _reference(model, state):
     return model.gas_constant * temperature * reduced / volume
 
 
+def _reference_derivatives(model, point):
+    """Recover energy, gradient and Hessian in one forward-over-reverse sweep."""
+
+    def gradient(q):
+        slopes, energy = torch.func.grad_and_value(lambda x: _reference(model, x))(q)
+        return slopes, (slopes, energy)
+
+    matrix, (slopes, energy) = torch.func.jacfwd(gradient, has_aux=True)(point)
+    return energy, slopes, matrix
+
+
 def _energy(model, state):
     return model.residual_helmholtz_density(state[0], state[1:])
 
@@ -43,8 +54,7 @@ def test_mixed_density_hessian_and_hook_scaling(special, absent):
     model, point = _state(special)
     if absent:
         point[2] = 0
-    expected, value = torch.func.grad_and_value(lambda q: _reference(model, q))(point)
-    matrix = torch.func.hessian(lambda q: _reference(model, q))(point)
+    value, expected, matrix = _reference_derivatives(model, point)
     state = point.clone().requires_grad_()
     energy = _energy(model, state)
     torch.testing.assert_close(energy, value, **_LIMITS)
@@ -70,14 +80,21 @@ def test_mixed_density_hessian_and_hook_scaling(special, absent):
     (slope,) = torch.autograd.grad(model.residual_helmholtz_density(t, c), t, create_graph=True)
     (curvature,) = torch.autograd.grad(slope, t)
     torch.testing.assert_close(curvature, matrix[0, 0], **_LIMITS)
+    if not absent:
+        _check_isothermal_response(model, point, expected[1:], matrix[1:, 1:])
+
+
+@pytest.fixture
+def gerg_state():
+    return _state()
 
 
 @pytest.mark.skipif(
     not getattr(_helmholtz_cpu.Kernel, "supports_density_energy", False),
     reason="Checks the lifetime of the optimized derivative nodes",
 )
-def test_density_gradient_outlives_native_scalar_node_and_checks_coefficients():
-    model, point = _state()
+def test_density_gradient_outlives_native_scalar_node_and_checks_coefficients(gerg_state):
+    model, point = gerg_state
     t, c = point[0], point[1:].requires_grad_()
     expected = torch.func.hessian(lambda q: _reference(model, q))(point)[1:, 1:] @ c
     energy = model.residual_helmholtz_density(t, c)
@@ -113,8 +130,8 @@ def test_density_energy_mixed_third_derivatives_and_seed(trainable):
     torch.testing.assert_close(third(first), third(target), rtol=4e-12, atol=5e-14)
 
 
-def test_density_energy_broadcast_and_transforms():
-    model, point = _state()
+def test_density_energy_broadcast_and_transforms(gerg_state):
+    model, point = gerg_state
     method = model.residual_helmholtz_density
     t = point[0] + point.new_tensor([[0.0], [12.0]])
     c = torch.stack((point[1:], point[1:].flip(0), 1.5 * point[1:]))
@@ -146,8 +163,8 @@ def test_density_energy_broadcast_and_transforms():
 
 
 @pytest.mark.parametrize("derivative", [torch.func.jacrev, torch.func.jacfwd, torch.func.hessian])
-def test_density_energy_vmap_of_state_derivative(derivative):
-    model, point = _state()
+def test_density_energy_vmap_of_state_derivative(gerg_state, derivative):
+    model, point = gerg_state
     states = torch.stack((point, point * point.new_tensor([1.05, 0.81, 1.3, 0.64])))
     # Under the outer map, an inner differentiation transform can wrap the
     # batch axis. Evaluating a scalar truth test on that axis is invalid.
@@ -157,8 +174,8 @@ def test_density_energy_vmap_of_state_derivative(derivative):
     torch.testing.assert_close(actual, expected, **_LIMITS)
 
 
-def test_mapped_direction_jacobian_recovers_density_hessian():
-    model, point = _state()
+def test_mapped_direction_jacobian_recovers_density_hessian(gerg_state):
+    model, point = gerg_state
     t, c = point[0], point[1:]
     states = torch.stack((c, c.roll(1)))
     directions = torch.stack((c.flip(0), -c))
@@ -173,8 +190,8 @@ def test_mapped_direction_jacobian_recovers_density_hessian():
 
 
 @pytest.mark.parametrize("name", ["alpha_residual", "residual_helmholtz_rt"])
-def test_density_energy_respects_overrides(monkeypatch, name):
-    model, point = _state()
+def test_density_energy_respects_overrides(gerg_state, monkeypatch, name):
+    model, point = gerg_state
     expected = torch.func.grad_and_value(lambda q: _reference(model, q))(point)
     original = getattr(model, name)
     monkeypatch.setattr(model, name, lambda *args: 2.0 * original(*args))
@@ -184,9 +201,7 @@ def test_density_energy_respects_overrides(monkeypatch, name):
     torch.testing.assert_close((gradient, energy), tuple(2 * v for v in expected), **_LIMITS)
 
 
-@pytest.mark.parametrize("special", [False, True])
-def test_density_gradient_and_curvature_recover_pressure_and_slope(special):
-    model, point = _state(special)
+def _check_isothermal_response(model, point, gradient, hessian):
     t, c = point[0], point[1:]
     density = c.sum()
     x = c / density
@@ -195,6 +210,8 @@ def test_density_gradient_and_curvature_recover_pressure_and_slope(special):
     energy = model.residual_helmholtz_density(t, c)
     (mu,) = torch.autograd.grad(energy, c, create_graph=True)
     (action,) = torch.autograd.grad(mu, c, x)
+    torch.testing.assert_close(mu, gradient, **_LIMITS)
+    torch.testing.assert_close(action, hessian @ x, **_LIMITS)
     # Differentiate A^r = V Psi^r(T, n/V) at fixed n, then vary density
     # at fixed mole fractions. Add the ideal pressure and slope separately.
     rt = model.gas_constant * t
@@ -202,8 +219,8 @@ def test_density_gradient_and_curvature_recover_pressure_and_slope(special):
     torch.testing.assert_close(c @ action + rt, slope, rtol=2e-12, atol=0)
 
 
-def test_density_energy_rejects_invalid_concentrations():
-    model, point = _state()
+def test_density_energy_rejects_invalid_concentrations(gerg_state):
+    model, point = gerg_state
     t, c = point[0], point[1:]
     for invalid in (t, c[:-1], -c, 0 * c, c * torch.nan, c * torch.inf, torch.stack((c, -c))):
         with pytest.raises(ValueError, match=r"component|densities"):
@@ -212,8 +229,8 @@ def test_density_energy_rejects_invalid_concentrations():
 
 # Keep hook registration outside torch.func contexts in xdist workers.
 @pytest.mark.serial
-def test_density_energy_saved_inputs_and_versions():
-    model, point = _state()
+def test_density_energy_saved_inputs_and_versions(gerg_state):
+    model, point = gerg_state
     t = point[0].clone().requires_grad_()
     c = point[1:].clone().requires_grad_()
     saved = []
@@ -236,25 +253,26 @@ def test_density_energy_saved_inputs_and_versions():
         torch.autograd.grad(first, c, c)
 
 
-@pytest.mark.parametrize("create_graph", [False, True])
-def test_density_energy_forward_tangent_of_scalar_output_seed(create_graph):
-    model, point = _state()
+def test_density_energy_forward_tangent_of_scalar_output_seed(gerg_state):
+    model, point = gerg_state
     t, c = point[0], point[1:].requires_grad_()
     energy = model.residual_helmholtz_density(t, c)
     target = torch.func.grad(lambda q: _reference(model, q))(point)[1:]
 
-    def pullback(seed):
+    def pullback(seed, *, create_graph):
         return torch.autograd.grad(energy, c, seed, retain_graph=True, create_graph=create_graph)[0]
 
     seeds = point.new_tensor([-0.4, 0.51])
-    actual = torch.func.jvp(pullback, (seeds[0],), (seeds[1],))
-    torch.testing.assert_close(torch.stack(actual), seeds[:, None] * target, **_LIMITS)
+    expected = seeds[:, None] * target
+    for tracked in (False, True):
+        gradient = partial(pullback, create_graph=tracked)
+        actual = torch.func.jvp(gradient, (seeds[0],), (seeds[1],))
+        torch.testing.assert_close(torch.stack(actual), expected, **_LIMITS)
 
 
-def test_portable_density_energy_abi(monkeypatch):
-    model, point = _state()
-    slopes, value = torch.func.grad_and_value(lambda q: _reference(model, q))(point)
-    matrix = torch.func.hessian(lambda q: _reference(model, q))(point)
+def test_portable_density_energy_abi(gerg_state, monkeypatch):
+    model, point = gerg_state
+    value, slopes, matrix = _reference_derivatives(model, point)
     t, c = point[0].requires_grad_(), point[1:].requires_grad_()
 
     class Portable:
@@ -358,13 +376,32 @@ def _batch_reference(model, t, volume, point):
     return model.gas_constant * t * total * model.alpha_residual(t, rho, point)
 
 
-def _directional(function, direction, point):
-    return torch.func.jvp(function, (point,), (direction,))[1]
+def _batch_derivatives(objective, point, direction, step):
+    """Keep lower derivatives as auxiliary values in the fourth-order oracle."""
+    gradient = torch.func.grad(objective)
+
+    def curvature(q):
+        first, second = torch.func.jvp(gradient, (q,), (direction,))
+        return second, first
+
+    def mixed(q):
+        second, third, first = torch.func.jvp(curvature, (q,), (point.flip(-1),), has_aux=True)
+        return third, (first, second)
+
+    third, fourth, (first, second) = torch.func.jvp(mixed, (point,), (step,), has_aux=True)
+    return first, second, third, fourth
+
+
+@pytest.fixture(scope="module")
+def high_precision_cases():
+    """Read the frozen mixed differences once. Consumers only look up values."""
+    bank = Path(__file__).with_suffix("") / "high_precision.json"
+    return json.loads(bank.read_text(encoding="utf-8"))["cases"]
 
 
 @pytest.mark.parametrize("case", [_GERG, _EOSCG], ids=["gerg", "eoscg"])
 @pytest.mark.parametrize("external", [False, True], ids=["psir", "external_rt"])
-def test_batch_generic_fourth_order(case, external):
+def test_batch_generic_fourth_order(case, external, high_precision_cases):
     model, t, v, c = _batch_states(case)
     volume = v if external else None
     point = c * v[:, None] if external else c
@@ -383,21 +420,19 @@ def test_batch_generic_fourth_order(case, external):
     energy = _batch_energy(model, t, volume, active)
     torch.testing.assert_close(energy, _batch_reference(model, t, volume, point), **_LIMITS)
     (first,) = torch.autograd.grad(energy, active, weights, create_graph=True)
-    oracle = torch.func.grad(objective)
-    torch.testing.assert_close(first, oracle(point), **_LIMITS)
+    expected = _batch_derivatives(objective, point, direction, step)
+    torch.testing.assert_close(first, expected[0], **_LIMITS)
     # Check the terminal second backward separately from the branch that
     # must keep building a graph through the fourth derivative.
     (product,) = torch.autograd.grad(first, active, direction, retain_graph=True)
     # Independently refined mixed differences use the published reducing
     # functions directly, without the normalized-composition rearrangement.
-    bank = Path(__file__).with_suffix("") / "high_precision.json"
     tag = case[1][0] + ("_external" if external else "_psir")
-    exact = json.loads(bank.read_text(encoding="utf-8"))["cases"][tag]
+    exact = high_precision_cases[tag]
     result = first
     for order, tangent in enumerate((direction, point.flip(-1), step), start=2):
         (result,) = torch.autograd.grad(result, active, tangent, create_graph=order < 4)
-        oracle = partial(_directional, oracle, tangent)
-        target = oracle(point)
+        target = expected[order - 1]
         torch.testing.assert_close(result, target, **_LIMITS)
         if order == 2:
             torch.testing.assert_close(product, target, **_LIMITS)
@@ -406,8 +441,13 @@ def test_batch_generic_fourth_order(case, external):
             torch.testing.assert_close(result, point.new_tensor(target), **_LIMITS)
 
 
-def test_batch_potentials_and_products(num_regression):
-    model, t, v, c = _batch_states()
+@pytest.fixture
+def gerg_batch():
+    return _batch_states()
+
+
+def test_batch_potentials_and_products(gerg_batch, num_regression):
+    model, t, v, c = gerg_batch
     n = (v[:, None] * c).requires_grad_()
     concentration_step = 0.1 * c.flip(-1)
     data = {"temperature_K": t.expand(2, 3), "volume_m3": v.expand(2, 3)}
@@ -418,6 +458,7 @@ def test_batch_potentials_and_products(num_regression):
         energy = _batch_energy(model, t, volume, point)
         (mu,) = torch.autograd.grad(energy.sum(), point, create_graph=True)
         (product,) = torch.autograd.grad(mu, point, direction)
+        _check_transformed_seeds(model, t, volume, point.detach())
         data[f"{label}_energy"] = energy
         for i, name in enumerate(model.names):
             data[f"{label}_mu_{name}"] = mu[..., i]
@@ -434,11 +475,9 @@ def test_batch_potentials_and_products(num_regression):
     )
 
 
-@pytest.mark.parametrize("external", [False, True])
-def test_batch_retained_graph_with_transformed_seeds(external):
-    model, t, v, c = _batch_states()
-    volume = v if external else None
-    point = c * v[:, None] if external else c
+def _check_transformed_seeds(model, t, volume, point):
+    # The terminal product consumed the original graph. Exercise retained
+    # and batched seeds on a fresh graph for exactly the same batch.
     inputs = point.clone().requires_grad_()
     energy = _batch_energy(model, t, volume, inputs)
     (mu,) = torch.autograd.grad(energy.sum(), inputs, create_graph=True)
@@ -448,7 +487,11 @@ def test_batch_retained_graph_with_transformed_seeds(external):
 
     directions = torch.stack((point.flip(-1), -0.25 * point))
     reference = torch.func.grad(lambda q: _batch_reference(model, t, volume, q).sum())
-    target = torch.stack([_directional(reference, d, point) for d in directions])
+
+    def directional(d):
+        return torch.func.jvp(reference, (point,), (d,))[1]
+
+    target = torch.vmap(directional)(directions)
     primal, tangent = directions
     for result in (
         torch.stack(torch.func.jvp(action, (primal,), (tangent,))),
@@ -461,8 +504,8 @@ def test_batch_retained_graph_with_transformed_seeds(external):
 
 
 @pytest.mark.parametrize("shared", [False, True])
-def test_trainable_external_multiplier_and_seed(shared):
-    model, t, v, c = _batch_states()
+def test_trainable_external_multiplier_and_seed(gerg_batch, shared):
+    model, t, v, c = gerg_batch
     # When a row of amounts is shared by both temperatures, the gradient
     # must sum over that broadcast axis and preserve the scale edge.
     n = (v[:, None] * (c[0] if shared else c)).requires_grad_()
@@ -483,8 +526,8 @@ def test_trainable_external_multiplier_and_seed(shared):
 
 
 @pytest.mark.parametrize("after_first", [False, True])
-def test_batch_saved_input_versions(after_first):
-    model, t, _, c = _batch_states()
+def test_batch_saved_input_versions(gerg_batch, after_first):
+    model, t, _, c = gerg_batch
     c.requires_grad_()
     value = model.residual_helmholtz_density(t, c)
     if after_first:
@@ -495,8 +538,8 @@ def test_batch_saved_input_versions(after_first):
         torch.autograd.grad(value.sum(), c)
 
 
-def test_invalid_state_in_batch():
-    model, t, _, c = _batch_states()
+def test_invalid_state_in_batch(gerg_batch):
+    model, t, _, c = gerg_batch
     for invalid in (torch.nan, -0.25, torch.inf):
         point = c.clone()
         point[1, 1, 0] = invalid
@@ -508,13 +551,13 @@ def test_invalid_state_in_batch():
     not hasattr(_helmholtz_cpu.Kernel, "batch_energy"), reason="Requires linked batch autograd"
 )
 @pytest.mark.parametrize("external", [False, True])
-def test_saved_batch_survives_forward_release_and_checks_tables(external):
-    model, t, v, c = _batch_states()
+def test_saved_batch_survives_forward_release_and_checks_tables(gerg_batch, external):
+    model, t, v, c = gerg_batch
     volume = v if external else None
     point = c * v[:, None] if external else c
     direction = point.flip(-1)
     oracle = torch.func.grad(lambda q: _batch_reference(model, t, volume, q).sum())
-    expected = _directional(oracle, direction, point)
+    expected = torch.func.jvp(oracle, (point,), (direction,))[1]
     point.requires_grad_()
     energy = _batch_energy(model, t, volume, point)
     (mu,) = torch.autograd.grad(energy.sum(), point, create_graph=True, retain_graph=False)
@@ -526,9 +569,9 @@ def test_saved_batch_survives_forward_release_and_checks_tables(external):
 
 
 @pytest.mark.parametrize("external", [False, True])
-def test_batch_replay_and_dispatch_without_a_linked_build(monkeypatch, external):
+def test_batch_replay_and_dispatch_without_a_linked_build(gerg_batch, monkeypatch, external):
     """Exercise the replay contract even in tensor-only wheels."""
-    model, t, v, c = _batch_states()
+    model, t, v, c = gerg_batch
     volume = v if external else None
     point = (c * v[:, None] if external else c).requires_grad_()
     step = point.detach().flip(-1)

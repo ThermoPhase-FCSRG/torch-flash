@@ -160,22 +160,22 @@ def test_custom_model_yaml_and_explicit_parameter_object(tmp_path):
     assert wilson.molar_volumes.shape == (2,)
 
 
-@pytest.mark.parametrize(
-    ("update", "match"),
-    [
-        ({"format": "wrong"}, "format"),
-        ({"schema_version": 2}, "schema_version"),
-        ({"id": ""}, "non-empty"),
-        ({"parameters": []}, "parameters"),
-        ({"units": []}, "units"),
-        ({"references": {}}, "references"),
-        ({"description": []}, "description"),
-    ],
-)
-def test_model_document_validation(tmp_path, update, match):
-    path = _write_yaml(tmp_path / "invalid.yaml", _model_document(**update))
-    with pytest.raises(ParameterDatabaseError, match=match):
-        load_model_parameters(path)
+def test_model_document_validation(tmp_path, subtests):
+    document = _model_document()
+    invalid_fields = (
+        ("format", "wrong", "format"),
+        ("schema_version", 2, "schema_version"),
+        ("id", "", "non-empty"),
+        ("parameters", [], "parameters"),
+        ("units", [], "units"),
+        ("references", {}, "references"),
+        ("description", [], "description"),
+    )
+    for field, value, message in invalid_fields:
+        with subtests.test(field=field):
+            path = _write_yaml(tmp_path / f"{field}.yaml", {**document, field: value})
+            with pytest.raises(ParameterDatabaseError, match=message):
+                load_model_parameters(path)
 
 
 def test_model_database_lookup_and_yaml_errors(tmp_path):
@@ -322,9 +322,15 @@ def test_legacy_multifluid_api_and_parameter_ids_redirect_to_multiparameter():
     assert isinstance(legacy_kind_model, MultiparameterEOS)
 
 
-@pytest.mark.parametrize(
-    ("arguments", "match"),
-    [
+def test_explicit_model_parameter_set_validation(subtests):
+    valid = {
+        "identifier": "test.valid",
+        "model_kind": "cubic",
+        "model": "test",
+        "version": "1",
+        "parameters": {},
+    }
+    invalid_fields = [
         ({"identifier": ""}, "non-empty"),
         ({"identifier": "Bad ID"}, "lowercase"),
         ({"model_kind": "unknown"}, "model_kind"),
@@ -332,19 +338,10 @@ def test_legacy_multifluid_api_and_parameter_ids_redirect_to_multiparameter():
         ({"references": "citation"}, "references"),
         ({"references": ({"doi": 1},)}, "reference names"),
         ({"description": 1}, "description"),
-    ],
-)
-def test_explicit_model_parameter_set_validation(arguments, match):
-    values = {
-        "identifier": "test.valid",
-        "model_kind": "cubic",
-        "model": "test",
-        "version": "1",
-        "parameters": {},
-    }
-    values.update(arguments)
-    with pytest.raises(ParameterDatabaseError, match=match):
-        ModelParameterSet(**values)
+    ]
+    for change, message in invalid_fields:
+        with subtests.test(msg=message), pytest.raises(ParameterDatabaseError, match=message):
+            ModelParameterSet(**(valid | change))
 
 
 def test_custom_parameter_index_validation(tmp_path, monkeypatch):

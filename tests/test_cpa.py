@@ -481,12 +481,12 @@ def _cpa_test_parameters(payload):
     return ModelParameterSet("cpa.test-payload", "cpa", "CPA", "1", payload)
 
 
-def test_cpa_database_component_and_document_errors():
+def test_cpa_database_component_and_document_errors(yan_cpa_parameters):
     wrong_kind = ModelParameterSet("not.cpa", "activity", "NRTL", "1", {})
     with pytest.raises(ParameterDatabaseError, match="not 'cpa'"):
         cpa_eos(("methane",), wrong_kind)
 
-    base = load_model_parameters("cpa-yan-2009").as_dict()
+    base = yan_cpa_parameters.as_dict()
     missing_components = deepcopy(base)
     missing_components.pop("components")
     with pytest.raises(ParameterDatabaseError, match="components mapping"):
@@ -505,9 +505,9 @@ def test_cpa_database_component_and_document_errors():
         cpa_eos(("methane",), _cpa_test_parameters(bad_rule))
 
 
-@pytest.mark.parametrize(
-    ("field", "invalid", "message"),
-    [
+def test_cpa_database_rejects_invalid_pair_records(subtests, yan_cpa_parameters):
+    base = yan_cpa_parameters.as_dict()
+    invalid_records = [
         ("binary_interactions", [], "must be a mapping"),
         ("binary_interactions", {"kind": "constant"}, "requires a pairs mapping"),
         (
@@ -538,17 +538,16 @@ def test_cpa_database_component_and_document_errors():
             {"pairs": {"methane|water": {"association_energy": 1000.0}}},
             "requires numeric",
         ),
-    ],
-)
-def test_cpa_database_rejects_invalid_pair_records(field, invalid, message):
-    payload = load_model_parameters("cpa-yan-2009").as_dict()
-    payload[field] = invalid
-    with pytest.raises(ParameterDatabaseError, match=message):
-        cpa_eos(("methane", "water"), _cpa_test_parameters(payload))
+    ]
+    for field, invalid, message in invalid_records:
+        with subtests.test(field=field, msg=message):
+            parameters = _cpa_test_parameters({**base, field: invalid})
+            with pytest.raises(ParameterDatabaseError, match=message):
+                cpa_eos(("methane", "water"), parameters)
 
 
-def test_cpa_database_ignores_unselected_pair_records():
-    payload = load_model_parameters("cpa-yan-2009").as_dict()
+def test_cpa_database_ignores_unselected_pair_records(yan_cpa_parameters):
+    payload = yan_cpa_parameters.as_dict()
     payload["cross_association"] = {
         "pairs": {
             "ethane|water": {

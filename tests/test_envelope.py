@@ -39,6 +39,12 @@ DATA = Path(__file__).parent / "data"
 DTYPE = torch.float64
 
 
+@pytest.fixture(scope="module")
+def equimolar_270_k():
+    temperature = torch.tensor(270.0, dtype=DTYPE)
+    return temperature, temperature.new_tensor([0.5, 0.5])
+
+
 def test_fixed_vapor_ratio_vle_matches_binary_equilibrium():
     model = peng_robinson_1978(component_set(("hydrogen", "water"), dtype=torch.float64))
     temperature = torch.tensor(323.15, dtype=torch.float64)
@@ -106,135 +112,42 @@ def test_fixed_vapor_ratio_vle_preserves_ternary_dry_gas_ratio():
     )
 
 
-@pytest.mark.parametrize(
-    ("temperature", "pressure", "dry_composition", "variable_component", "options", "match"),
-    [
+def test_fixed_vapor_ratio_vle_validates_inputs(binary_model, subtests):
+    temperature = torch.tensor(298.15, dtype=DTYPE)
+    pressure = temperature.new_tensor(1.0e6)
+    dry = temperature.new_tensor([1.0, 0.0])
+    valid = {
+        "temperature": temperature,
+        "pressure": pressure,
+        "dry_vapor_composition": dry,
+        "variable_vapor_component": 1,
+    }
+    for invalid, message in (
+        ({"temperature": temperature[None]}, "temperature"),
+        ({"pressure": -pressure}, "pressure"),
+        ({"tolerance": 0.0}, "solver controls"),
+        ({"minimum_phase_separation": -1.0}, "phase separation"),
+        ({"phase_kinds": ("invalid", "vapor")}, "phase kinds"),
+        ({"dry_vapor_composition": dry.long()}, "floating tensor"),
+        ({"variable_vapor_component": 2}, "outside"),
+        ({"dry_vapor_composition": dry.new_tensor([torch.nan, 0.0])}, "finite and nonnegative"),
+        ({"dry_vapor_composition": dry.new_tensor([0.9, 0.1])}, "must be zero"),
         (
-            torch.tensor([298.15], dtype=torch.float64),
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([1.0, 0.0], dtype=torch.float64),
-            1,
-            {},
-            "temperature",
-        ),
-        (
-            torch.tensor(298.15, dtype=torch.float64),
-            torch.tensor(-1.0e6, dtype=torch.float64),
-            torch.tensor([1.0, 0.0], dtype=torch.float64),
-            1,
-            {},
-            "pressure",
-        ),
-        (
-            torch.tensor(298.15, dtype=torch.float64),
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([1.0, 0.0], dtype=torch.float64),
-            1,
-            {"tolerance": 0.0},
-            "solver controls",
-        ),
-        (
-            torch.tensor(298.15, dtype=torch.float64),
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([1.0, 0.0], dtype=torch.float64),
-            1,
-            {"minimum_phase_separation": -1.0},
-            "phase separation",
-        ),
-        (
-            torch.tensor(298.15, dtype=torch.float64),
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([1.0, 0.0], dtype=torch.float64),
-            1,
-            {"phase_kinds": ("invalid", "vapor")},
-            "phase kinds",
-        ),
-        (
-            torch.tensor(298.15, dtype=torch.float64),
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([1, 0]),
-            1,
-            {},
-            "floating tensor",
-        ),
-        (
-            torch.tensor(298.15, dtype=torch.float64),
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([1.0, 0.0], dtype=torch.float64),
-            2,
-            {},
-            "outside",
-        ),
-        (
-            torch.tensor(298.15, dtype=torch.float64),
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([float("nan"), 0.0], dtype=torch.float64),
-            1,
-            {},
-            "finite and nonnegative",
-        ),
-        (
-            torch.tensor(298.15, dtype=torch.float64),
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([0.9, 0.1], dtype=torch.float64),
-            1,
-            {},
-            "must be zero",
-        ),
-        (
-            torch.tensor(298.15, dtype=torch.float64),
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64),
-            2,
-            {},
+            {
+                "dry_vapor_composition": dry.new_tensor([1.0, 0.0, 0.0]),
+                "variable_vapor_component": 2,
+            },
             "positive ratio",
         ),
-        (
-            torch.tensor(298.15, dtype=torch.float64),
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([1.0, 0.0], dtype=torch.float64),
-            1,
-            {
-                "initial_liquid_composition": torch.tensor(
-                    [1.0, 0.0],
-                    dtype=torch.float64,
-                )
-            },
-            "finite positive vector",
-        ),
-        (
-            torch.tensor(298.15, dtype=torch.float64),
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([1.0, 0.0], dtype=torch.float64),
-            1,
-            {"initial_variable_vapor_fraction": torch.tensor(1.0)},
-            "inside",
-        ),
-    ],
-)
-def test_fixed_vapor_ratio_vle_validates_inputs(
-    binary_model,
-    temperature,
-    pressure,
-    dry_composition,
-    variable_component,
-    options,
-    match,
-):
-    with pytest.raises(ValueError, match=match):
-        fixed_vapor_ratio_vle_point(
-            binary_model,
-            temperature,
-            pressure,
-            dry_composition,
-            variable_component,
-            **options,
-        )
+        ({"initial_liquid_composition": dry}, "finite positive vector"),
+        ({"initial_variable_vapor_fraction": torch.tensor(1.0)}, "inside"),
+    ):
+        with subtests.test(**invalid), pytest.raises(ValueError, match=message):
+            fixed_vapor_ratio_vle_point(binary_model, **(valid | invalid))
 
 
-def test_saturation_points_and_envelope(binary_model):
-    composition = torch.tensor([0.5, 0.5], dtype=torch.float64)
-    temperature = torch.tensor(270.0, dtype=torch.float64)
+def test_saturation_points_and_envelope(equimolar_270_k, binary_model, monkeypatch):
+    temperature, composition = equimolar_270_k
     bubble = saturation_point(binary_model, temperature, composition, "bubble")
     dew = saturation_point(binary_model, temperature, composition, "dew")
     assert bubble.converged and dew.converged
@@ -246,6 +159,55 @@ def test_saturation_points_and_envelope(binary_model):
     )
     assert set(branches) == {"bubble", "dew"}
     assert len(branches["bubble"]) == 2
+
+    # Feed the same converged bubble and dew states to the closure dispatcher.
+    monkeypatch.setattr(
+        envelope,
+        "phase_envelope",
+        lambda *args, **kwargs: {"bubble": (bubble,), "dew": (dew,)},
+    )
+    calls = []
+
+    def closure(model, parent, seed, targets, **kwargs):
+        calls.append((seed.kind, targets))
+        return (
+            envelope.SaturationPoint(
+                seed.temperature + 1.0,
+                seed.pressure,
+                seed.incipient_composition,
+                seed.k_values,
+                seed.kind,
+                1,
+                True,
+                seed.residual_norm,
+            ),
+        )
+
+    monkeypatch.setattr(envelope, "continue_saturation_branch", closure)
+    result = trace_phase_envelope_set(
+        binary_model,
+        composition,
+        torch.tensor([270.0], dtype=torch.float64),
+        vapor_liquid_closure_points=3,
+    )
+
+    assert len(calls) == 2
+    assert all(targets.numel() == 3 for _, targets in calls)
+    assert all(len(points) == 2 for points in result.vapor_liquid.values())
+
+    with pytest.raises(ValueError, match="closure controls"):
+        trace_phase_envelope_set(
+            binary_model,
+            composition,
+            torch.tensor([270.0], dtype=torch.float64),
+            vapor_liquid_closure_points=0,
+        )
+
+
+def test_saturation_point_validates_inputs(binary_model):
+    composition = torch.tensor([0.5, 0.5], dtype=DTYPE)
+    temperature = composition.new_tensor(270.0)
+    pressure = composition.new_tensor(1.0e6)
     with pytest.raises(ValueError, match="unknown saturation"):
         saturation_point(binary_model, temperature, composition, "solid")
     with pytest.raises(ValueError, match="match composition"):
@@ -254,8 +216,8 @@ def test_saturation_points_and_envelope(binary_model):
             temperature,
             composition,
             "bubble",
-            initial_pressure=torch.tensor(1.0e6, dtype=torch.float64),
-            initial_k_values=torch.tensor([2.0], dtype=torch.float64),
+            initial_pressure=pressure,
+            initial_k_values=composition.new_tensor([2.0]),
         )
     with pytest.raises(ValueError, match="finite and positive"):
         saturation_point(
@@ -263,22 +225,19 @@ def test_saturation_points_and_envelope(binary_model):
             temperature,
             composition,
             "bubble",
-            initial_pressure=torch.tensor(1.0e6, dtype=torch.float64),
-            initial_k_values=torch.tensor([2.0, -0.5], dtype=torch.float64),
+            initial_pressure=pressure,
+            initial_k_values=composition.new_tensor([2.0, -0.5]),
         )
     with pytest.raises(ValueError, match="pressure must be finite and positive"):
         saturation_point(
-            binary_model,
-            temperature,
-            composition,
-            "bubble",
-            initial_pressure=torch.tensor(-1.0, dtype=torch.float64),
+            binary_model, temperature, composition, "bubble", initial_pressure=-pressure
         )
 
 
-def test_phase_transition_pressure_matches_binary_bubble_point(binary_model, binary_bubble_270_k):
-    composition = torch.tensor([0.5, 0.5], dtype=torch.float64)
-    temperature = torch.tensor(270.0, dtype=torch.float64)
+def test_phase_transition_pressure_matches_binary_bubble_point(
+    equimolar_270_k, binary_model, binary_bubble_270_k
+):
+    temperature, composition = equimolar_270_k
     result = phase_transition_pressure(
         binary_model,
         temperature,
@@ -477,21 +436,21 @@ def bubble_seed(binary_bubble_270_k):
     )
 
 
-@pytest.mark.parametrize(
-    ("temperatures", "converged", "match"),
-    [
-        (torch.tensor([], dtype=torch.float64), True, "nonempty vector"),
-        (torch.tensor([-1.0], dtype=torch.float64), True, "finite and positive"),
-        (torch.tensor([270.0], dtype=torch.float64), False, "converged and separated"),
-    ],
-)
 def test_continue_phase_transition_branch_validates_seed_and_grid(
-    binary_model, temperatures, converged, match, bubble_seed
+    binary_model, bubble_seed, subtests
 ):
-    initial = replace(bubble_seed, converged=converged)
-
-    with pytest.raises(ValueError, match=match):
-        continue_phase_transition_branch(binary_model, temperatures, initial)
+    for temperatures, seed, message in (
+        ([], bubble_seed, "nonempty vector"),
+        ([-1.0], bubble_seed, "finite and positive"),
+        ([270.0], replace(bubble_seed, converged=False), "converged and separated"),
+    ):
+        with (
+            subtests.test(temperatures=temperatures, converged=seed.converged),
+            pytest.raises(ValueError, match=message),
+        ):
+            continue_phase_transition_branch(
+                binary_model, torch.tensor(temperatures, dtype=DTYPE), seed
+            )
 
 
 def test_continue_phase_transition_branch_records_model_failure(
@@ -515,9 +474,10 @@ def test_continue_phase_transition_branch_records_model_failure(
     assert torch.isinf(result[0].residual_norm)
 
 
-def test_phase_transition_state_evaluation_and_envelope_set(binary_model, binary_bubble_270_k):
-    composition = torch.tensor([0.5, 0.5], dtype=torch.float64)
-    temperature = torch.tensor(270.0, dtype=torch.float64)
+def test_phase_transition_state_evaluation_and_envelope_set(
+    equimolar_270_k, binary_model, binary_bubble_270_k
+):
+    temperature, composition = equimolar_270_k
     state = envelope.PhaseTransitionState(
         temperature,
         binary_bubble_270_k.pressure,
@@ -543,45 +503,34 @@ def test_phase_transition_state_evaluation_and_envelope_set(binary_model, binary
     )
 
 
-@pytest.mark.parametrize(
-    ("state_updates", "options", "match"),
-    [
-        ({"boundary_kind": "solid-liquid"}, {}, "unknown phase-boundary"),
-        ({}, {"tolerance": 0.0}, "controls"),
-        ({"temperature": torch.tensor([-1.0], dtype=torch.float64)}, {}, "temperature"),
-        ({"reference_pressure": torch.tensor(-1.0, dtype=torch.float64)}, {}, "pressure"),
-        (
-            {"parent_composition": torch.tensor([1.0, 0.0], dtype=torch.float64)},
-            {},
-            "composition",
-        ),
-    ],
-)
-def test_phase_transition_state_evaluation_validates_inputs(
-    binary_model,
-    state_updates,
-    options,
-    match,
-):
-    values = {
-        "temperature": torch.tensor(270.0, dtype=torch.float64),
-        "reference_pressure": torch.tensor(2.0e6, dtype=torch.float64),
-        "parent_composition": torch.tensor([0.5, 0.5], dtype=torch.float64),
-        "boundary_kind": "liquid-vapor",
-    }
-    values.update(state_updates)
-    state = envelope.PhaseTransitionState(**values)
-
-    with pytest.raises(ValueError, match=match):
-        evaluate_phase_transition_state(binary_model, state, **options)
+def test_phase_transition_state_evaluation_validates_inputs(binary_model, subtests):
+    temperature = torch.tensor(270.0, dtype=DTYPE)
+    state = envelope.PhaseTransitionState(
+        temperature,
+        temperature.new_tensor(2.0e6),
+        temperature.new_tensor([0.5, 0.5]),
+        "liquid-vapor",
+    )
+    for invalid, message in (
+        ({"boundary_kind": "solid-liquid"}, "unknown phase-boundary"),
+        ({"temperature": temperature.new_tensor([-1.0])}, "temperature"),
+        ({"reference_pressure": temperature.new_tensor(-1.0)}, "pressure"),
+        ({"parent_composition": temperature.new_tensor([1.0, 0.0])}, "composition"),
+    ):
+        with subtests.test(**invalid):
+            trial = replace(state, **invalid)
+            with pytest.raises(ValueError, match=message):
+                evaluate_phase_transition_state(binary_model, trial)
+    with subtests.test(tolerance=0.0), pytest.raises(ValueError, match="controls"):
+        evaluate_phase_transition_state(binary_model, state, tolerance=0.0)
 
 
 def test_phase_transition_state_evaluation_handles_three_phase_and_solver_failures(
+    equimolar_270_k,
     binary_model,
     monkeypatch,
 ):
-    composition = torch.tensor([0.5, 0.5], dtype=torch.float64)
-    temperature = torch.tensor(270.0, dtype=torch.float64)
+    temperature, composition = equimolar_270_k
     pressure = torch.tensor(2.0e6, dtype=torch.float64)
     starts = (
         torch.tensor([[0.02, 0.98], [0.70, 0.30], [0.99, 0.01]], dtype=torch.float64),
@@ -651,12 +600,12 @@ def test_phase_transition_state_evaluation_handles_three_phase_and_solver_failur
 
 
 def test_phase_transition_state_batch_validates_and_reports_failed_candidates(
+    equimolar_270_k,
     binary_model,
     monkeypatch,
 ):
-    temperature = torch.tensor(270.0, dtype=torch.float64)
+    temperature, composition = equimolar_270_k
     pressure = torch.tensor(2.0e6, dtype=torch.float64)
-    composition = torch.tensor([0.5, 0.5], dtype=torch.float64)
     liquid_state = envelope.PhaseTransitionState(
         temperature,
         pressure,
@@ -714,12 +663,12 @@ def test_phase_transition_state_batch_validates_and_reports_failed_candidates(
 
 
 def test_batched_three_phase_trust_region_recovers_remaining_starts(
+    equimolar_270_k,
     binary_model,
     monkeypatch,
 ):
-    temperature = torch.tensor(270.0, dtype=torch.float64)
+    temperature, composition = equimolar_270_k
     pressure = torch.tensor(2.0e6, dtype=torch.float64)
-    composition = torch.tensor([0.5, 0.5], dtype=torch.float64)
     states = tuple(
         envelope.PhaseTransitionState(
             temperature + index,
@@ -967,121 +916,35 @@ def test_trace_phase_envelope_set_orchestrates_distinct_liquid_branches(
         )
 
 
-def test_trace_phase_envelope_set_closes_vapor_liquid_branches(
-    binary_model,
-    monkeypatch,
-):
-    composition = torch.tensor([0.5, 0.5], dtype=torch.float64)
-    temperature = torch.tensor(270.0, dtype=torch.float64)
-    bubble = saturation_point(binary_model, temperature, composition, "bubble")
-    dew = saturation_point(binary_model, temperature, composition, "dew")
-    monkeypatch.setattr(
-        envelope,
-        "phase_envelope",
-        lambda *args, **kwargs: {"bubble": (bubble,), "dew": (dew,)},
-    )
-    calls = []
-
-    def closure(model, parent, seed, targets, **kwargs):
-        calls.append((seed.kind, targets))
-        return (
-            envelope.SaturationPoint(
-                seed.temperature + 1.0,
-                seed.pressure,
-                seed.incipient_composition,
-                seed.k_values,
-                seed.kind,
-                1,
-                True,
-                seed.residual_norm,
-            ),
-        )
-
-    monkeypatch.setattr(envelope, "continue_saturation_branch", closure)
-    result = trace_phase_envelope_set(
-        binary_model,
-        composition,
-        torch.tensor([270.0], dtype=torch.float64),
-        vapor_liquid_closure_points=3,
-    )
-
-    assert len(calls) == 2
-    assert all(targets.numel() == 3 for _, targets in calls)
-    assert all(len(points) == 2 for points in result.vapor_liquid.values())
-
-    with pytest.raises(ValueError, match="closure controls"):
-        trace_phase_envelope_set(
-            binary_model,
-            composition,
-            torch.tensor([270.0], dtype=torch.float64),
-            vapor_liquid_closure_points=0,
-        )
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "match"),
-    [
+def test_phase_transition_pressure_validates_inputs(binary_model, subtests):
+    temperature = torch.tensor(270.0, dtype=DTYPE)
+    valid = {"temperature": temperature, "parent_composition": temperature.new_tensor([0.5, 0.5])}
+    liquid_liquid = ("liquid", "liquid")
+    for invalid, message in (
         ({"phase_kinds": ("liquid", "solid")}, "phase kinds"),
         (
-            {
-                "phase_kinds": ("liquid", "liquid"),
-                "initial_pressure": torch.tensor(1.0e6, dtype=torch.float64),
-            },
+            {"phase_kinds": liquid_liquid, "initial_pressure": temperature.new_tensor(1.0e6)},
             "initial incipient composition",
         ),
+        ({"phase_kinds": liquid_liquid}, "initial pressure"),
         (
-            {"phase_kinds": ("liquid", "liquid")},
-            "initial pressure",
-        ),
-        (
-            {
-                "minimum_pressure": 2.0e6,
-                "maximum_pressure": 1.0e6,
-            },
+            {"minimum_pressure": 2.0e6, "maximum_pressure": 1.0e6},
             "minimum phase-transition pressure",
         ),
         ({"minimum_phase_separation": -1.0}, "minimum phase separation"),
-        ({"temperature": torch.tensor([-1.0], dtype=torch.float64)}, "temperature"),
+        ({"temperature": temperature.new_tensor([-1.0])}, "temperature"),
         ({"tolerance": 0.0}, "tolerance"),
+        ({"parent_composition": temperature.new_tensor([1.0])}, "multicomponent"),
+        ({"parent_composition": temperature.new_tensor([1.0, 0.0])}, "strictly positive"),
+        ({"initial_pressure": temperature.new_tensor(-1.0)}, "initial phase-transition pressure"),
         (
-            {"parent_composition": torch.tensor([1.0], dtype=torch.float64)},
-            "multicomponent",
-        ),
-        (
-            {"parent_composition": torch.tensor([1.0, 0.0], dtype=torch.float64)},
-            "strictly positive",
-        ),
-        (
-            {"initial_pressure": torch.tensor(-1.0, dtype=torch.float64)},
-            "initial phase-transition pressure",
-        ),
-        (
-            {"initial_incipient_composition": torch.tensor([1.0], dtype=torch.float64)},
+            {"initial_incipient_composition": temperature.new_tensor([1.0])},
             "initial incipient composition",
         ),
         ({"minimum_pressure": -1.0}, "minimum phase-transition pressure"),
-    ],
-)
-def test_phase_transition_pressure_validates_inputs(
-    binary_model,
-    kwargs,
-    match,
-):
-    temperature = kwargs.pop(
-        "temperature",
-        torch.tensor(270.0, dtype=torch.float64),
-    )
-    parent_composition = kwargs.pop(
-        "parent_composition",
-        torch.tensor([0.5, 0.5], dtype=torch.float64),
-    )
-    with pytest.raises(ValueError, match=match):
-        phase_transition_pressure(
-            binary_model,
-            temperature,
-            parent_composition,
-            **kwargs,
-        )
+    ):
+        with subtests.test(**invalid), pytest.raises(ValueError, match=message):
+            phase_transition_pressure(binary_model, **(valid | invalid))
 
 
 def test_phase_transition_pressure_requires_explicit_guesses_without_constants(
@@ -1102,10 +965,9 @@ def test_phase_transition_pressure_requires_explicit_guesses_without_constants(
 
 
 def test_binary_bubble_temperature_recovers_isothermal_bubble_point(
-    binary_model, binary_bubble_270_k
+    equimolar_270_k, binary_model, binary_bubble_270_k
 ):
-    composition = torch.tensor([0.5, 0.5], dtype=torch.float64)
-    expected_temperature = torch.tensor(270.0, dtype=torch.float64)
+    expected_temperature, composition = equimolar_270_k
 
     recovered = binary_bubble_temperature(
         binary_model,
@@ -1166,80 +1028,25 @@ def test_binary_bubble_temperature_uses_critical_weighted_wilson_fallback(
     assert torch.isfinite(result.temperature)
 
 
-@pytest.mark.parametrize(
-    ("pressure", "composition", "options", "match"),
-    [
-        (
-            torch.tensor(-1.0, dtype=torch.float64),
-            torch.tensor([0.5, 0.5], dtype=torch.float64),
-            {},
-            "pressure",
-        ),
-        (
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([0.5, 0.5, 0.0], dtype=torch.float64),
-            {},
-            "composition",
-        ),
-        (
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([1.0, 0.0], dtype=torch.float64),
-            {},
-            "composition",
-        ),
-        (
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([0.5, 0.5], dtype=torch.float64),
-            {"tolerance": 0.0},
-            "solver controls",
-        ),
-        (
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([0.5, 0.5], dtype=torch.float64),
-            {"minimum_phase_separation": -1.0},
-            "phase separation",
-        ),
-        (
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([0.5, 0.5], dtype=torch.float64),
-            {"initial_temperature": torch.tensor(-1.0, dtype=torch.float64)},
-            "initial.*temperature",
-        ),
-        (
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([0.5, 0.5], dtype=torch.float64),
-            {"initial_vapor_composition": torch.tensor([1.0, 0.0], dtype=torch.float64)},
-            "vapor composition",
-        ),
-        (
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([0.5, 0.5], dtype=torch.float64),
-            {"minimum_temperature": -1.0},
-            "minimum.*temperature",
-        ),
-        (
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([0.5, 0.5], dtype=torch.float64),
-            {"maximum_temperature": torch.tensor([300.0], dtype=torch.float64)},
-            "maximum.*temperature",
-        ),
-        (
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([0.5, 0.5], dtype=torch.float64),
-            {"minimum_temperature": 300.0, "maximum_temperature": 200.0},
-            "below maximum",
-        ),
-    ],
-)
-def test_binary_bubble_temperature_rejects_invalid_inputs(
-    binary_model,
-    pressure,
-    composition,
-    options,
-    match,
-):
-    with pytest.raises(ValueError, match=match):
-        binary_bubble_temperature(binary_model, pressure, composition, **options)
+def test_binary_bubble_temperature_rejects_invalid_inputs(binary_model, subtests):
+    pressure = torch.tensor(1.0e6, dtype=DTYPE)
+    valid = {"pressure": pressure, "liquid_composition": pressure.new_tensor([0.5, 0.5])}
+    pure = pressure.new_tensor([1.0, 0.0])
+    negative = pressure.new_tensor(-1.0)
+    for invalid, message in (
+        ({"pressure": negative}, "pressure"),
+        ({"liquid_composition": pressure.new_tensor([0.5, 0.5, 0.0])}, "composition"),
+        ({"liquid_composition": pure}, "composition"),
+        ({"tolerance": 0.0}, "solver controls"),
+        ({"minimum_phase_separation": -1.0}, "phase separation"),
+        ({"initial_temperature": negative}, "initial.*temperature"),
+        ({"initial_vapor_composition": pure}, "vapor composition"),
+        ({"minimum_temperature": -1.0}, "minimum.*temperature"),
+        ({"maximum_temperature": pressure.new_tensor([300.0])}, "maximum.*temperature"),
+        ({"minimum_temperature": 300.0, "maximum_temperature": 200.0}, "below maximum"),
+    ):
+        with subtests.test(**invalid), pytest.raises(ValueError, match=message):
+            binary_bubble_temperature(binary_model, **(valid | invalid))
 
 
 def test_generic_binary_pxy_and_txy_traces_use_physical_continuation(
@@ -1283,62 +1090,25 @@ def test_generic_binary_pxy_and_txy_traces_use_physical_continuation(
 
 
 @pytest.mark.parametrize(
-    ("function", "fixed_value", "fractions", "options", "match"),
+    ("trace", "fixed", "value", "invalid_fractions"),
     [
-        (
-            trace_binary_pxy_isotherm,
-            torch.tensor(-1.0, dtype=torch.float64),
-            torch.tensor([0.5], dtype=torch.float64),
-            {},
-            "temperature",
-        ),
-        (
-            trace_binary_pxy_isotherm,
-            torch.tensor(270.0, dtype=torch.float64),
-            torch.tensor([], dtype=torch.float64),
-            {},
-            "fractions",
-        ),
-        (
-            trace_binary_pxy_isotherm,
-            torch.tensor(270.0, dtype=torch.float64),
-            torch.tensor([0.5], dtype=torch.float64),
-            {"minimum_phase_separation": -1.0},
-            "phase separation",
-        ),
-        (
-            trace_binary_txy_isobar,
-            torch.tensor(-1.0, dtype=torch.float64),
-            torch.tensor([0.5], dtype=torch.float64),
-            {},
-            "pressure",
-        ),
-        (
-            trace_binary_txy_isobar,
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([0.0], dtype=torch.float64),
-            {},
-            "fractions",
-        ),
-        (
-            trace_binary_txy_isobar,
-            torch.tensor(1.0e6, dtype=torch.float64),
-            torch.tensor([0.5], dtype=torch.float64),
-            {"minimum_phase_separation": -1.0},
-            "phase separation",
-        ),
+        (trace_binary_pxy_isotherm, "temperature", 270.0, []),
+        (trace_binary_txy_isobar, "pressure", 1.0e6, [0.0]),
     ],
+    ids=["pxy", "txy"],
 )
 def test_generic_binary_composition_traces_reject_invalid_inputs(
-    binary_model,
-    function,
-    fixed_value,
-    fractions,
-    options,
-    match,
+    binary_model, trace, fixed, value, invalid_fractions, subtests
 ):
-    with pytest.raises(ValueError, match=match):
-        function(binary_model, fixed_value, fractions, **options)
+    fixed_value = torch.tensor(value, dtype=DTYPE)
+    valid = {fixed: fixed_value, "liquid_first_fractions": fixed_value.new_tensor([0.5])}
+    for invalid, message in (
+        ({fixed: fixed_value.new_tensor(-1.0)}, fixed),
+        ({"liquid_first_fractions": fixed_value.new_tensor(invalid_fractions)}, "fractions"),
+        ({"minimum_phase_separation": -1.0}, "phase separation"),
+    ):
+        with subtests.test(**invalid), pytest.raises(ValueError, match=message):
+            trace(binary_model, **(valid | invalid))
 
 
 def test_full_phase_envelope_against_thermopack_baseline(binary_model):
@@ -1502,14 +1272,28 @@ def test_saturation_substitution_is_projected_to_newton_bounds(fixed_k_model, mo
     assert maximum_evaluated_pressure <= maximum_pressure * (1.0 + 1.0e-12)
 
 
-def test_binary_vle_rejects_nonbinary_compositions(binary_model):
-    with pytest.raises(ValueError, match="two-component"):
+def test_binary_vle_rejects_invalid_inputs(binary_model, subtests):
+    temperature = torch.tensor(300.0, dtype=DTYPE)
+    pressure = temperature.new_tensor(1.0e6)
+    with subtests.test(liquid="ternary"), pytest.raises(ValueError, match="two-component"):
         binary_vle_point(
             binary_model,
-            torch.tensor(300.0, dtype=DTYPE),
-            torch.tensor(1.0e6, dtype=DTYPE),
-            torch.tensor([0.2, 0.3, 0.5], dtype=DTYPE),
-            torch.tensor([0.4, 0.6], dtype=DTYPE),
+            temperature,
+            pressure,
+            temperature.new_tensor([0.2, 0.3, 0.5]),
+            temperature.new_tensor([0.4, 0.6]),
+        )
+    with (
+        subtests.test(minimum_phase_separation=-1.0),
+        pytest.raises(ValueError, match="phase separation"),
+    ):
+        binary_vle_point(
+            binary_model,
+            temperature,
+            pressure,
+            temperature.new_tensor([0.2, 0.8]),
+            temperature.new_tensor([0.8, 0.2]),
+            minimum_phase_separation=-1.0,
         )
 
 
@@ -1609,18 +1393,6 @@ def test_binary_vle_rejects_trivial_single_phase_root(binary_model):
     assert point.residual_norm < 1.0e-8
     assert torch.allclose(point.liquid_composition, point.vapor_composition)
     assert not point.converged
-
-
-def test_binary_vle_rejects_negative_phase_separation(binary_model):
-    with pytest.raises(ValueError, match="phase separation"):
-        binary_vle_point(
-            binary_model,
-            torch.tensor(300.0, dtype=DTYPE),
-            torch.tensor(1.0e6, dtype=DTYPE),
-            torch.tensor([0.2, 0.8], dtype=DTYPE),
-            torch.tensor([0.8, 0.2], dtype=DTYPE),
-            minimum_phase_separation=-1.0,
-        )
 
 
 class _IdealFugacityModel:

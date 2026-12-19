@@ -525,23 +525,23 @@ def test_phase_identification_parameter_retains_state_and_model_gradients(traina
     assert float(interaction_gradient[0, 1].abs()) > 0.0
 
 
-@pytest.mark.parametrize(
-    ("threshold", "ambiguity", "message"),
-    [
+def test_phase_identification_option_validation(subtests):
+    model = _NoCovolumeModel()
+    state = _state(300.0)
+    invalid_options = [
         (0.0, 0.05, "threshold"),
         (float("inf"), 0.05, "threshold"),
         (1.75, -0.1, "ambiguity"),
         (1.75, float("nan"), "ambiguity"),
-    ],
-)
-def test_phase_identification_option_validation(threshold, ambiguity, message):
-    with pytest.raises(ValueError, match=message):
-        identify_phase(
-            _NoCovolumeModel(),
-            _state(300.0),
-            threshold=threshold,
-            ambiguity_relative_tolerance=ambiguity,
-        )
+    ]
+    for threshold, ambiguity, message in invalid_options:
+        with (
+            subtests.test(threshold=threshold, ambiguity=ambiguity),
+            pytest.raises(ValueError, match=message),
+        ):
+            identify_phase(
+                model, state, threshold=threshold, ambiguity_relative_tolerance=ambiguity
+            )
 
 
 def test_phase_identification_model_and_state_validation():

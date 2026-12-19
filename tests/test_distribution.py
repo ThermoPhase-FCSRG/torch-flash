@@ -10,8 +10,6 @@ from pathlib import Path
 from runpy import run_path
 from types import SimpleNamespace
 
-import pytest
-
 import torch_flash
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check_distribution.py"
@@ -54,13 +52,19 @@ def test_release_requires_exactly_one_wheel_per_supported_target(tmp_path):
     )
 
 
-@pytest.mark.parametrize(
-    "library",
-    ["torch_flash.libs/libtorch_cpu-3bc7.so", "libc10.so.1", "torch_python.dll", "libtorch.dylib"],
-)
-def test_wheel_rejects_bundled_dependencies(tmp_path, library):
-    wheel = _wheel(tmp_path / "local.whl", *(m + ".so" for m in check.PORTABLE_MODULES), library)
-    assert any(library in violation for violation in check.audit_distribution(wheel))
+def test_wheel_rejects_bundled_dependencies(tmp_path):
+    libraries = [
+        "torch_flash.libs/libtorch_cpu-3bc7.so",
+        "libc10.so.1",
+        "torch_python.dll",
+        "libtorch.dylib",
+    ]
+    portable = [name + ".so" for name in check.PORTABLE_MODULES]
+    wheel = _wheel(tmp_path / "local.whl", *portable, *libraries)
+    violations = check.audit_distribution(wheel)
+    # The audit must enumerate all forbidden dependencies even in one archive.
+    for library in libraries:
+        assert any(library in violation for violation in violations), library
 
 
 def test_tensor_only_and_bridge_rules(tmp_path):

@@ -440,24 +440,32 @@ def test_stable_ternary_feed_and_gibbs_derivatives(ternary):
         (("methane", "ethane", "n_butane", "propane"), (0.08, 0.32, 0.46, 0.14)),
     ],
 )
-@pytest.mark.parametrize(
-    "factory, interaction",
-    [(peng_robinson_1978, 0.0), (peng_robinson_1978, 0.012), (soave_redlich_kwong, 0.012)],
-)
-def test_tpd_curvature_away_from_stationarity(names, fractions, factory, interaction):
+def test_tpd_curvature_away_from_stationarity(names, fractions, subtests):
     x = torch.tensor(fractions, dtype=torch.float64)
     temperature, pressure = x.new_tensor(240.0), x.new_tensor(2e6)
     components = component_set(names, dtype=x.dtype, device="cpu")
     index = torch.arange(x.numel(), dtype=x.dtype)
     pairs = (index[:, None] - index).abs()
-    model = factory(components, kij=0.005 * pairs, lij=interaction * pairs if interaction else None)
+    kij = 0.005 * pairs
+    for factory, interaction in (
+        (peng_robinson_1978, 0.0),
+        (peng_robinson_1978, 0.012),
+        (soave_redlich_kwong, 0.012),
+    ):
+        with subtests.test(model=factory.__name__, lij=interaction):
+            lij = interaction * pairs if interaction else None
+            model = factory(components, kij=kij, lij=lij)
+            _check_tpd_curvature(model, temperature, pressure, x, has_interaction=lij is not None)
+
+
+def _check_tpd_curvature(model, temperature, pressure, x, *, has_interaction):
     attraction, covolume = model.pure_parameters(temperature)
     matrix = model.mixing.cross_a(attraction) * pressure / (R * temperature) ** 2
     pure_b = covolume * pressure / (R * temperature)
     z = model.select_z(temperature, pressure, x, "stable")
     excess = (
         -0.5 * (pure_b[:, None] + pure_b[None, :]) * model.mixing.lij
-        if interaction
+        if has_interaction
         else matrix.new_empty(0, 0)
     )
     actual = torch.from_numpy(
@@ -549,21 +557,27 @@ def test_optional_extension_and_explicit_numpy(selected, monkeypatch):
     assert selected() is solver._solve
 
 
-@pytest.mark.parametrize(
-    "factory", [tf.peng_robinson_1976, tf.peng_robinson_1978, tf.soave_redlich_kwong]
-)
 @pytest.mark.parametrize("n", [3, 5, 8])
-def test_search_consistency(selected, factory, n):
+def test_search_consistency(selected, n, subtests):
     components = tf.component_set(NAMES[:n], dtype=torch.float64, device="cpu")
-    model = factory(components)
-    constants = coefficients(model.constants)
+    search = selected()
     feed = np.full(n, 1.0 / n)
+    pairs = np.eye(n, k=1)
+    kij = 0.01 * pairs
+    lij = 0.015 * pairs
+    for factory in (tf.peng_robinson_1976, tf.peng_robinson_1978, tf.soave_redlich_kwong):
+        with subtests.test(model=factory.__name__):
+            model = factory(components)
+            _check_search(search, model, feed, kij, lij)
+
+
+def _check_search(search, model, feed, kij, lij):
+    n = feed.size
+    constants = coefficients(model.constants)
     inputs = tuple(
         x.numpy()
         for x in (model.critical_temperature, model.critical_pressure, model.acentric_factor)
     )
-    pairs = np.eye(n, k=1)
-    search = selected()
     for temperature, pressure, mode in (
         (235.0, 1e6, "flash"),
         (235.0, 1e6, "stability"),
@@ -572,14 +586,13 @@ def test_search_consistency(selected, factory, n):
         (300.0, 8e6, "decision"),
         (235.0, 1e6, "split"),
     ):
-        lij = 0.015 * pairs if mode == "split" else np.empty((0, 0))
         args = (
             temperature,
             pressure,
             feed,
             *inputs,
-            0.01 * pairs,
-            lij,
+            kij,
+            lij if mode == "split" else np.empty((0, 0)),
             mode,
             1e-10,
             100,
@@ -611,31 +624,30 @@ def test_explicit_numba_requires_dependencies(selected, monkeypatch):
         selected()
 
 
-@pytest.mark.parametrize(
-    "mode,limit,p",
-    [("split", 1, 1e6), ("stability", 1, 1e6), ("split", 100, 35e6), ("flash", 0, 1e6)],
-)
-def test_unresolved_search_rejects_incomplete_results(selected, mode, limit, p):
+def test_unresolved_search_rejects_incomplete_results(selected, subtests):
     components = tf.component_set(NAMES[:3], dtype=torch.float64, device="cpu")
     model = tf.peng_robinson_1978(components)
     pure = tuple(
         x.numpy()
         for x in (model.critical_temperature, model.critical_pressure, model.acentric_factor)
     )
+    feed = np.full(3, 1 / 3)
+    kij, lij = np.zeros((3, 3)), np.empty((0, 0))
+    constants = coefficients(model.constants)
     for search in {selected(), solver._solve}:
-        with pytest.raises((ValueError, ArithmeticError)):
-            search(
-                235.0,
-                p,
-                np.full(3, 1 / 3),
-                *pure,
-                np.zeros((3, 3)),
-                np.empty((0, 0)),
-                mode,
-                1e-10,
-                limit,
-                coefficients(model.constants),
-            )
+        for mode, limit, pressure in (
+            ("split", 1, 1e6),
+            ("stability", 1, 1e6),
+            ("split", 100, 35e6),
+            ("flash", 0, 1e6),
+        ):
+            with (
+                subtests.test(
+                    solver=search.__module__, mode=mode, iterations=limit, pressure=pressure
+                ),
+                pytest.raises((ValueError, ArithmeticError)),
+            ):
+                search(235.0, pressure, feed, *pure, kij, lij, mode, 1e-10, limit, constants)
 
 
 def test_trace_species_curvature(selected, monkeypatch, num_regression):

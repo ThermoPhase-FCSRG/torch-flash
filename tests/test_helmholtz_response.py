@@ -26,6 +26,17 @@ def _energy(model, t, volume, n):
     return model.gas_constant * t * total * model.alpha_residual(t, total / volume, n)
 
 
+def _energy_gradient_and_hessian(energy, amounts):
+    """Return the reference potentials and their Jacobian in one tensor evaluation."""
+
+    def gradient(q):
+        mu = torch.func.grad(energy)(q)
+        return mu, mu
+
+    matrix, mu = torch.func.jacfwd(gradient, has_aux=True)(amounts)
+    return mu, matrix
+
+
 def _properties(model, t, c):
     # Differentiate alpha at independent density and mole amounts. At fixed
     # volume, changing any n_i also changes rho by 1/V. This adds rho*alpha_rho
@@ -103,10 +114,15 @@ def test_joint_property_gradients(case, trainable):
     if not trainable:
         computed, target = _row(properties), _row(expected)
         basis = torch.eye(len(weights), dtype=t.dtype, device=t.device)
-        for weight in (weights, *basis):
+        seeds = torch.cat((weights[None, :], basis))
+        # Vectorize only the reference. Each actual call must still exercise
+        # the scalar terminal backward with the retained graph.
+        reference = torch.autograd.grad(
+            target, variables, seeds, is_grads_batched=True, retain_graph=True
+        )
+        for row, weight in enumerate(seeds):
             actual = torch.autograd.grad(computed, variables, weight, retain_graph=True)
-            reference = torch.autograd.grad(target, variables, weight, retain_graph=True)
-            torch.testing.assert_close(actual, reference, **_LIMITS)
+            torch.testing.assert_close(actual, tuple(r[row] for r in reference), **_LIMITS)
     torch.testing.assert_close(derivatives(properties), derivatives(expected), **_LIMITS)
 
 
@@ -122,10 +138,10 @@ def test_composition_operators_through_fourth_order(case):
     def energy(amounts):
         return _energy(model, t, volume, amounts)
 
-    hessian = torch.func.hessian(energy)(n)
+    potentials, hessian = _energy_gradient_and_hessian(energy, n)
     expected = hessian @ direction
     mu = model.residual_chemical_potentials(t, volume, n)
-    torch.testing.assert_close(mu, torch.func.grad(energy)(n), **_LIMITS)
+    torch.testing.assert_close(mu, potentials, **_LIMITS)
 
     def derivatives(product):
         # The first reverse pass covers every product component separately.
@@ -169,22 +185,29 @@ def test_density_product_pullback_in_all_coordinates(family):
     matrix = torch.func.hessian(lambda x: _energy(model, t, t.new_ones(()), x))(c)
     expected = matrix @ direction
     torch.testing.assert_close(product, expected, **_LIMITS)
+    # Both memory layouts must yield the same adjoint.
+    target = torch.autograd.grad(expected, inputs, seed)
+    transpose_product = matrix.T @ seed
     for weight in (seed.contiguous(), seed):
         actual = torch.autograd.grad(product, inputs, weight, retain_graph=True)
-        target = torch.autograd.grad(expected, inputs, weight, retain_graph=True)
         torch.testing.assert_close(actual, target, **_LIMITS)
-        torch.testing.assert_close(actual[2], matrix.T @ weight, **_LIMITS)
+        torch.testing.assert_close(actual[2], transpose_product, **_LIMITS)
 
     # With just the direction active the gradient is still H.T @ seed.
     lazy = (-direction.detach())._neg_view().requires_grad_()
     product = model.residual_helmholtz_density_hvp(t.detach(), c.detach(), lazy)
     torch.testing.assert_close(product, expected, **_LIMITS)
     (adjoint,) = torch.autograd.grad(product, lazy, (-seed)._neg_view())
-    torch.testing.assert_close(adjoint, matrix.T @ seed, **_LIMITS)
+    torch.testing.assert_close(adjoint, transpose_product, **_LIMITS)
 
 
-def test_fused_properties_broadcast_vmap_and_forward_ad():
-    model, t, c = _state()
+@pytest.fixture
+def gerg_state():
+    return _state()
+
+
+def test_fused_properties_broadcast_vmap_and_forward_ad(gerg_state):
+    model, t, c = gerg_state
     temperatures = torch.stack((t, t + 30))
     states = torch.stack((c, 1.5 * c, c.flip(0)))
     evaluate = model.residual_helmholtz_properties
@@ -203,8 +226,8 @@ def test_fused_properties_broadcast_vmap_and_forward_ad():
     torch.testing.assert_close(actual, target, **_LIMITS)
 
 
-def test_amount_operators_broadcast_and_shared_inputs():
-    model, t, c = _state()
+def test_amount_operators_broadcast_and_shared_inputs(gerg_state):
+    model, t, c = gerg_state
     volumes = c.new_tensor([[0.002], [0.005]])
     amounts = 0.002 * torch.stack((c, c.flip(0), 2 * c))
     directions = torch.stack((amounts[1], -amounts[0]))[:, None]
@@ -223,8 +246,9 @@ def test_amount_operators_broadcast_and_shared_inputs():
             def energy(x, v=volume):
                 return _energy(model, t, v, x)
 
-            torch.testing.assert_close(mu[i, j], torch.func.grad(energy)(n), **_LIMITS)
-            expected = torch.func.hessian(energy)(n) @ directions[i, 0]
+            potentials, hessian = _energy_gradient_and_hessian(energy, n)
+            torch.testing.assert_close(mu[i, j], potentials, **_LIMITS)
+            expected = hessian @ directions[i, 0]
             torch.testing.assert_close(product[i, j], expected, **_LIMITS)
 
     # One tensor feeds both the concentrations and direction slots.
@@ -256,13 +280,14 @@ def test_trainable_chemical_potential_and_response():
 
     mu = model.residual_chemical_potentials(t, volume, n)
     product = model.residual_helmholtz_hvp(t, volume, n, direction)
-    target = torch.func.grad(energy)(n), torch.func.hessian(energy)(n) @ direction
+    potentials, matrix = _energy_gradient_and_hessian(energy, n)
+    target = potentials, matrix @ direction
     torch.testing.assert_close((mu, product), target, **_LIMITS)
     torch.testing.assert_close(gradients(mu, product), gradients(*target), **_LIMITS)
 
 
-def test_helmholtz_operator_domains():
-    model, t, c = _state()
+def test_helmholtz_operator_domains(gerg_state):
+    model, t, c = gerg_state
     volume = t.new_tensor(0.001)
     n = c * volume
     for bad in (t * 0, -t, t * torch.nan, t * torch.inf):
@@ -287,8 +312,8 @@ def test_helmholtz_operator_domains():
 @pytest.mark.skipif(
     not hasattr(_helmholtz_cpu.Kernel, "operators"), reason="Requires native operator nodes"
 )
-def test_native_operator_hooks_reuse_and_version_checks():
-    model, t, c = _state()
+def test_native_operator_hooks_reuse_and_version_checks(gerg_state):
+    model, t, c = gerg_state
     c.requires_grad_()
     result = model.residual_helmholtz_properties(t, c)
     mu = result.chemical_potentials
@@ -311,9 +336,9 @@ def test_native_operator_hooks_reuse_and_version_checks():
         torch.autograd.grad(product, c, seeds[1])
 
 
-def test_portable_operators_and_legacy_dispatch(monkeypatch):
+def test_portable_operators_and_legacy_dispatch(gerg_state, monkeypatch):
     """Exercise the portable ABI even when CI runs without native wheels."""
-    model, t, c = _state()
+    model, t, c = gerg_state
     v = t.new_ones(())
     direction = c.new_tensor([-0.4, 0.1, 0.2])
     expected = _properties(model, t, c)
@@ -380,8 +405,8 @@ def test_portable_operators_and_legacy_dispatch(monkeypatch):
         torch.autograd.grad(result.pressure, c)
 
 
-def test_properties_preserve_overridden_residual_energy(monkeypatch):
-    model, t, c = _state()
+def test_properties_preserve_overridden_residual_energy(gerg_state, monkeypatch):
+    model, t, c = gerg_state
     volume = t.new_tensor(0.002)
     n = volume * c
     expected = _properties(model, t, c)
@@ -454,9 +479,9 @@ def test_pressure_adjoint_in_carbon_dioxide_rich_mixture():
 
 
 @pytest.mark.parametrize("emulate_bridge", [True, False])
-def test_retained_graph_accepts_mapped_and_dual_seeds(monkeypatch, emulate_bridge):
+def test_retained_graph_accepts_mapped_and_dual_seeds(gerg_state, monkeypatch, emulate_bridge):
     """A seed can become batched after the state graph has already been built."""
-    model, t, c = _state()
+    model, t, c = gerg_state
     v = t.new_tensor(1.0)
     direction = c.new_tensor([0.4, -0.2, 0.7])
     props = _properties(model, t, c)
@@ -507,8 +532,8 @@ def test_retained_graph_accepts_mapped_and_dual_seeds(monkeypatch, emulate_bridg
 
 
 @pytest.mark.skipif(_helmholtz_cpu.Kernel is None, reason="Requires a native forward call")
-def test_nested_backward_with_saved_tensor_hooks():
-    model, t, c = _state()
+def test_nested_backward_with_saved_tensor_hooks(gerg_state):
+    model, t, c = gerg_state
     v = t.new_tensor(1.0)
     c.requires_grad_()
     direction = c.new_tensor([0.4, -0.2, 0.7])
@@ -536,9 +561,9 @@ def test_nested_backward_with_saved_tensor_hooks():
 @pytest.mark.skipif(
     not hasattr(_helmholtz_cpu.Kernel, "operators"), reason="Requires native contractions"
 )
-def test_trace_pair_radial_and_transverse_responses():
+def test_trace_pair_radial_and_transverse_responses(gerg_state):
     """Two positive traces have a finite radial but singular transverse limit."""
-    model, t, _ = _state()
+    model, t, _ = gerg_state
     t = t.new_tensor(295.0)
 
     def contract(trace, step):
@@ -578,9 +603,9 @@ def test_fugacity_uses_amount_gradient_at_total_volume():
     )
 
 
-def test_cached_property_respects_energy_override(monkeypatch):
+def test_cached_property_respects_energy_override(gerg_state, monkeypatch):
     """An already cached bridge must honor a user-defined residual energy."""
-    model, t, c = _state()
+    model, t, c = gerg_state
     expected = _properties(model, t, c)
 
     class Cached:

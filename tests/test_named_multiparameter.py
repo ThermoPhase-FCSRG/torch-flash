@@ -189,30 +189,6 @@ def test_ideal_cp0_parser_covers_all_exponents():
 
 
 @pytest.mark.parametrize("factory", FACTORIES)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_independent_parameters_buffers_and_gradients(factory, dtype):
-    names = ("CO2", "CH4")
-    fixed = factory(names, dtype=dtype, device="cpu")
-    trained = factory(names, dtype=dtype, device="cpu", trainable=True)
-    expected = fixed.state_dict()
-    for key, value in trained.state_dict().items():
-        assert value.dtype == dtype and value.data_ptr() != expected[key].data_ptr()
-        torch.testing.assert_close(value, expected[key], atol=0, rtol=0, equal_nan=True)
-    z = torch.tensor([0.4, 0.6], dtype=dtype)
-    pressure = trained.pressure(z.new_tensor(320.0), z.new_tensor(1e-3), z)
-    pressure.backward()
-    for parameter in (trained.pure_n, trained.beta_temperature):
-        assert torch.isfinite(parameter.grad).all() and torch.count_nonzero(parameter.grad)
-    with torch.no_grad():
-        trained.pure_n.zero_()
-        trained.departure_n.zero_()
-        trained.beta_temperature.zero_()
-        trained.critical_temperature.zero_()
-    fresh = factory(names, dtype=dtype, device="cpu")
-    torch.testing.assert_close(fresh.state_dict(), expected, atol=0, rtol=0, equal_nan=True)
-
-
-@pytest.mark.parametrize("factory", FACTORIES)
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
 def test_full_pair_tables_match_source_in_both_orders(factory, dtype):
     model = factory(dtype=dtype, device="cpu")
@@ -250,16 +226,45 @@ def test_custom_pair_values_are_read_even_with_the_same_identifier():
         gerg2008(names, parameter_set=replace(parameters, parameters=data))
 
 
-def test_packed_coefficient_bank(num_regression):
+def _check_independent_parameters(factory, dtype):
+    names = ("CO2", "CH4")
+    fixed = factory(names, dtype=dtype, device="cpu")
+    trained = factory(names, dtype=dtype, device="cpu", trainable=True)
+    expected = fixed.state_dict()
+    for key, value in trained.state_dict().items():
+        assert value.dtype == dtype and value.data_ptr() != expected[key].data_ptr()
+        torch.testing.assert_close(value, expected[key], atol=0, rtol=0, equal_nan=True)
+    z = torch.tensor([0.4, 0.6], dtype=dtype)
+    pressure = trained.pressure(z.new_tensor(320.0), z.new_tensor(1e-3), z)
+    pressure.backward()
+    for parameter in (trained.pure_n, trained.beta_temperature):
+        assert torch.isfinite(parameter.grad).all() and torch.count_nonzero(parameter.grad)
+    with torch.no_grad():
+        trained.pure_n.zero_()
+        trained.departure_n.zero_()
+        trained.beta_temperature.zero_()
+        trained.critical_temperature.zero_()
+    fresh = factory(names, dtype=dtype, device="cpu")
+    torch.testing.assert_close(fresh.state_dict(), expected, atol=0, rtol=0, equal_nan=True)
+    return fixed
+
+
+def test_packed_coefficient_bank(num_regression, subtests):
+    """Check buffer ownership, trainable gradients and the unmodified coefficients."""
     # Each column contains the same directional binary selection in all three
     # models. These are input coefficients, independent of the EOS solver.
     columns = {}
     for factory in FACTORIES:
-        model = factory(("CO2", "CH4"), dtype=torch.float64, device="cpu")
-        for key in ("beta_temperature", "gamma_temperature", "beta_volume", "gamma_volume"):
-            columns[f"{factory.__name__}_{key}"] = getattr(model, key).flatten().numpy()
-        for key in ("pure_n", "pure_d", "pure_t", "pure_decay"):
-            columns[f"{factory.__name__}_{key}"] = getattr(model, key)[:, :2].flatten().numpy()
+        with subtests.test(model=factory.__name__, dtype="float32"):
+            _check_independent_parameters(factory, torch.float32)
+        # Use the unmodified float64 instance as the source of the snapshot.
+        with subtests.test(model=factory.__name__, dtype="float64"):
+            model = _check_independent_parameters(factory, torch.float64)
+            for key in ("beta_temperature", "gamma_temperature", "beta_volume", "gamma_volume"):
+                columns[f"{factory.__name__}_{key}"] = getattr(model, key).flatten().numpy()
+            for key in ("pure_n", "pure_d", "pure_t", "pure_decay"):
+                columns[f"{factory.__name__}_{key}"] = getattr(model, key)[:, :2].flatten().numpy()
+    assert len(columns) == 8 * len(FACTORIES)
     num_regression.check(columns, default_tolerance={"rtol": 1e-15, "atol": 0.0})
 
 

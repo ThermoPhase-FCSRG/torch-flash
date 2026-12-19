@@ -324,17 +324,17 @@ def test_generalized_rachford_rice_recovers_three_phase_balance():
     )
 
 
-@pytest.mark.parametrize(
-    ("composition", "k_values", "message"),
-    [
-        (torch.ones((1, 2)), torch.ones((2, 2)), "composition vector"),
-        (torch.ones(2), torch.ones((2, 3)), "component dimension"),
-        (torch.ones(2), torch.tensor([[1.0, 0.0]]), "positive"),
-    ],
-)
-def test_generalized_rachford_rice_validation(composition, k_values, message):
-    with pytest.raises(ValueError, match=message):
-        solve_generalized_rachford_rice(composition, k_values)
+def test_generalized_rachford_rice_validation(subtests):
+    feed = torch.ones(2)
+    with subtests.test(feed="matrix"), pytest.raises(ValueError, match="composition vector"):
+        solve_generalized_rachford_rice(feed[None], torch.ones((2, 2)))
+    with (
+        subtests.test(k_values="wrong size"),
+        pytest.raises(ValueError, match="component dimension"),
+    ):
+        solve_generalized_rachford_rice(feed, torch.ones((2, 3)))
+    with subtests.test(k_values="zero"), pytest.raises(ValueError, match="positive"):
+        solve_generalized_rachford_rice(feed, torch.tensor([[1.0, 0.0]]))
 
 
 def test_generalized_rachford_rice_linear_solve_fallback(monkeypatch):

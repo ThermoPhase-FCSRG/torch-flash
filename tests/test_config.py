@@ -175,9 +175,9 @@ def test_interop_threads_are_applied_once_and_fail_clearly(monkeypatch):
         configure(num_interop_threads=state["threads"] + 1)
 
 
-@pytest.mark.parametrize(
-    ("arguments", "message"),
-    [
+def test_invalid_runtime_configuration(subtests):
+    initial = get_config()
+    invalid_options = [
         ({"dtype": torch.float16}, "float32 or torch.float64"),
         ({"num_threads": 0}, "positive integer"),
         ({"num_threads": True}, "positive integer"),
@@ -190,11 +190,13 @@ def test_interop_threads_are_applied_once_and_fail_clearly(monkeypatch):
         ),
         ({"device": "meta"}, "unsupported"),
         ({"device": "not-a-device"}, "invalid PyTorch device"),
-    ],
-)
-def test_invalid_runtime_configuration(arguments, message):
-    with pytest.raises(ValueError, match=message):
-        configure(**arguments)
+    ]
+    for arguments, message in invalid_options:
+        with subtests.test(**arguments):
+            with pytest.raises(ValueError, match=message):
+                configure(**arguments)
+            # Rejected updates must not affect subsequent calls.
+            assert get_config() == initial
 
 
 def test_device_selection_and_unavailable_device_errors(monkeypatch):

@@ -371,8 +371,7 @@ def test_compiled_pressure_and_gradient_reject_invalid_volume(binary_model, two_
         worker.submit(check_volumes, gradient).result()
 
 
-@pytest.mark.parametrize("phase", ["liquid", "vapor", "stable"])
-def test_phase_properties_share_one_root_solve(binary_components, monkeypatch, phase):
+def test_phase_properties_share_one_root_solve(binary_components, monkeypatch, subtests):
     from unittest.mock import Mock
 
     from torch_flash import ChemicalState, phase_properties, state_derivatives
@@ -385,17 +384,20 @@ def test_phase_properties_share_one_root_solve(binary_components, monkeypatch, p
     )
     solve = Mock(wraps=model._z_factors_from_dimensionless)
     monkeypatch.setattr(model, "_z_factors_from_dimensionless", solve)
-    values = phase_properties(model, state, phase, caloric=False)
-    solve.assert_called_once()
-    solve.reset_mock()
-    state_derivatives(model, state, phase)
-    solve.assert_called_once()
-    args = temperature, pressure, state.composition, phase
-    torch.testing.assert_close(values.compressibility_factor, model.select_z(*args))
-    torch.testing.assert_close(values.molar_volume, model.molar_volume(*args))
-    torch.testing.assert_close(
-        values.log_fugacity_coefficients, model.log_fugacity_coefficients(*args)
-    )
+    for phase in ("liquid", "vapor", "stable"):
+        with subtests.test(phase=phase):
+            solve.reset_mock()
+            values = phase_properties(model, state, phase, caloric=False)
+            solve.assert_called_once()
+            solve.reset_mock()
+            state_derivatives(model, state, phase)
+            solve.assert_called_once()
+            args = temperature, pressure, state.composition, phase
+            torch.testing.assert_close(values.compressibility_factor, model.select_z(*args))
+            torch.testing.assert_close(values.molar_volume, model.molar_volume(*args))
+            torch.testing.assert_close(
+                values.log_fugacity_coefficients, model.log_fugacity_coefficients(*args)
+            )
 
 
 def test_cubic_yaml_and_explicit_parameter_apis():
@@ -414,23 +416,22 @@ def test_cubic_yaml_and_explicit_parameter_apis():
     assert constants.parameter_set == "cubic.pr-1978"
 
 
-@pytest.mark.parametrize(
-    ("mutator", "match"),
-    [
+def test_custom_cubic_parameter_validation(subtests):
+    original = load_model_parameters("pr78")
+    for mutate, match in (
         (lambda data: data.pop("alpha"), "alpha"),
         (lambda data: data["alpha"].update(kind="bad"), "alpha kind"),
         (lambda data: data["alpha"]["low"].update(coefficients=[1.0]), "length 3"),
         (lambda data: data["alpha"]["high"].update(coefficients=[1.0]), "length 4"),
         (lambda data: data["alpha"].pop("switch_acentric_factor"), "switch"),
         (lambda data: data.update(omega_a="bad"), "must be numeric"),
-    ],
-)
-def test_custom_cubic_parameter_validation(mutator, match):
-    data = load_model_parameters("pr78").as_dict()
-    mutator(data)
-    parameter_set = ModelParameterSet("custom.pr", "cubic", "custom", "1", data)
-    with pytest.raises(ParameterDatabaseError, match=match):
-        cubic_constants(parameter_set)
+    ):
+        with subtests.test(condition=match):
+            data = original.as_dict()
+            mutate(data)
+            parameter_set = ModelParameterSet("custom.pr", "cubic", "custom", "1", data)
+            with pytest.raises(ParameterDatabaseError, match=match):
+                cubic_constants(parameter_set)
 
 
 def test_cubic_parameter_kind_and_alpha_errors():

@@ -192,31 +192,27 @@ def test_friction_theory_validation_paths(monkeypatch):
         )
 
 
-@pytest.mark.parametrize(
-    ("temperature", "pressure", "expected"),
-    [
-        (300.0, 1.0e5, 1.1257424092147265e-5),
-        (300.0, 1.0e7, 1.3985981420095590e-5),
-        (200.0, 5.0e6, 1.0817631902125182e-5),
-        (400.0, 2.0e7, 1.8367241007012082e-5),
-    ],
-)
-def test_methane_reference_against_frozen_independent_values(
-    temperature,
-    pressure,
-    expected,
-):
-    state_temperature = torch.tensor(temperature, dtype=DTYPE)
-    state_pressure = torch.tensor(pressure, dtype=DTYPE)
-    density = methane_bwr_density(state_temperature, state_pressure)
+def test_methane_reference_against_frozen_independent_values():
+    # One batched density scan across four T,P states. Each row must recover
+    # its own pressure and independent reference viscosity.
+    temperature, pressure, expected = torch.tensor(
+        [
+            (300.0, 1.0e5, 1.1257424092147265e-5),
+            (300.0, 1.0e7, 1.3985981420095590e-5),
+            (200.0, 5.0e6, 1.0817631902125182e-5),
+            (400.0, 2.0e7, 1.8367241007012082e-5),
+        ],
+        dtype=DTYPE,
+    ).unbind(dim=1)
+    density = methane_bwr_density(temperature, pressure)
     torch.testing.assert_close(
-        methane_bwr_pressure(state_temperature, density),
-        state_pressure / 101_325.0,
+        methane_bwr_pressure(temperature, density),
+        pressure / 101_325.0,
         rtol=2.0e-11,
         atol=1.0e-10,
     )
-    viscosity = methane_viscosity(state_temperature, density)
-    assert float(viscosity) == pytest.approx(expected, rel=2.0e-12)
+    viscosity = methane_viscosity(temperature, density)
+    assert viscosity.tolist() == pytest.approx(expected.tolist(), rel=2.0e-12)
 
 
 def test_methane_density_liquid_branch_autodiff_and_early_stop(monkeypatch):

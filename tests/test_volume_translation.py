@@ -24,7 +24,8 @@ from torch_flash.constants import R
 from torch_flash.exceptions import InvalidStateError, ParameterDatabaseError
 
 
-def _pedersen_light_components() -> ComponentSet:
+@pytest.fixture(scope="module")
+def pedersen_light_components() -> ComponentSet:
     return ComponentSet(
         (
             "nitrogen",
@@ -86,25 +87,25 @@ def test_volume_translation_value_object():
     torch.testing.assert_close(constant.temperature_slope, torch.zeros_like(reference))
 
 
-@pytest.mark.parametrize(
-    ("reference", "slope", "temperature", "error"),
-    [
-        (torch.ones((1, 1)), torch.ones((1, 1)), 300.0, ValueError),
-        (torch.ones(2), torch.ones(1), 300.0, ValueError),
-        (torch.tensor([float("nan")]), torch.zeros(1), 300.0, ValueError),
-        (torch.ones(1, dtype=torch.int64), torch.zeros(1, dtype=torch.int64), 300.0, TypeError),
-        (torch.ones(1), torch.zeros(1, dtype=torch.float64), 300.0, ValueError),
-        (torch.ones(1), torch.zeros(1), float("inf"), ValueError),
-        (torch.ones(1), torch.zeros(1), 0.0, ValueError),
-    ],
-)
-def test_volume_translation_value_errors(reference, slope, temperature, error):
-    with pytest.raises(error):
-        VolumeTranslation(reference, slope, temperature)
+def test_volume_translation_value_errors(subtests):
+    shift, slope = torch.ones(1), torch.zeros(1)
+    integer = torch.ones(1, dtype=torch.int64)
+    invalid = (
+        (shift[None], shift[None], 300.0, ValueError, "one-dimensional"),
+        (torch.ones(2), shift, 300.0, ValueError, "must match"),
+        (torch.full_like(shift, float("nan")), slope, 300.0, ValueError, "finite"),
+        (integer, slope.to(integer), 300.0, TypeError, "floating dtype"),
+        (shift, slope.double(), 300.0, ValueError, "share dtype"),
+        (shift, slope, float("inf"), ValueError, "reference_temperature must be finite"),
+        (shift, slope, 0.0, ValueError, "reference_temperature must be positive"),
+    )
+    for reference, coefficient, temperature, error, message in invalid:
+        with subtests.test(msg=message), pytest.raises(error, match=message):
+            VolumeTranslation(reference, coefficient, temperature)
 
 
-def test_pedersen_correlations_reproduce_light_hydrocarbon_table():
-    components = _pedersen_light_components()
+def test_pedersen_correlations_reproduce_light_hydrocarbon_table(pedersen_light_components):
+    components = pedersen_light_components
     rackett = rackett_compressibility_factor(components.acentric_factor)
     torch.testing.assert_close(
         rackett,
@@ -157,8 +158,8 @@ def test_pedersen_correlations_reproduce_light_hydrocarbon_table():
         )
 
 
-def test_pedersen_hexane_figure_4_7_volume():
-    components = _pedersen_light_components()
+def test_pedersen_hexane_figure_4_7_volume(pedersen_light_components):
+    components = pedersen_light_components
     hexane = ComponentSet(
         ("c6",),
         components.critical_temperature[-1:],
@@ -298,16 +299,24 @@ def test_density_matched_translation_and_errors():
         density_matched_translation(eos_volume, molar_mass, torch.tensor([0.0]))
 
 
-def test_pedersen_temperature_dependent_density_targets():
-    components = component_set(("n_decane",), dtype=torch.float64)
-    parent = soave_redlich_kwong(components)
-    density_at_288 = torch.tensor([734.2], dtype=torch.float64)
-    translation = pedersen_temperature_dependent_translation(
-        parent,
-        density_at_288,
-        pressure=1.0e5,
+@pytest.fixture(scope="module")
+def decane_components():
+    return component_set(("n_decane",), dtype=torch.float64)
+
+
+@pytest.fixture(scope="module")
+def decane_translation(decane_components):
+    """Fixed SRK translation fitted to the n-decane density at 288.15 K."""
+    parent = soave_redlich_kwong(decane_components)
+    return pedersen_temperature_dependent_translation(
+        parent, torch.tensor([734.2], dtype=torch.float64), pressure=1.0e5
     )
-    translated = soave_redlich_kwong(components, volume_translation=translation)
+
+
+def test_pedersen_temperature_dependent_density_targets(decane_translation, decane_components):
+    components = decane_components
+    density_at_288 = torch.tensor([734.2], dtype=torch.float64)
+    translated = soave_redlich_kwong(components, volume_translation=decane_translation)
     composition = torch.ones(1, dtype=torch.float64)
     pressure = torch.tensor(1.0e5, dtype=torch.float64)
     densities = []
@@ -321,8 +330,8 @@ def test_pedersen_temperature_dependent_density_targets():
     torch.testing.assert_close(densities[1], target[0])
 
 
-def test_pedersen_temperature_dependent_input_errors():
-    decane = component_set(("n_decane",), dtype=torch.float64)
+def test_pedersen_temperature_dependent_input_errors(decane_components):
+    decane = decane_components
     model = soave_redlich_kwong(decane)
     with pytest.raises(ValueError, match="one value"):
         pedersen_temperature_dependent_translation(model, torch.ones(2))
@@ -454,14 +463,12 @@ def test_whitson_translation_against_segovia_methane_decane_density(
     assert pr_translated_aad < pr_parent_aad
 
 
-def test_temperature_dependent_translation_pressure_and_fugacity_identities():
-    components = component_set(("n_decane",), dtype=torch.float64)
+def test_temperature_dependent_translation_pressure_and_fugacity_identities(
+    decane_translation, decane_components
+):
+    components = decane_components
     parent = soave_redlich_kwong(components)
-    translation = pedersen_temperature_dependent_translation(
-        parent,
-        torch.tensor([734.2], dtype=torch.float64),
-        pressure=1.0e5,
-    )
+    translation = decane_translation
     model = soave_redlich_kwong(components, volume_translation=translation)
     temperature = torch.tensor(330.0, dtype=torch.float64)
     pressure = torch.tensor(5.0e6, dtype=torch.float64)
@@ -501,7 +508,7 @@ def test_temperature_dependent_translation_pressure_and_fugacity_identities():
     torch.testing.assert_close(log_phi_difference, expected)
 
 
-def test_volume_translation_parameter_source_errors():
+def test_volume_translation_parameter_source_errors(decane_components):
     with pytest.raises(ParameterDatabaseError, match="not 'volume_translation'"):
         rackett_compressibility_factor(
             torch.tensor([0.1]),
@@ -549,7 +556,7 @@ def test_volume_translation_parameter_source_errors():
             }
         },
     )
-    decane = component_set(("n_decane",), dtype=torch.float64)
+    decane = decane_components
     with pytest.raises(ParameterDatabaseError, match="reference_temperature"):
         pedersen_temperature_dependent_translation(
             soave_redlich_kwong(decane),

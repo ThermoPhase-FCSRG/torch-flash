@@ -31,6 +31,12 @@ def _point(n):
     )
 
 
+@pytest.fixture(scope="module")
+def adjoint_points():
+    """Share read-only inputs while each test builds its own models and derivative graphs."""
+    return {n: _point(n) for n in (2, 4)}
+
+
 def _solve(factory, components, mode, t, p, feed, tc, pc, omega, kij, lij):
     # Scale derivatives to order-one inputs and vary all raw pairs separately.
     t, p, tc, pc = 300 * t, 1e6 * p, 300 * tc, 1e6 * pc
@@ -47,13 +53,18 @@ def _solve(factory, components, mode, t, p, feed, tc, pc, omega, kij, lij):
 
 
 @pytest.mark.parametrize("factory", [tf.peng_robinson_1978, tf.soave_redlich_kwong])
-@pytest.mark.parametrize("mode", ["flash", "stability"])
 @pytest.mark.parametrize("n", [2, 4])
-def test_total_derivative_of_complete_equilibrium_is_zero(n, mode, factory):
-    components, point = _point(n)
+def test_total_derivative_of_complete_equilibrium_is_zero(n, factory, subtests, adjoint_points):
+    components, point = adjoint_points[n]
+    for mode in ("flash", "stability"):
+        with subtests.test(mode=mode):
+            _check_equilibrium_conditions(components, point, mode, factory)
 
-    def residual(*args):
-        model, t, p, feed, rows = _solve(factory, components, mode, *args)
+
+def _check_equilibrium_conditions(components, point, mode, factory):
+    n = components.ncomponents
+
+    def equations(model, t, p, feed, rows):
         if n == 2:
             u, z, *_, b, h = rows.unbind(1)
             x = torch.stack((u, 1 - u), 1)
@@ -90,16 +101,20 @@ def test_total_derivative_of_complete_equilibrium_is_zero(n, mode, factory):
             )
         return torch.cat(conditions)
 
+    model, t, p, feed, rows = _solve(factory, components, mode, *point)
+    assert equations(model, t, p, feed, rows).abs().max() < 3e-12
+    if factory is tf.peng_robinson_1978 and mode == "flash":
+        _check_phase_table(n, t, p, rows)
+
     # F(q(theta), theta) = 0 implies F_q q_theta + F_theta = 0.
-    assert residual(*point).abs().max() < 3e-12
+    def residual(*args):
+        return equations(*_solve(factory, components, mode, *args))
+
     for derivative in torch.func.jacrev(residual, argnums=tuple(range(len(point))))(*point):
         assert derivative.abs().max() < 3e-11
 
 
-@pytest.mark.parametrize("n", [2, 4])
-def test_phase_table_gradients_and_curvature_match_direct_autodiff(n):
-    components, point = _point(n)
-    _, t, p, _, rows = _solve(tf.peng_robinson_1978, components, "flash", *point)
+def _check_phase_table(n, t, p, rows):
     args = (t, p, rows)
 
     def direct(temperature, pressure, values):
@@ -118,10 +133,10 @@ def test_phase_table_gradients_and_curvature_match_direct_autodiff(n):
         )
 
 
-def test_cubic_adjoint_regression(num_regression):
+def test_cubic_adjoint_regression(num_regression, adjoint_points):
     derivatives = []
     for n in (2, 4):
-        components, point = _point(n)
+        components, point = adjoint_points[n]
         for mode in ("flash", "stability"):
 
             def loss(*args, components=components, mode=mode):

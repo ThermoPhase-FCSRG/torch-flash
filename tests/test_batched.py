@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -82,51 +82,28 @@ def test_batched_tangent_plane_stability_matches_scalar_classification(
     assert batched_custom.iterations == 1
 
 
-@pytest.mark.parametrize(
-    ("trials", "match"),
-    [
-        (torch.ones((2, 3), dtype=torch.float64), "component count"),
-        (torch.ones((1, 2, 2), dtype=torch.float64), "shape"),
-        (torch.ones(2, dtype=torch.float64), "shape"),
-        (torch.tensor([[0.5, -0.5]], dtype=torch.float64), "nonnegative"),
-        (torch.zeros((1, 2), dtype=torch.float64), "positive sum"),
-    ],
-)
-def test_batched_tangent_plane_stability_rejects_invalid_trials(
-    binary_model,
-    two_phase_state,
-    trials,
-    match,
+def test_batched_tangent_plane_stability_validates_inputs(
+    binary_model, single_state_batch, subtests
 ):
+    temperature = single_state_batch.temperature
     state = ChemicalState(
-        two_phase_state.temperature.repeat(2),
-        two_phase_state.pressure.repeat(2),
-        two_phase_state.composition,
+        temperature.repeat(2),
+        single_state_batch.pressure.repeat(2),
+        single_state_batch.composition,
     )
-    with pytest.raises(ValueError, match=match):
-        batched_tangent_plane_stability(
-            binary_model,
-            state,
-            initial_compositions=trials,
-        )
+    for trial, message in (
+        (temperature.new_ones((2, 3)), "component count"),
+        (temperature.new_ones((1, 2, 2)), "shape"),
+        (temperature.new_ones((2,)), "shape"),
+        (temperature.new_tensor([[0.5, -0.5]]), "nonnegative"),
+        (temperature.new_zeros((1, 2)), "positive sum"),
+    ):
+        with subtests.test(initial_compositions=trial), pytest.raises(ValueError, match=message):
+            batched_tangent_plane_stability(binary_model, state, initial_compositions=trial)
 
-
-@pytest.mark.parametrize(
-    ("keyword", "value", "match"),
-    [
-        ("tolerance", 0.0, "tolerance"),
-        ("max_iterations", 0, "max_iterations"),
-    ],
-)
-def test_batched_tangent_plane_stability_rejects_invalid_controls(
-    binary_model,
-    single_state_batch,
-    keyword,
-    value,
-    match,
-):
-    with pytest.raises(ValueError, match=match):
-        batched_tangent_plane_stability(binary_model, single_state_batch, **{keyword: value})
+    for field, value in (("tolerance", 0.0), ("max_iterations", 0)):
+        with subtests.test(control=field), pytest.raises(ValueError, match=field):
+            batched_tangent_plane_stability(binary_model, single_state_batch, **{field: value})
 
 
 def _model(components, rule):
@@ -150,16 +127,15 @@ def _model(components, rule):
 
 
 @pytest.mark.parametrize("rule", ["quadratic", "temperature", "predictive", "activity"])
-@pytest.mark.parametrize("operation", ["stability", "substitution", "newton"])
-def test_batch_matches_separate_phases_and_gradients(
-    binary_components, monkeypatch, rule, operation
-):
+def test_batch_matches_separate_phases_and_gradients(binary_components, rule, subtests):
     model = _model(binary_components, rule)
     temperature = torch.tensor([264.0, 270.0, 279.0], dtype=torch.float64, requires_grad=True)
     pressure = temperature.new_tensor([2.5e6, 3.0e6, 3.1e6], requires_grad=True)
     feed = temperature.new_tensor([[0.45, 0.55], [0.5, 0.5], [0.55, 0.45]], requires_grad=True)
 
-    def solve():
+    def solve(operation):
+        # Keep the same fitted parameters and leaf inputs for a mixing rule.
+        # Rebuild the normalized feed so each backward pass owns its graph.
         state = ChemicalState(temperature, pressure, feed)
         if operation == "stability":
             result = batched_tangent_plane_stability(model, state, max_iterations=5)
@@ -180,23 +156,27 @@ def test_batch_matches_separate_phases_and_gradients(
         inputs = (temperature, pressure, feed, *model.parameters())
         return vars(result), torch.autograd.grad(value.sum(), inputs)
 
-    actual, actual_grad = solve()
-    # An instance override must still receive individual phase requests.
-    calls = []
     original = model.log_fugacity_coefficients
+    calls = []
 
     def separate(t, p, x, phase):
         calls.append((t.shape, p.shape, x.shape))
         return original(t, p, x, phase)
 
-    monkeypatch.setattr(model, "log_fugacity_coefficients", separate)
-    expected, expected_grad = solve()
-    assert len(calls) > 2
-    if operation == "stability":
-        assert calls[0] == ((3,), (3,), (3, 2))
-        assert calls[1] == ((3, 1), (3, 1), (3, 5, 2))
-    torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-11, atol=2e-13)
+    for operation in ("stability", "substitution", "newton"):
+        with subtests.test(operation=operation):
+            actual, actual_grad = solve(operation)
+            # An instance override must still receive individual phase requests.
+            # Restore class dispatch before starting the next solver.
+            calls.clear()
+            with patch.object(model, "log_fugacity_coefficients", separate):
+                expected, expected_grad = solve(operation)
+            assert len(calls) > 2
+            if operation == "stability":
+                assert calls[0] == ((3,), (3,), (3, 2))
+                assert calls[1] == ((3, 1), (3, 1), (3, 5, 2))
+            torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+            torch.testing.assert_close(actual_grad, expected_grad, rtol=1e-11, atol=2e-13)
 
 
 def test_predictive_cross_terms_are_local_to_one_solve(binary_components, monkeypatch):

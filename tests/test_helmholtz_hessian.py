@@ -32,7 +32,8 @@ def _tensor_model(model):
     return reference
 
 
-def _functions(case, method, *, absent=False, coupled=False):
+def _state_responses(case, *, absent=False):
+    """Bind the same coefficients and state to all four scalar responses."""
     factory, names, temperature, density, amounts = case
     model = factory(names, dtype=torch.float64, device="cpu")
     reference = _tensor_model(model)
@@ -42,13 +43,13 @@ def _functions(case, method, *, absent=False, coupled=False):
         # unique limiting Hessian. Compare the tensor masking convention.
         point[3:-1] = 0
     total = point[2:].sum()
-    coordinate = density
-    if method == "pressure":
-        coordinate = 1 / density
-    elif method == "residual_helmholtz_rt":
-        coordinate = total / density
 
-    def response(eos, q):
+    def response(eos, method, q, *, coupled=False):
+        coordinate = density
+        if method == "pressure":
+            coordinate = 1 / density
+        elif method == "residual_helmholtz_rt":
+            coordinate = total / density
         # The first two variables scale T and the method's density or volume.
         # The remaining coordinates are independent mole amounts.
         t, y, n = temperature * q[0], coordinate * q[1], q[2:]
@@ -60,7 +61,8 @@ def _functions(case, method, *, absent=False, coupled=False):
         value = getattr(eos, method)(t, y, n)
         return value / 1e7 if method == "pressure" else value
 
-    return partial(response, model), partial(response, reference), point
+    for method in _METHODS:
+        yield method, partial(response, model, method), partial(response, reference, method), point
 
 
 def _hessian(evaluate, point):
@@ -76,11 +78,7 @@ def _hessian(evaluate, point):
     return gradient.detach(), hessian
 
 
-@pytest.mark.parametrize("case", _CASES)
-@pytest.mark.parametrize("method", _METHODS)
-@pytest.mark.parametrize("absent", [False, True])
-def test_batched_second_cotangents_and_scaling(case, method, absent):
-    evaluate, reference, point = _functions(case, method, absent=absent)
+def _check_hessian_scaling(method, evaluate, reference, point):
     gradient, hessian = _hessian(evaluate, point)
     expected = torch.func.hessian(reference)(point)
     torch.testing.assert_close(hessian, expected, rtol=5e-12, atol=2e-12)
@@ -98,29 +96,33 @@ def test_batched_second_cotangents_and_scaling(case, method, absent):
         direction[:2] = 0
         target[2:] = -gradient[2:]
     torch.testing.assert_close(hessian @ direction, target, rtol=5e-12, atol=2e-12)
+    return hessian
+
+
+@pytest.mark.parametrize("case", _CASES, ids=["gerg", "eoscg"])
+def test_hessian_with_absent_species(case, subtests):
+    for method, evaluate, reference, point in _state_responses(case, absent=True):
+        with subtests.test(method=method):
+            _check_hessian_scaling(method, evaluate, reference, point)
 
 
 def _tangent(function, direction, point):
     return torch.func.jvp(function, (point,), (direction,))[1]
 
 
-@pytest.mark.parametrize("case", _CASES)
-@pytest.mark.parametrize("method", _METHODS)
-def test_mixed_higher_derivatives_with_nonlinear_cotangent(case, method):
-    evaluate, reference, point = _functions(case, method, coupled=True)
+def _check_nonlinear_cotangent(evaluate, reference, point, order):
     q = point.clone().requires_grad_()
-    value = evaluate(q)
+    value = evaluate(q, coupled=True)
     # Use the exact derivative of the outer loss as a nonconstant seed.
     seed = value.sin() + value.square()
     (actual,) = torch.autograd.grad(value, q, seed, create_graph=True)
 
     def loss(current):
-        v = reference(current)
+        v = reference(current, coupled=True)
         return -v.cos() + v.pow(3) / 3
 
     expected = torch.func.grad(loss)
     direction = torch.linspace(-0.13, 0.21, point.numel(), dtype=point.dtype)
-    order = 4 if method == "alpha_residual" and case[0] is gerg2008 else 3
     for degree in range(2, order + 1):
         mixed = direction.roll(degree)
         (actual,) = torch.autograd.grad(actual, q, mixed, create_graph=degree < order)
@@ -128,13 +130,19 @@ def test_mixed_higher_derivatives_with_nonlinear_cotangent(case, method):
     torch.testing.assert_close(actual, expected(point), rtol=5e-12, atol=2e-12)
 
 
-def test_helmholtz_hessian_regression(num_regression):
+def test_helmholtz_hessian_regression(num_regression, subtests):
+    """Use the same checked Hessian for homogeneity, symmetry and the frozen bank."""
     rows = []
     for case in _CASES:
-        for method in _METHODS:
-            evaluate, _, point = _functions(case, method)
-            _, hessian = _hessian(evaluate, point)
-            rows.append(hessian[[0, 0, 0, 1, 1, 2, 2], [0, 1, 2, 1, 2, 2, 3]])
+        factory = case[0]
+        for method, evaluate, reference, point in _state_responses(case):
+            with subtests.test(model=factory.__name__, method=method):
+                hessian = _check_hessian_scaling(method, evaluate, reference, point)
+                rows.append(hessian[[0, 0, 0, 1, 1, 2, 2], [0, 1, 2, 1, 2, 2, 3]])
+            with subtests.test(model=factory.__name__, method=method, coupled=True):
+                order = 4 if method == "alpha_residual" and factory is gerg2008 else 3
+                _check_nonlinear_cotangent(evaluate, reference, point, order)
+    assert len(rows) == len(_CASES) * len(_METHODS)
     fields = ("TT", "Ty", "Tn1", "yy", "yn1", "n1n1", "n1n2")
     num_regression.check(
         dict(zip(fields, torch.stack(rows).T.numpy(), strict=True)),
@@ -142,7 +150,8 @@ def test_helmholtz_hessian_regression(num_regression):
     )
 
 
-def _co2_cancellation_state():
+@pytest.fixture
+def co2_cancellation_state():
     """Study 41 case 74. Independent 85-digit result from verify_helmholtz_curvature.py."""
     model = eoscg2021(("carbon_dioxide", "hydrogen", "water"), dtype=torch.float64, device="cpu")
     t = torch.tensor(390.0, dtype=torch.float64)
@@ -153,11 +162,11 @@ def _co2_cancellation_state():
     return model, t, rho, x, expected
 
 
-def test_native_temperature_curvature_near_cancellation():
+def test_native_temperature_curvature_near_cancellation(co2_cancellation_state):
     kernel = _helmholtz_cpu.Kernel
     if not getattr(kernel, "supports_hessians", False):
         pytest.skip("Requires native Hessian kernels")
-    model, t, rho, x, expected = _co2_cancellation_state()
+    model, t, rho, x, expected = co2_cancellation_state
     hessian = model.pressure_hessian(t, rho, x)
     torch.testing.assert_close(hessian[0, 0], expected, rtol=2e-12, atol=5e-14)
     if hasattr(kernel, "tracked"):
@@ -308,7 +317,7 @@ _EOSCG = (eoscg2021, ("water", "carbon_dioxide", "ammonia"))
 _FULL = (gerg2008, None)
 
 
-def _problem(case, method):
+def _problems(case):
     factory, names = case
     model = factory(names, dtype=torch.float64, device="cpu")
     n = torch.linspace(0.13, 1.17, len(model.names), dtype=torch.float64)
@@ -316,13 +325,15 @@ def _problem(case, method):
         n[1] = 0.0
     t = n.new_tensor(470.0)
     rho = n.new_tensor(2700.0)
+    dn = torch.linspace(-0.18, 0.27, 2 * n.numel(), dtype=n.dtype).reshape(-1, 2).T
     # Keep molar volume (pressure) or total volume (extensive energy)
     # independent of the mole amounts in both reverse passes.
-    y = {"pressure": 1 / rho, "residual_helmholtz_rt": n.sum() / rho}.get(method, rho)
-    dn = torch.linspace(-0.18, 0.27, 2 * n.numel(), dtype=n.dtype).reshape(-1, 2).T
-    directions = (t.new_tensor([23.0, 0.0]), y * t.new_tensor([-0.17, 0.0]), dn)
-    inputs = tuple(x.requires_grad_() for x in (t, y, n))
-    return getattr(model, method), inputs, directions
+    coordinates = {"pressure": 1 / rho, "residual_helmholtz_rt": n.sum() / rho}
+    for method in _METHODS:
+        y = coordinates.get(method, rho)
+        directions = (t.new_tensor([23.0, 0.0]), y * t.new_tensor([-0.17, 0.0]), dn)
+        inputs = tuple(x.clone().requires_grad_() for x in (t, y, n))
+        yield method, getattr(model, method), inputs, directions
 
 
 def _reference_product(evaluate, inputs, direction):
@@ -332,10 +343,7 @@ def _reference_product(evaluate, inputs, direction):
     return torch.func.jvp(gradient, inputs, direction)[1]
 
 
-@pytest.mark.parametrize("case", [_GERG, _EOSCG, _FULL], ids=["absent", "special", "gerg21"])
-@pytest.mark.parametrize("method", _METHODS)
-def test_reused_hvp_graph_with_strided_and_batched_directions(case, method):
-    evaluate, inputs, directions = _problem(case, method)
+def _check_retained_products(evaluate, inputs, directions):
     v, w = zip(*directions, strict=True)
     assert not v[2].is_contiguous()
     value = evaluate(*inputs)
@@ -346,11 +354,12 @@ def test_reused_hvp_graph_with_strided_and_batched_directions(case, method):
     batched = torch.autograd.grad(
         first, inputs, directions, is_grads_batched=True, retain_graph=True
     )
-    for actual, tangent in ((product, v), (amounts, w)):
-        expected = _reference_product(evaluate, inputs, tangent)
-        torch.testing.assert_close(actual, expected, rtol=5e-12, atol=1e-16)
-    for block, a, b in zip(batched, product, amounts, strict=True):
-        torch.testing.assert_close(block, torch.stack((a, b)), rtol=5e-12, atol=1e-16)
+    # The tensor reference differentiates both directions in a single pass.
+    expected = torch.vmap(partial(_reference_product, evaluate, inputs))(directions)
+    for block, a, b, target in zip(batched, product, amounts, expected, strict=True):
+        separate = torch.stack((a, b))
+        torch.testing.assert_close(separate, target, rtol=5e-12, atol=1e-16)
+        torch.testing.assert_close(block, separate, rtol=5e-12, atol=1e-16)
 
     seed = value.new_tensor(-1.375)
     scaled = torch.autograd.grad(value, inputs, seed, create_graph=True)
@@ -358,9 +367,7 @@ def test_reused_hvp_graph_with_strided_and_batched_directions(case, method):
     torch.testing.assert_close(actual, tuple(seed * a for a in product), rtol=5e-12, atol=1e-16)
 
 
-@pytest.mark.parametrize("method", _METHODS)
-def test_differentiable_hvp_direction_and_seed(method):
-    evaluate, inputs, directions = _problem(_EOSCG, method)
+def _check_differentiable_seed(evaluate, inputs, directions):
     v = tuple(d[0].requires_grad_() for d in directions)
     seed = inputs[0].new_tensor(0.4375, requires_grad=True)
     first = torch.autograd.grad(evaluate(*inputs), inputs, seed, create_graph=True)
@@ -378,14 +385,25 @@ def test_differentiable_hvp_direction_and_seed(method):
     torch.testing.assert_close(mixed(hv), mixed(expected), rtol=5e-12, atol=1e-16)
 
 
-def test_hvp_regression(num_regression):
+def test_full_gerg_strided_and_batched_products(subtests):
+    for method, evaluate, inputs, directions in _problems(_FULL):
+        with subtests.test(method=method):
+            _check_retained_products(evaluate, inputs, directions)
+
+
+def test_hvp_regression(num_regression, subtests):
     rows = []
     for case in (_GERG, _EOSCG):
-        for method in _METHODS:
-            evaluate, inputs, directions = _problem(case, method)
+        for method, evaluate, inputs, directions in _problems(case):
+            with subtests.test(model=case[0].__name__, method=method):
+                _check_retained_products(evaluate, inputs, directions)
+            # The terminal product must also work without retaining the graph.
             first = torch.autograd.grad(evaluate(*inputs), inputs, create_graph=True)
             dt, dy, dn = torch.autograd.grad(first, inputs, tuple(d[0] for d in directions))
             rows.append(torch.stack((dt, dy, *dn)))
+            if case == _EOSCG:
+                with subtests.test(method=method, differentiable_seed=True):
+                    _check_differentiable_seed(evaluate, inputs, directions)
     fields = ("Hv_T", "Hv_coordinate", "Hv_n1", "Hv_n2", "Hv_n3")
     num_regression.check(
         dict(zip(fields, torch.stack(rows).T.numpy(), strict=True)),
@@ -411,8 +429,13 @@ def test_density_hvp_matches_full_hessian(case):
     torch.testing.assert_close(actual, expected, rtol=5e-12, atol=1e-15)
 
 
-def test_density_hvp_tracks_direction_alone():
-    model, t, c, v = _density_state(_GERG)
+@pytest.fixture
+def gerg_product_state():
+    return _density_state(_GERG)
+
+
+def test_density_hvp_tracks_direction_alone(gerg_product_state):
+    model, t, c, v = gerg_product_state
     # The state is fixed, but the direction still participates in autograd.
     weight = t.new_tensor([-0.7, 0.2, 0.45])
     value = model.residual_helmholtz_density_hvp(t, c, v.requires_grad_())
@@ -456,8 +479,8 @@ def test_density_hvp_supports_mixed_third_and_parameter_derivatives(trainable):
         )
 
 
-def test_density_hvp_rejects_invalid_vectors():
-    model, t, c, v = _density_state(_GERG)
+def test_density_hvp_rejects_invalid_vectors(gerg_product_state):
+    model, t, c, v = gerg_product_state
     for invalid in (c[0], c[:2], -c, 0 * c, c * torch.inf):
         with pytest.raises(ValueError):
             model.residual_helmholtz_density_hvp(t, invalid, v)
@@ -466,10 +489,10 @@ def test_density_hvp_rejects_invalid_vectors():
             model.residual_helmholtz_density_hvp(t, c, invalid)
 
 
-def test_wheel_and_legacy_product_dispatch(monkeypatch):
+def test_wheel_and_legacy_product_dispatch(gerg_product_state, monkeypatch):
     from unittest.mock import Mock
 
-    model, t, c, v = _density_state(_GERG)
+    model, t, c, v = gerg_product_state
     expected = model.residual_helmholtz_density_hessian(t, c) @ v
 
     # A kernel predating the product must fall through to the tensor JVP.
@@ -490,8 +513,8 @@ def test_wheel_and_legacy_product_dispatch(monkeypatch):
             method.assert_called_once_with(t.item(), c.tolist(), v.tolist())
 
 
-def test_compiled_and_mapped_products():
-    model, t, c, v = _density_state(_GERG)
+def test_compiled_and_mapped_products(gerg_product_state):
+    model, t, c, v = gerg_product_state
     states = torch.stack((c, c.flip(0)))
     directions = torch.stack((v, -2 * v))
     expected = (
@@ -503,7 +526,7 @@ def test_compiled_and_mapped_products():
         torch.testing.assert_close(call(t, states, directions), expected, rtol=2e-12, atol=5e-14)
 
 
-def test_native_pressure_cancellation_with_active_composition():
+def test_native_pressure_cancellation_with_active_composition(co2_cancellation_state):
     """Study 42, mixed direction at case 46 and temperature alone at case 74."""
 
     if not hasattr(_helmholtz_cpu.Kernel, "tracked"):
@@ -523,7 +546,7 @@ def test_native_pressure_cancellation_with_active_composition():
         actual[2][15], t.new_tensor(-6.653145213180778), rtol=2e-12, atol=5e-14
     )
 
-    model, t, rho, x, expected = _co2_cancellation_state()
+    model, t, rho, x, expected = co2_cancellation_state
     t.requires_grad_()
     x.requires_grad_()
     first = torch.autograd.grad(model.pressure(t, rho.reciprocal(), x), t, create_graph=True)
@@ -531,8 +554,8 @@ def test_native_pressure_cancellation_with_active_composition():
     torch.testing.assert_close(ptt, expected, rtol=2e-12, atol=5e-14)
 
 
-def test_density_hvp_respects_overridden_energy(monkeypatch):
-    model, t, c, v = _density_state(_GERG)
+def test_density_hvp_respects_overridden_energy(gerg_product_state, monkeypatch):
+    model, t, c, v = gerg_product_state
     expected = model.residual_helmholtz_density_hessian(t, c) @ v
     original = model.residual_helmholtz_rt
     monkeypatch.setattr(model, "residual_helmholtz_rt", lambda *args: 2 * original(*args))

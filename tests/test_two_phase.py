@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -306,15 +307,14 @@ def test_failed_flash_residual_matches_returned_phases(binary_model, two_phase_s
     torch.testing.assert_close(result.residual_norm, expected, rtol=0.0, atol=2e-13)
 
 
-@pytest.mark.parametrize("operation", ["stability", "flash", "trust-region"])
 def test_fixed_interactions_preserve_overrides_and_gradients(
-    binary_components, two_phase_state, operation, monkeypatch
+    binary_components, two_phase_state, subtests
 ):
     model = predictive_peng_robinson_1978(binary_components, trainable=True)
     temperature = two_phase_state.temperature.clone().requires_grad_()
     state = ChemicalState(temperature, two_phase_state.pressure, two_phase_state.composition)
 
-    def solve():
+    def solve(operation):
         if operation == "stability":
             result = tangent_plane_stability(
                 model, state, initial_compositions=(temperature.new_tensor([0.95, 0.05]),)
@@ -334,7 +334,6 @@ def test_fixed_interactions_preserve_overrides_and_gradients(
         derivatives = torch.autograd.grad(value, (temperature, *model.parameters()))
         return value, derivatives
 
-    actual, derivatives = solve()
     original = model.log_fugacity_coefficients
     phases = []
 
@@ -342,11 +341,15 @@ def test_fixed_interactions_preserve_overrides_and_gradients(
         phases.append(phase)
         return original(t, p, x, phase)
 
-    monkeypatch.setattr(model, "log_fugacity_coefficients", overridden)
-    expected, reference = solve()
-    assert len(phases) > 2
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    torch.testing.assert_close(derivatives, reference, atol=2e-13, rtol=1e-11)
+    for operation in ("stability", "flash", "trust-region"):
+        with subtests.test(operation=operation):
+            actual, derivatives = solve(operation)
+            phases.clear()
+            with patch.object(model, "log_fugacity_coefficients", overridden):
+                expected, reference = solve(operation)
+            assert len(phases) > 2
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            torch.testing.assert_close(derivatives, reference, atol=2e-13, rtol=1e-11)
 
 
 @pytest.mark.parametrize(
