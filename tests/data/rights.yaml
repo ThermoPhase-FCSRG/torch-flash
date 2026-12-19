@@ -97,6 +97,27 @@ artifacts:
     basis: CC BY 4.0 article table; columns and units normalized.
     source: https://doi.org/10.1371/journal.pone.0332157
     license: CC-BY-4.0
+  hydrogen_viscosity_experiments.csv:
+    status: open
+    basis: >-
+      Pure H2 measurements from Betken et al. (2024) Table 10,
+      Betken et al. (2025) Table 8 and Owuna et al. (2024) Table 6.
+      CC BY 4.0. SI conversions and column selection recorded in the extractor.
+    source: scripts/extract_hydrogen_viscosity.py
+    license: CC-BY-4.0
+    references:
+      - https://doi.org/10.1007/s10765-023-03328-6
+      - https://doi.org/10.1007/s10765-024-03492-3
+      - https://doi.org/10.1007/s10765-024-03394-4
+  muzny_experimental_states.csv:
+    status: generated
+    basis: CoolProp 8.0.0 and NeqSim 3.16.0 predictions at the two experimental CSVs' T and P.
+    source: scripts/generate_muzny_reference.py
+    inputs: [hydrogen_viscosity_experiments.csv, nist_thermoml_hydrogen_viscosity.csv]
+  muzny_hydrogen_viscosity.csv:
+    status: generated
+    basis: Project-generated CoolProp 8.0.0 and NeqSim 3.16.0 viscosity outputs at matched normal-hydrogen states.
+    source: scripts/generate_muzny_reference.py
   neqsim_pr_flash.csv:
     status: generated
     basis: Project-generated NeqSim 3.16.0 numerical output.
@@ -105,6 +126,12 @@ artifacts:
     status: not-cleared
     basis: Approximate visual digitization of computed phase-region boundaries in Figures 3-4; publisher redistribution permission not verified.
     source: https://doi.org/10.1016/j.fluid.2013.08.039
+  nist_thermoml_hydrogen_viscosity.csv:
+    status: open
+    basis: NIST ThermoML archive 10.18434/mds2-2422, Sakoda et al. dataset 1, converted to SI.
+    source: https://trc.nist.gov/ThermoML/10.1016/j.jct.2015.04.028.html
+    license: https://www.nist.gov/open/license
+    extractor: scripts/extract_thermoml_hydrogen_viscosity.py
   nist_thermoml_h2_binary_density.csv:
     status: open
     basis: NIST-hosted ThermoML records with unrestricted public access; source DOIs retained.

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import csv
+from dataclasses import replace
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -8,15 +12,18 @@ from torch_flash import (
     ComponentSet,
     component_set,
     corresponding_states_viscosity,
+    evaluate_muzny_normal_hydrogen_viscosity,
     friction_theory_viscosity,
     lbc_pseudocomponent_critical_volume,
     lbc_viscosity,
+    leachman_normal_hydrogen,
     lee_gas_viscosity,
+    load_model_parameters,
     peng_robinson_1976,
     peng_robinson_1978,
     soave_redlich_kwong,
 )
-from torch_flash.exceptions import InvalidStateError
+from torch_flash.exceptions import InvalidStateError, ParameterDatabaseError
 from torch_flash.transport.viscosity import (
     methane_bwr_density,
     methane_bwr_pressure,
@@ -447,4 +454,232 @@ def test_viscosity_regression(num_regression):
         },
         basename="transport_viscosity_outputs",
         default_tolerance={"rtol": 1.0e-5, "atol": 0.0},
+    )
+
+
+def test_muzny_erratum_and_dilute_limit(subtests):
+    """Check every published control value in the authors' units."""
+    density = torch.tensor([0.0, 50.0, 100.0], dtype=DTYPE, requires_grad=True)
+    viscosity = evaluate_muzny_normal_hydrogen_viscosity(density.new_tensor(40.0), density)
+    with subtests.test("Muzny et al. (2022), p. 2855"):
+        # Half of the last printed digit in each viscosity (microPa s).
+        expected = density.new_tensor([1.9772, 5.9905, 49.034])
+        rounding = density.new_tensor([5e-5, 5e-5, 5e-4])
+        assert torch.all((1e6 * viscosity - expected).abs() <= rounding)
+    with subtests.test("initial slope at zero density"):
+        # Independent decimal evaluation of Eqs. 3-7, including N_A sigma³/M.
+        slope = torch.autograd.grad(viscosity[0], density)[0][0]
+        assert slope.item() == pytest.approx(1.7654339379066923e-8, rel=2e-14, abs=0)
+    with subtests.test("zero-density calibration at 25 °C, Muzny et al. (2013), p. 975"):
+        dilute = evaluate_muzny_normal_hydrogen_viscosity(density.new_tensor(298.15), density[0])
+        assert (1e6 * dilute).item() == pytest.approx(8.8997, abs=5e-5)
+
+
+@pytest.mark.parametrize(("dtype", "rtol"), [(torch.float32, 4e-6), (DTYPE, 3e-14)])
+def test_muzny_broadcast_and_negative_liquid_virial_term(dtype, rtol):
+    t = torch.tensor([[20.0], [40.0]], dtype=dtype)
+    rho = torch.tensor([0.0, 75.0], dtype=dtype)
+    values = evaluate_muzny_normal_hydrogen_viscosity(t, rho, parameter_set="muzny")
+    assert values.shape == (2, 2)
+    assert values.device == t.device
+    # At 20 K the initial-density term is negative. Clipping it alters the liquid.
+    # Direct summation with 70-digit decimal arithmetic, in microPa s.
+    expected = t.new_tensor(
+        [[1.0018903448824712, 17.38727754121595], [1.9772121139241344, 13.560864526098506]]
+    )
+    torch.testing.assert_close(1e6 * values, expected, rtol=rtol, atol=0.0)
+
+
+def test_muzny_batched_state_derivatives():
+    t = torch.tensor([20.0, 33.2, 300.0, 1000.0], dtype=DTYPE, requires_grad=True)
+    rho = torch.tensor([75.0, 31.0, 10.0, 20.0], dtype=DTYPE, requires_grad=True)
+    # Scale Pa s to microPa s so gradcheck's absolute tolerance resolves the slopes.
+    assert torch.autograd.gradcheck(
+        lambda t, rho: 1e6 * evaluate_muzny_normal_hydrogen_viscosity(t, rho),
+        (t, rho),
+        eps=1e-4,
+        atol=1e-9,
+        rtol=1e-7,
+    )
+
+
+@pytest.mark.parametrize(
+    ("temperature", "density"),
+    [
+        (0.0, 1.0),
+        (float("nan"), 1.0),
+        (300.0, -1.0),
+        (300.0, float("inf")),
+        (14.0, 27.0),  # A two-phase bulk density gives a nonphysical homogeneous value.
+        (300.0, 1.0e6),  # Overflow in the dense term.
+    ],
+)
+def test_muzny_rejects_invalid_states(temperature, density):
+    with pytest.raises(InvalidStateError):
+        evaluate_muzny_normal_hydrogen_viscosity(
+            torch.tensor([300.0, temperature], dtype=DTYPE),
+            torch.tensor([1.0, density], dtype=DTYPE),
+        )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"component": "methane"},
+        {"sigma": None},
+        {"density_scale": 0.0},
+        {"b": [1.0]},
+        {"a": [float("nan")] * 5},
+    ],
+)
+def test_muzny_checks_custom_parameter_identity_and_shape(changes):
+    source = load_model_parameters("muzny")
+    custom = replace(
+        source, identifier="transport.test", parameters={**source.as_dict(), **changes}
+    )
+    with pytest.raises(ParameterDatabaseError, match="Muzny"):
+        evaluate_muzny_normal_hydrogen_viscosity(
+            torch.tensor(40.0), torch.tensor(50.0), parameter_set=custom
+        )
+
+
+def test_muzny_common_density_bank(num_regression, subtests):
+    """Isolate viscosity conventions from the Leachman pressure inversion."""
+    path = Path(__file__).with_name("data") / "muzny_hydrogen_viscosity.csv"
+    with path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 276
+    assert {(row["coolprop_version"], row["neqsim_version"]) for row in rows} == {
+        ("8.0.0", "3.16.0")
+    }
+
+    def series(key):
+        return torch.tensor([float(row[key]) for row in rows], dtype=DTYPE)
+
+    t, rho = series("temperature_K"), series("mass_density_kg_m3")
+    cp, ns = series("coolprop_viscosity_Pa_s"), series("neqsim_viscosity_Pa_s")
+    eta = evaluate_muzny_normal_hydrogen_viscosity(t, rho)
+    with subtests.test("published parameters and raw CoolProp values"):
+        # N_A differs by 0.71 ppm in the linear term, at most 0.188 ppm in the total.
+        torch.testing.assert_close(eta, cp, rtol=2e-7, atol=0.0)
+
+    source = load_model_parameters("muzny")
+    with subtests.test("replay CoolProp constants without modifying the published set"):
+        parameters = source.as_dict()
+        parameters.update(avogadro_constant=6.02214129e23, density_scale=1.0 / 0.011)
+        replay = replace(source, identifier="transport.coolprop-replay", parameters=parameters)
+        matched = evaluate_muzny_normal_hydrogen_viscosity(t, rho, parameter_set=replay)
+        torch.testing.assert_close(matched, cp, rtol=3e-14, atol=0.0)
+
+    with subtests.test("NeqSim difference due to the density-linear term"):
+        # Compare the observed shift with the independently returned CoolProp term.
+        # The two factors convert the numeric nm³ and kg/m³ convention and the
+        # erratum's SI convention to CoolProp's normalization, respectively.
+        ratio = (0.00201588 / 1e-27 - 6.022137e23) / 6.02214129e23
+        shift = ratio * series("coolprop_initial_density_Pa_s")
+        torch.testing.assert_close(eta + shift, ns, rtol=3e-14, atol=0.0)
+
+    with subtests.test("Leachman pressure, density and viscosity closure"):
+        eos = leachman_normal_hydrogen(dtype=DTYPE)
+        pressure = series("pressure_Pa")
+        volume = eos.molar_volume(t, pressure, phase="stable")
+        density = eos.molar_mass / volume
+        assert torch.all(series("pressure_residual_Pa").abs() <= 1e-10 * pressure)
+        torch.testing.assert_close(eos.pressure(t, volume), pressure, rtol=1e-10, atol=0)
+        torch.testing.assert_close(density, rho, rtol=1e-10, atol=0)
+        from_pressure = evaluate_muzny_normal_hydrogen_viscosity(t, density)
+        torch.testing.assert_close(from_pressure, eta, rtol=1e-10, atol=0)
+
+    # One entry per isotherm at 0.1 MPa, plus near-critical and dense states.
+    sample = torch.isin(series("pressure_Pa"), t.new_tensor([1e5, 1.3e6, 2e8]))
+    num_regression.check(
+        {
+            "temperature_K": t[sample].numpy(),
+            "mass_density_kg_m3": rho[sample].numpy(),
+            "muzny_Pa_s": eta[sample].numpy(),
+            "coolprop_Pa_s": cp[sample].numpy(),
+            "neqsim_Pa_s": ns[sample].numpy(),
+        },
+        default_tolerance={"rtol": 1e-5, "atol": 0.0},
+    )
+
+
+def test_muzny_hydrogen_experimental_tables(num_regression):
+    """Predict from measured T and P only, including every published repeat."""
+    data = Path(__file__).with_name("data")
+    measurements = []
+    for name in ("hydrogen_viscosity_experiments.csv", "nist_thermoml_hydrogen_viscosity.csv"):
+        with (data / name).open(encoding="utf-8", newline="") as stream:
+            measurements.extend(csv.DictReader(stream))
+    with (data / "muzny_experimental_states.csv").open(encoding="utf-8", newline="") as stream:
+        software = list(csv.DictReader(stream))
+    assert len(software) == len(measurements) == 195
+
+    def column(rows, key):
+        return torch.tensor([float(row[key]) for row in rows], dtype=DTYPE)
+
+    t = column(measurements, "temperature_K")
+    p = column(measurements, "pressure_Pa")
+    observed = column(measurements, "viscosity_Pa_s")
+    uncertainty = column(measurements, "expanded_uncertainty_Pa_s")
+    # Betken (2024), Table 10, first row in MPa and microPa s. The last
+    # ThermoML pressure is in kPa, while viscosity is already in Pa s.
+    assert (p[0], observed[0], uncertainty[0]) == (2984180.0, 8.922e-6, 6.2e-8)
+    assert (p[-1], observed[-1]) == (701600.0, 1.425e-5)
+    assert torch.equal(t, column(software, "temperature_K"))
+    assert torch.equal(p, column(software, "pressure_Pa"))
+    assert torch.all((observed > 0) & (uncertainty > 0))
+
+    eos = leachman_normal_hydrogen(dtype=DTYPE)
+    volume = eos.molar_volume(t, p, phase="stable")
+    torch.testing.assert_close(eos.pressure(t, volume), p, rtol=1e-10, atol=0)
+    rho = eos.molar_mass / volume
+    torch.testing.assert_close(rho, column(software, "mass_density_kg_m3"), rtol=1e-10, atol=0)
+    eta = evaluate_muzny_normal_hydrogen_viscosity(t, rho)
+    absolute = (eta - observed).abs()
+    # All four exceedances belong to Sakoda et al. (2015), using their
+    # stated 1.4% expanded uncertainty rather than the archive assessment.
+    assert [
+        row["point_number"]
+        for row, outside in zip(measurements, absolute > uncertainty, strict=True)
+        if outside
+    ] == ["11", "15", "16", "20"]
+    # The generic component entry has no critical volume. Use the physical
+    # value from Leachman (2009), Table 7, without fitting transport data.
+    components = component_set(("hydrogen",), dtype=DTYPE)
+    z = torch.ones_like(t)[:, None]
+    vc = eos.critical_density.reciprocal().reshape(1)
+    assert vc.item() == 1.0 / 15508.0
+    results = {}
+    predictions = {
+        "muzny": eta,
+        "lee": lee_gas_viscosity(t, rho, eos.molar_mass),
+        "lbc": lbc_viscosity(t, volume.reciprocal(), z, components, critical_volume=vc),
+        "pedersen": corresponding_states_viscosity(t, p, z, components, phase="vapor"),
+    }
+    for family, factory in (("pr76", peng_robinson_1976), ("srk", soave_redlich_kwong)):
+        cubic = factory(components)
+        v = cubic.molar_volume(t, p, z, phase="stable")
+        torch.testing.assert_close(cubic.pressure(t, v, z), p, rtol=1e-10, atol=0)
+        predictions[family] = friction_theory_viscosity(
+            t, p, z, cubic, phase="stable", critical_volume=vc
+        )
+    for name, predicted in (
+        *predictions.items(),
+        ("coolprop", column(software, "coolprop_viscosity_Pa_s")),
+        ("neqsim", column(software, "neqsim_viscosity_Pa_s")),
+    ):
+        assert predicted.shape == observed.shape
+        assert torch.all(torch.isfinite(predicted) & (predicted > 0))
+        error = 100.0 * (predicted / observed - 1.0)
+        for source in ("betken2024", "betken2025", "owuna2024", "sakoda2015"):
+            mask = torch.tensor([row["source"] == source for row in measurements])
+            selected = error[mask]
+            results[f"{name}_{source}"] = torch.stack(
+                [selected.mean(), selected.abs().mean(), selected.abs().max()]
+            ).numpy()
+    num_regression.check(
+        results,
+        data_index=["bias_percent", "mean_absolute_percent", "max_absolute_percent"],
+        default_tolerance={"rtol": 1e-5, "atol": 0.0},
     )

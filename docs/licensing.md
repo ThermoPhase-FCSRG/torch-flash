@@ -29,7 +29,7 @@ The detailed per-file scientific provenance is in the repository's
 [`tests/data/README.md`](https://github.com/ThermoPhase-FCSRG/torch-flash/blob/main/tests/data/README.md).
 The machine-readable
 [`tests/data/rights.yaml`](https://github.com/ThermoPhase-FCSRG/torch-flash/blob/main/tests/data/rights.yaml)
-ledger covers all 51 declared CSV artifacts. Of these, 5 have a verified open basis, 15
+ledger covers all 55 declared CSV artifacts. Of these, 7 have a verified open basis, 17
 are project-generated, and 31 are marked `not-cleared`. CI rejects an
 unclassified CSV and enforces that locally present `not-cleared` inputs are
 confined to the ignored `tests/data/not-cleared/` subdirectory. Tests that
@@ -42,6 +42,12 @@ model-generated.
 - NIST ThermoML data are obtained from NIST's public ThermoML archive. The
   archive still requires the original articles to be cited and the values to
   be independently checked.
+- The pure-hydrogen viscosity data in Betken et al.
+  ([2024](https://doi.org/10.1007/s10765-023-03328-6),
+  [2025](https://doi.org/10.1007/s10765-024-03492-3)) and
+  [Owuna et al. (2024)](https://doi.org/10.1007/s10765-024-03394-4)
+  are CC BY 4.0. The Sakoda et al. measurements come from
+  [NIST ThermoML](https://trc.nist.gov/ThermoML/10.1016/j.jct.2015.04.028.html).
 - The H2ThermoBank archive, DOI
   [10.6084/m9.figshare.12063297](https://doi.org/10.6084/m9.figshare.12063297),
   declares CC BY 4.0.
@@ -69,8 +75,8 @@ license.
 
 ### Project-generated numerical baselines
 
-Files whose names identify ThermoPack, teqp, `thermo`, or NeqSim are independently
-generated outputs used for numerical comparison. They do not contain copied
+The repository includes independently generated ThermoPack, teqp, `thermo`,
+CoolProp and NeqSim outputs used for numerical comparison. They do not contain copied
 source code. The frozen-data manifest records the exact software version and
 model inputs or points to the generator. The third-party programs themselves
 are optional and are not bundled in `torch-flash`.

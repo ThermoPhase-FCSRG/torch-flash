@@ -59,6 +59,9 @@ The reports distinguish four kinds of evidence:
   experimental viscosity and thermal-conductivity validation, source-factor
   and jointly calibrated Heavy Oil 5 curves, and
   surface/interfacial-tension and n-paraffin-diffusion applications.
+- [Normal hydrogen viscosity](validation-reports/51-normal-hydrogen-viscosity.md)
+  — six predictions compared with 195 measurements from four studies,
+  plus verification against the Muzny erratum, CoolProp and NeqSim.
 
 ## Report traceability
 

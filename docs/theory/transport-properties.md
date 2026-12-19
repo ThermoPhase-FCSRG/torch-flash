@@ -15,7 +15,7 @@ model.
 - surface or interfacial tension \(\sigma\) in N/m; and
 - diffusion coefficient \(D\) in m²/s.
 
-The packaged coefficients are identified by
+The petroleum transport coefficients are identified by
 `transport.pedersen-2024`. The common chapter-level source is Pedersen,
 Christensen, and Shaikh, *Phase Behavior of Petroleum Reservoir Fluids*, 3rd
 ed. (2024), chapter 10,
@@ -35,6 +35,69 @@ viscosity divides out the homogeneous phase mass density:
 
 `kinematic_viscosity` implements this SI definition and requires
 \(\eta\geq0\) and \(\rho_m>0\).
+
+### Normal hydrogen
+
+`evaluate_muzny_normal_hydrogen_viscosity` takes temperature \(T\) in K
+and **mass density** \(\rho\) in kg/m³. The inputs broadcast over states.
+The function returns dynamic viscosity in Pa·s and supports PyTorch
+derivatives with respect to both inputs. At \(\rho=0\) it returns the
+dilute-gas limit.
+
+[Muzny, Huber and Kazakov (2013)](https://doi.org/10.1021/je301273j),
+Eqs. (3)–(7) and (9), Tables 2–4, and their
+[2022 erratum](https://doi.org/10.1021/acs.jced.2c00523) give
+
+\[
+\eta = \eta_0 \left(1+B_\eta\frac{\rho}{M}\right)
+ + c_1 d^2\exp\left(c_2 t+\frac{c_3}{t}
+ +\frac{c_4 d^2}{c_5+t}+c_6 d^6\right),
+\qquad t=\frac{T}{T_c},\quad d=\frac{\rho}{\rho_{\rm sc}}.
+\]
+
+Here \(M=0.00201588\) kg/mol, \(T_c=33.145\) K and
+\(\rho_{\rm sc}=90.909090909\) kg/m³. The last quantity is the density
+scale of the residual term. With \(T^*=T/(30.41\,\mathrm{K})\),
+\(\sigma=2.97\times10^{-10}\) m and \(N_A=6.022137\times10^{23}\) mol⁻¹,
+the first two contributions use
+
+\[
+\eta_0 =
+10^{-6}\frac{0.021357\sqrt{1000 M T}}{(10^9 \sigma)^2}
+\exp\left[-\sum_{i=0}^4 a_i(\ln T^*)^i\right],
+\qquad
+B_\eta=N_A\sigma^3\sum_{i=0}^6 b_i(T^*)^{-i}.
+\]
+
+The numerical factors in \(\eta_0\) convert kg/mol to g/mol, m to nm
+and µPa·s to Pa·s. The viscosity virial coefficient \(B_\eta\) in m³/mol
+multiplies **molar density** \(\rho/M\). The
+[parameter document](../parameters.md#transport-payload) stores \(c_1\)
+in Pa·s.
+
+When temperature and pressure are known, the
+[Leachman et al. (2009) equation of state](https://doi.org/10.1063/1.3160306)
+can supply the density of homogeneous normal hydrogen.
+
+```python
+import torch
+import torch_flash as tf
+
+cfg = tf.configure(device="cpu", dtype=torch.float64)
+eos = tf.leachman_normal_hydrogen()
+temperature, pressure = cfg.tensor(300.0), cfg.tensor(10.0e6)
+volume = eos.molar_volume(temperature, pressure, phase="stable")
+torch.testing.assert_close(eos.pressure(temperature, volume), pressure, rtol=1e-10, atol=0)
+rho = eos.molar_mass / volume  # 7.62544 kg/m³
+eta = tf.evaluate_muzny_normal_hydrogen_viscosity(temperature, rho)  # 9.05760e-6 Pa·s
+```
+
+The correlation covers normal hydrogen from the triple point to 1000 K
+at pressures up to 200 MPa. The authors discuss extrapolation to 2000 K.
+Critical enhancement is omitted. Check the phase and pressure separately.
+For coexisting phases, evaluate each density separately. The
+[verification and validation report](../validation-reports/51-normal-hydrogen-viscosity.md)
+distinguishes the published range from the range of the measurements.
 
 ### Pedersen corresponding states
 

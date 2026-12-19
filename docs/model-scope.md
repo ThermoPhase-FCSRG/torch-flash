@@ -511,6 +511,14 @@ validation is more important than for a single pair-specific `kij`.
 
 ## Transport
 
+`evaluate_muzny_normal_hydrogen_viscosity` evaluates the
+[Muzny correlation](theory/transport-properties.md#normal-hydrogen)
+for homogeneous normal hydrogen at a supplied temperature and mass
+density. The model omits critical enhancement. Its scope excludes hydrogen
+mixtures and separate para- or orthohydrogen correlations. The
+[validation report](validation-reports/51-normal-hydrogen-viscosity.md)
+compares six viscosity predictions at matched temperatures and pressures.
+
 `corresponding_states_viscosity` implements the Pedersen corresponding-states
 method and maps a mixture to the McCarty/Hanley methane reference
 correlation. It is a petroleum-fluid engineering correlation, not a universal
