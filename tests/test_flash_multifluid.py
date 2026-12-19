@@ -206,8 +206,13 @@ _NATIVE_MULTIFLUID = pytest.mark.skipif(
 
 
 @pytest.fixture(params=(gerg2008, eoscg2021), ids=("gerg", "eoscg"))
-def ternary(request):
-    model = request.param(("carbon_dioxide", "nitrogen", "methane"))
+def multifluid_factory(request):
+    return request.param
+
+
+@pytest.fixture
+def ternary(multifluid_factory):
+    model = multifluid_factory(("carbon_dioxide", "nitrogen", "methane"))
     point = torch.tensor([295.0, 7.0, 0.95, 0.01, 0.04], dtype=DTYPE)
     return model, point
 
@@ -216,18 +221,16 @@ def _tp(point):
     return ChemicalState(point[0], point[1] * 1e6, point[2:])
 
 
-def _verify_minimum(model, state, minimum):
-    def potential(x):
-        return x.log() + model.log_fugacity_coefficients(
-            state.temperature, state.pressure, x, "stable"
-        )
+def _verify_minimum(model, state, minimum, feed_root="stable", trial_root="stable"):
+    def potential(x, root):
+        return x.log() + model.log_fugacity_coefficients(state.temperature, state.pressure, x, root)
 
     trial = minimum.trial_composition
     assert minimum.converged and (trial > 0).all()
     torch.testing.assert_close(trial.sum(), trial.new_tensor(1.0), rtol=0, atol=3e-16)
     # Michelsen (1982), Part I, Eqs. (11)-(12). Stationarity in composition
     # space is stronger than a small gradient in nearly saturated logits.
-    difference = potential(trial) - potential(state.composition)
+    difference = potential(trial, trial_root) - potential(state.composition, feed_root)
     torch.testing.assert_close(difference, minimum.minimum_tpd.expand_as(trial), rtol=0, atol=1e-9)
 
 
@@ -286,6 +289,7 @@ def test_multicomponent_helmholtz_stable_phase(ternary):
     state = _tp(warm)
     result = two_phase_flash(model, state)
     assert result.diagnostics["solver"] == "multicomponent-multifluid"
+    assert result.diagnostics["density_root_policy"] == "outer-branches"
     assert result.nphases == 1 and result.converged and is_stable_tp(model, state)
     reference = phase_properties(model, state)
     phase = result.phases[0]
@@ -300,9 +304,18 @@ def test_multicomponent_helmholtz_stable_phase(ternary):
 
 @_NATIVE_MULTIFLUID
 @pytest.mark.parametrize("operation", ("flash", "stability"))
-def test_multicomponent_implicit_derivatives_through_third_order(ternary, operation):
+def test_multicomponent_implicit_derivatives_through_third_order(
+    ternary, multifluid_factory, operation
+):
     model, point = ternary
+    _verify_equilibrium_derivatives(model, point, operation)
+    cold = multifluid_factory(("carbon_dioxide", "hydrogen", "nitrogen"))
+    _verify_equilibrium_derivatives(
+        cold, point.new_tensor([260.0, 4.0, 0.94, 0.05, 0.01]), operation
+    )
 
+
+def _verify_equilibrium_derivatives(model, point, operation):
     def values(q):
         state = _tp(q)
         if operation == "flash":
@@ -432,19 +445,135 @@ def test_five_component_multifluid_permutation_and_closure():
 
 
 @_NATIVE_MULTIFLUID
+def test_cold_multifluid_outer_branches(num_regression, subtests):
+    names = ("carbon_dioxide", "hydrogen", "nitrogen", "methane", "oxygen")
+    feeds = (
+        [0.94, 0.05, 0.01],
+        [0.94, 0.03, 0.01, 0.02],
+        [0.94, 0.02, 0.01, 0.02, 0.01],
+    )
+    bank = []
+    for feed in feeds:
+        for factory in (gerg2008, eoscg2021):
+            with subtests.test(model=factory.__name__, components=len(feed)):
+                model = factory(names[: len(feed)])
+                state = _tp(torch.tensor([260.0, 4.0, *feed], dtype=DTYPE))
+                result = two_phase_flash(model, state, tolerance=1e-12)
+                assert result.diagnostics["solver"] == "multicomponent-multifluid"
+                assert result.diagnostics["density_root_policy"] == "outer-branches"
+                assert result.converged and result.stable and result.nphases == 2
+                assert result.diagnostics["minimum_phase_curvature"] > 1e-10
+                assert 0 < result.phase_fractions[1] < 1
+                liquid, vapor = result.phases
+                assert 0 < liquid.molar_volume < vapor.molar_volume
+                torch.testing.assert_close(
+                    liquid.log_fugacities, vapor.log_fugacities, rtol=0, atol=1e-12
+                )
+                phases = torch.stack([phase.composition for phase in result.phases])
+                torch.testing.assert_close(
+                    result.phase_fractions @ phases, state.composition, rtol=0, atol=3e-15
+                )
+                for phase in result.phases:
+                    t, x = state.temperature, phase.composition
+                    rho = phase.molar_volume.reciprocal()
+                    p, _, slope = model.pressure_and_derivatives(t, rho, x)
+                    torch.testing.assert_close(p, state.pressure, rtol=2e-12, atol=0)
+                    assert slope > 0 and model.molar_heat_capacity_cv(t, rho, x) > 0
+                minimum = tangent_plane_stability(model, state)
+                assert not is_stable_tp(model, state) and not minimum.stable
+                # Independently solve for a dense feed and a dilute trial.
+                # The homogeneous Gibbs minimum is on an interior loop.
+                _verify_minimum(model, state, minimum, "liquid", "vapor")
+                bank.append(
+                    torch.stack(
+                        (
+                            result.phase_fractions[1],
+                            1 / liquid.molar_volume,
+                            1 / vapor.molar_volume,
+                            liquid.composition[0],
+                            vapor.composition[0],
+                            minimum.minimum_tpd,
+                            minimum.trial_composition[0],
+                        )
+                    )
+                )
+    keys = ("beta", "rho_l", "rho_v", "x_co2", "y_co2", "tpd", "trial_co2")
+    num_regression.check(
+        dict(zip(keys, torch.stack(bank).T.numpy(), strict=True)),
+        default_tolerance={"rtol": 1e-10, "atol": 1e-13},
+    )
+
+
+@_NATIVE_MULTIFLUID
+def test_multifluid_density_search_limits():
+    def reference_density(model, point):
+        # Read the actual density selected by the native TPD search. A
+        # silent return to the tensor solver would invalidate this check.
+        t, p = point[:2]
+        x = point[2:]
+        rows, *_ = _multifluid._Equilibrium.apply(point, model, "stability", 1e-9, 40)
+        rho = p / (model.gas_constant * t * rows[0, -3])
+        actual, _, slope = model.pressure_and_derivatives(t, rho, x)
+        torch.testing.assert_close(actual, p, rtol=2e-12, atol=0)
+        assert slope > 0 and model.molar_heat_capacity_cv(t, rho, x) > 0
+        return rho
+
+    # Adjacent extrema differ by only 59 Pa. A coarse scan for pressure
+    # sign changes alone can miss the two lower-density crossings.
+    model = gerg2008(("carbon_dioxide", "nitrogen", "methane", "oxygen"))
+    point = torch.tensor([295.0, 6963514.085410291, 0.95, 0.01, 0.03, 0.01], dtype=DTYPE)
+    grid = torch.linspace(8900.0, 9700.0, 81, dtype=DTYPE)
+    roots = model._bracketed_log_densities(
+        grid.log(), model._density_residual(*point[:2], point[2:])
+    ).exp()
+    assert len(roots) == 3
+    assert model.pressure_and_derivatives(point[0], roots[1], point[2:])[2] < 0
+    torch.testing.assert_close(reference_density(model, point), roots[0], rtol=1e-9, atol=0)
+
+    # At the same state EOS-CG has a single crossing beyond both
+    # spinodals. Its negative curvature rules out the liquid branch.
+    # A single crossing does not imply a monotone isotherm.
+    model = eoscg2021(model.names)
+    t, p, x = point[0], point[1], point[2:]
+    assert model.pressure_and_derivatives(t, t.new_tensor(9000.0), x)[2] < 0
+    rho = model.molar_volume(t, p, x, "liquid").reciprocal()
+    assert rho > 11000 and model.pressure_hessian(t, rho, x)[1, 1] < 0
+    for mode in ("decision", "stability", "flash"):
+        with pytest.raises(ValueError, match="Unresolved scalar equilibrium"):
+            _multifluid._Equilibrium.apply(point, model, mode, 1e-9, 40)
+
+    for factory in (gerg2008, eoscg2021):
+        model = factory(("water", "carbon_dioxide", "nitrogen"))
+        point = torch.tensor([295.0, 4e6, 0.98, 0.01, 0.01], dtype=DTYPE)
+        rho = reference_density(model, point)
+        assert 3 < rho / model.reducing_functions(point[2:])[1] < 4
+        # A monotone hydrogen-rich isotherm can have positive curvature
+        # even at its sole low-density root (section 5, step 3b).
+        model = factory(("carbon_dioxide", "hydrogen", "nitrogen"))
+        point = torch.tensor([260.0, 4e6, 0.047, 0.9525, 0.0005], dtype=DTYPE)
+        rho = reference_density(model, point)
+        assert rho < model.reducing_functions(point[2:])[1]
+        assert model.pressure_hessian(point[0], rho, point[2:])[1, 1] > 0
+
+
+@_NATIVE_MULTIFLUID
 @pytest.mark.parametrize("factory", (gerg2008, eoscg2021), ids=("gerg", "eoscg"))
 def test_cold_multifluid_minimum_and_conflicting_density_roots(
     factory, num_regression, monkeypatch
 ):
     model = factory(("carbon_dioxide", "hydrogen", "nitrogen"))
     state = _tp(torch.tensor([260.0, 4.0, 0.94, 0.05, 0.01], dtype=DTYPE))
+    # Explicit starts retain the tensor solver's homogeneous Gibbs
+    # convention. Recover the interior minimum from an equimolar trial.
     if factory is gerg2008:
-        minimum = tangent_plane_stability(model, state)
+        trial = torch.full_like(state.composition, 1 / 3)
+        minimum = tangent_plane_stability(model, state, initial_compositions=(trial,))
         assert not minimum.stable and minimum.minimum_tpd < -2.58
         _verify_minimum(model, state, minimum)
     # The explicit liquid branch differs from the Gibbs-selected homogeneous
     # root here. The general flash retains its phase-specific initialization.
-    result = two_phase_flash(model, state)
+    wilson = wilson_k_values(model, state.temperature, state.pressure)
+    result = two_phase_flash(model, state, initial_k_values=wilson)
     assert result.converged and result.nphases == 2 and "solver" not in result.diagnostics
     liquid = result.phases[0]
     stable = model.molar_volume(state.temperature, state.pressure, liquid.composition, "stable")

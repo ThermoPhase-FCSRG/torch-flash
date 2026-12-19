@@ -442,7 +442,11 @@ def multicomponent_equilibrium(
             None if split else enthalpy[i] * rt,
         )
 
-    solver = "multicomponent-multifluid"
+    diagnostics = {
+        "solver": "multicomponent-multifluid",
+        # Older editable builds compared all homogeneous Gibbs roots.
+        "density_root_policy": getattr(kernel, "equilibrium_density_policy", "homogeneous-gibbs"),
+    }
     if not split:
         return FlashResult(
             feed.new_ones(1),
@@ -451,7 +455,7 @@ def multicomponent_equilibrium(
             iterations,
             distance.clamp_min(0),
             True,
-            {"solver": solver, "minimum_tpd": float(distance.detach())},
+            {**diagnostics, "minimum_tpd": float(distance.detach())},
         )
     liquid, vapor = phase(0, "liquid"), phase(1, "vapor")
     mismatch = (liquid.log_fugacities - vapor.log_fugacities).abs().max()
@@ -465,5 +469,5 @@ def multicomponent_equilibrium(
         iterations,
         mismatch,
         curvature > 1e-10,
-        {"solver": solver, "rachford_rice_iterations": count, "minimum_phase_curvature": curvature},
+        {**diagnostics, "rachford_rice_iterations": count, "minimum_phase_curvature": curvature},
     )

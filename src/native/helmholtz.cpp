@@ -669,6 +669,7 @@ PYBIND11_MODULE(_torch_flash_helmholtz_v1, module) {
     cls.attr("supports_properties") = py::bool_(true);
     cls.attr("supports_molar") = py::bool_(true);
     cls.attr("supports_hessians") = py::bool_(true);
+    cls.attr("equilibrium_density_policy") = py::str("outer-branches");
     cls.def(py::init<const py::dict&, size_t, bool, bool>())
         .def("current", &Kernel::current)
         .def("isotherm", &Kernel::isotherm)

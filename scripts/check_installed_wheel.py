@@ -97,6 +97,24 @@ def _check_multifluid_equilibrium() -> None:
         (slope,) = torch.autograd.grad(result.phase_fractions[1], temperature)
         assert 0.16 < slope < 0.18
 
+        # A homogeneous Gibbs scan also admits an interior root here.
+        cold = tf.ChemicalState(
+            temperature.new_tensor(260.0, requires_grad=True),
+            temperature.new_tensor(4.0e6),
+            temperature.new_tensor([0.94, 0.05, 0.01]),
+        )
+        model = factory(("carbon_dioxide", "hydrogen", "nitrogen"))
+        minimum = tf.tangent_plane_stability(model, cold)
+        assert minimum.converged and -0.81 < minimum.minimum_tpd < -0.70
+        split = tf.two_phase_flash(model, cold)
+        assert split.diagnostics["density_root_policy"] == "outer-branches"
+        assert split.converged and split.stable and split.nphases == 2
+        assert split.residual_norm <= 1e-12
+        for output in (minimum.minimum_tpd, split.phase_fractions[1]):
+            (slope,) = torch.autograd.grad(output, cold.temperature, create_graph=True)
+            (curvature,) = torch.autograd.grad(slope, cold.temperature)
+            assert torch.isfinite(curvature) and curvature != 0
+
 
 def main() -> None:
     """Require native imports and the expected dispatch, including reverse AD."""

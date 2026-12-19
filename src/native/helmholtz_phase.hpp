@@ -2,6 +2,7 @@
 
 #include "equilibrium.hpp"
 #include "helmholtz_hessian.hpp"
+#include <optional>
 
 namespace helmholtz {
 
@@ -18,15 +19,13 @@ struct IsothermalMixture {
     const int n;
     Vector wilson;
     const HelmholtzTables& tables;
-    const double temperature, ideal_density, max_density;
+    const double temperature, ideal_density;
     Vector ideal_curvature;
 
     IsothermalMixture(const HelmholtzTables& tables, const Ideal& ideal, double temperature,
                       double pressure, Vector wilson)
         : n(static_cast<int>(wilson.size())), wilson(std::move(wilson)), tables(tables),
           temperature(temperature), ideal_density(pressure / (*tables.gas * temperature)),
-          max_density(std::max(10 * ideal_density,
-                               100 * *std::max_element(tables.rhoc, tables.rhoc + n))),
           ideal_curvature(n) {
         // Kunz & Wagner (2012), Eqs. (12)-(13). The ideal contribution
         // to Cv is independent of density and linear in mole fractions.
@@ -36,140 +35,162 @@ struct IsothermalMixture {
         }
     }
 
-    // Pressure roots use the same log-density bounds, branch seeds and
-    // admissibility checks as MultiparameterEOS.molar_volume.
+    // Gernert, Jäger & Span (2014), section 5, doi:10.1016/j.fluid.2014.05.012.
+    // Work in reduced density d = rho/rho_r and pressure P/(rho_r R T).
     struct Isotherm {
         const Residual& residual;
         const Vector& x;
-        const double vr, tau, ideal_density, density_scale, max_density, ideal_curvature;
+        const double tau, target, ideal_curvature;
+        static constexpr int intervals_per_unit = 12;
+        ReducedPowers powers{0., tau};
 
-        double error(double log_density) const {
-            // Kunz & Wagner (2012), Eq. (18), Neumann et al. (2023), Eq. (11).
-            const double rho = 1. / std::exp(-log_density);
-            const double delta = rho * vr;
-            const auto a = residual.evaluate<1>(x, delta, tau);
-            return rho * (1 + delta * a.delta) / ideal_density - 1;
+        struct Point {
+            double d, error, slope, curvature, cv, alpha;
+
+            bool admissible(double target) const {
+                return slope > 0 && cv > 0 && std::isfinite(cv) &&
+                       std::abs(error) <= 1e-10 * target;
+            }
+        };
+
+        Point at(double d) {
+            // Kunz & Wagner (2012), Eq. (18) and Table B2. The first
+            // two density derivatives have the signs of P_rho and P_rhorho.
+            powers.set_density(d);
+            // Only the density derivatives and Cv enter the branch tests.
+            const auto a = residual.evaluate<3, true>(x, powers);
+            const double error = d * (1 + d * a.delta) - target;
+            const double slope = 1 + 2 * d * a.delta + d * d * a.dd;
+            const double curvature = 2 * a.delta + 4 * d * a.dd + d * d * a.ddd;
+            equilibrium::require(std::isfinite(error) && std::isfinite(slope) &&
+                                 std::isfinite(curvature));
+            return {d, error, slope, curvature, -(tau * tau * a.tt + ideal_curvature), a.value};
         }
 
-        double seeded_root(Root branch, bool above_reducing_temperature) const {
-            const double seed = branch == Root::liquid ? std::max(ideal_density, 3 * density_scale)
-                                                      : ideal_density;
-            double current = std::log(seed), value = error(current);
-            double slope = (error(current + 1e-4) - error(current - 1e-4)) / 2e-4;
-            for (int step = 0; step < 20; ++step) {
-                if (std::abs(value) <= 1e-10) {
-                    const double rho = std::exp(current);
-                    const bool consistent = branch == Root::liquid ? rho >= density_scale
-                                                                    : rho <= density_scale;
-                    if (!above_reducing_temperature && !consistent)
-                        break;
-                    // Keep the selected root even when pressure roundoff
-                    // exceeds the polishing target. A fresh scan can land
-                    // on another branch of a stiff isotherm.
-                    const double correction = value / slope;
-                    if (std::abs(value) > 1e-13 && std::abs(correction) < 1e-8 &&
-                        std::abs(error(current - correction)) < std::abs(value))
-                        current -= correction;
-                    return 1. / std::exp(-current);
-                }
-                const double next = current + std::clamp(-value / slope, -.5, .5);
-                if (!std::isfinite(next) || next == current)
+        // Safeguard Newton with the enclosing sign bracket. For a stationary
+        // point of the slope only the bracket and a secant step are needed.
+        Point refine(Point a, Point b, double Point::*field) {
+            if (a.d > b.d)
+                std::swap(a, b);
+            equilibrium::require(a.*field == 0 || b.*field == 0 ||
+                                 std::signbit(a.*field) != std::signbit(b.*field));
+            const double tolerance = field == &Point::error ? target * 5e-14 : 1e-14;
+            for (int step = 0; step < 80; ++step) {
+                const Point& best = std::abs(a.*field) < std::abs(b.*field) ? a : b;
+                const double value = best.*field;
+                if (std::abs(value) <= tolerance)
+                    return best;
+                const double mid = .5 * (a.d + b.d);
+                if (mid == a.d || mid == b.d)
                     break;
-                const double trial = error(next);
-                slope = (trial - value) / (next - current);
-                if (!std::isfinite(slope) || std::abs(slope) <= std::numeric_limits<double>::min())
-                    slope = (error(next + 1e-4) - error(next - 1e-4)) / 2e-4;
-                current = next;
-                value = trial;
+                double derivative;
+                if (field == &Point::error)
+                    derivative = best.slope;
+                else if (field == &Point::slope)
+                    derivative = best.curvature;
+                else
+                    derivative = (b.curvature - a.curvature) / (b.d - a.d);
+                const double next = derivative != 0 ? best.d - value / derivative : mid;
+                const Point trial = at(step < 12 && a.d < next && next < b.d ? next : mid);
+                if (std::signbit(trial.*field) == std::signbit(a.*field))
+                    a = trial;
+                else
+                    b = trial;
             }
-            return 0.;
+            return std::abs(a.*field) < std::abs(b.*field) ? a : b;
         }
 
-        // Keep a sign bracket around every secant update. A discontinuity
-        // that does not close the pressure equation is not a root.
-        double refine(double left, double right, double low, double high) const {
-            double previous = left, current = right, previous_value = low, value = high;
-            for (int step = 0; step < 12 + 80 && std::abs(value) > 1e-13; ++step) {
-                double candidate = .5 * (left + right);
-                if (candidate == left || candidate == right)
-                    break;
-                if (step < 12 && value != previous_value) {
-                    const double secant =
-                        current - value * (current - previous) / (value - previous_value);
-                    if (secant >= left && secant <= right && secant != current)
-                        candidate = secant;
+        // Search from the dilute limit or the dense bound. A change in
+        // curvature can hide a close pair of spinodals between two points
+        // with positive slopes. Locate the intervening slope minimum first.
+        std::optional<Point> outer(bool liquid, const Point& high) {
+            const double sign = liquid ? 1. : -1.;
+            const double lower = std::min(1e-8, target * 1e-4);
+            Point previous = liquid ? high : at(lower);
+            if (sign * previous.error < 0 || previous.slope <= 0 ||
+                sign * previous.curvature <= 0)
+                return {};
+            for (int i = 1; i <= high.d * intervals_per_unit; ++i) {
+                const double offset = static_cast<double>(i) / intervals_per_unit;
+                const double d = liquid ? std::max(lower, high.d - offset) : offset;
+                Point next = at(d);
+                const bool inflection = sign * next.curvature <= 0;
+                if (inflection && next.slope > 0) {
+                    // On the admissible side the slope decreases as we move
+                    // inwards. The endpoint tangent bounds the pressure change.
+                    if (std::abs(previous.error) > previous.slope * std::abs(d - previous.d))
+                        return {};
+                    next = refine(previous, next, &Point::curvature);
                 }
-                previous = current;
-                previous_value = value;
-                current = candidate;
-                value = error(current);
-                if (std::signbit(low) != std::signbit(value)) {
-                    right = current;
-                } else {
-                    left = current;
-                    low = value;
+                if (next.slope <= 0) {
+                    // Eqs. (46)-(50). The first maximum bounds the vapor
+                    // and the last minimum bounds the liquid.
+                    const auto limit = refine(previous, next, &Point::slope);
+                    if (sign * limit.curvature <= 0 || sign * limit.error >= 0)
+                        return {};
+                    next = limit;
                 }
+                if (sign * next.error <= 0) {
+                    const auto root = refine(previous, next, &Point::error);
+                    // Eqs. (51)-(52) apply over the whole sampled outer
+                    // interval, including the candidate.
+                    if (sign * root.curvature > 0 && root.admissible(target))
+                        return root;
+                    return {};
+                }
+                if (inflection)
+                    return {};
+                previous = next;
             }
-            if (std::abs(value) > 1e-13) {
-                current = .5 * (left + right);
-                value = error(current);
-            }
-            return std::abs(value) <= 1e-8 ? 1. / std::exp(-current) : 0.;
+            return {};
         }
 
-        double scan(Root branch, int intervals) const {
-            const double first = std::log(std::min(ideal_density * 1e-4, density_scale * 1e-8));
-            const double step = (std::log(max_density) - first) / intervals;
-            double left = first, low = error(left);
-            double selected = 0., best = std::numeric_limits<double>::infinity();
-            for (int i = 1; i <= intervals; ++i) {
-                const double right = first + i * step;
-                const double high = error(right);
-                double rho = 0.;
-                if (std::isfinite(low) && std::isfinite(high) &&
-                    (low == 0 || high == 0 || std::signbit(low) != std::signbit(high)))
-                    rho = refine(left, right, low, high);
-                left = right;
-                low = high;
-                if (rho == 0 || std::abs(rho - selected) <= 1e-8 * selected)
-                    continue;
-                if (branch == Root::vapor)
-                    return rho;
-                if (branch == Root::liquid) {
-                    selected = rho;
-                    continue;
-                }
-                // Neumann et al. (2023), Eqs. (11)-(12). Exclude negative
-                // isothermal stiffness and nonpositive total Cv before
-                // comparing Gibbs energies, including interior crossings.
-                const double delta = rho * vr;
-                const auto a = residual.evaluate<2>(x, delta, tau);
-                const double stiffness = 1 + 2 * delta * a.delta + delta * delta * a.dd;
-                const double cv_over_r = -(tau * tau * a.tt + ideal_curvature);
-                if (!(std::isfinite(stiffness) && stiffness > 0 &&
-                      std::isfinite(cv_over_r) && cv_over_r > 0))
-                    continue;
-                // Kunz & Wagner (2012), Table B1, residual G/(RT) at fixed T,P.
-                const double z = ideal_density / rho;
-                const double gibbs = a.value + z - 1 - std::log(z);
-                equilibrium::require(std::isfinite(gibbs) && std::abs(gibbs - best) > 1e-12);
-                if (gibbs < best) {
-                    best = gibbs;
-                    selected = rho;
-                }
+        // Section 5, step 3(b). A monotone isotherm has one root and need
+        // not have a vapor-like or liquid-like curvature everywhere.
+        Point single(const Point& high) {
+            Point previous = at(std::min(1e-8, target * 1e-4));
+            equilibrium::require(previous.slope > 0);
+            std::optional<Point> root;
+            for (int i = 1; i <= high.d * intervals_per_unit; ++i) {
+                const Point next = at(static_cast<double>(i) / intervals_per_unit);
+                equilibrium::require(next.slope > 0);
+                if (previous.curvature < 0 && next.curvature > 0)
+                    equilibrium::require(refine(previous, next, &Point::curvature).slope > 0);
+                if (previous.error <= 0 && next.error >= 0)
+                    root = refine(previous, next, &Point::error);
+                previous = next;
             }
-            return selected;
+            equilibrium::require(root && root->admissible(target));
+            return *root;
         }
 
-        double density(Root branch, bool above_reducing_temperature) const {
+        double select(Root branch) {
+            // Some water-rich solutions exceed 3 rho_r. Extend the finite
+            // bound once if the pressure equation is not enclosed there.
+            Point high = at(3.);
+            if (high.error < 0)
+                high = at(4.);
+            equilibrium::require(high.error >= 0);
             if (branch != Root::stable) {
-                const double rho = seeded_root(branch, above_reducing_temperature);
-                if (rho > 0)
-                    return rho;
+                const auto requested = outer(branch == Root::liquid, high);
+                return requested ? requested->d : single(high).d;
             }
-            // Halve the spacing if a close pair shared one interval.
-            const double rho = scan(branch, 95);
-            return rho > 0 ? rho : scan(branch, 190);
+            const auto vapor = outer(false, high);
+            const auto liquid = outer(true, high);
+            if (!vapor)
+                return liquid ? liquid->d : single(high).d;
+            if (!liquid)
+                return vapor->d;
+            // Section 5, step 4. Compare Gibbs energies only after testing
+            // the outer branches. The common ideal-gas reference cancels.
+            auto gibbs = [&](const Point& root) {
+                const double z = target / root.d;
+                return root.alpha + z - 1 - std::log(z);
+            };
+            const double gap = gibbs(*liquid) - gibbs(*vapor);
+            equilibrium::require(liquid->d > vapor->d && std::isfinite(gap) &&
+                                 std::abs(gap) > 1e-12);
+            return gap < 0 ? liquid->d : vapor->d;
         }
     };
 
@@ -180,11 +201,10 @@ struct IsothermalMixture {
         const Reduction tr(x, b.tc, b.tc_pair, b.bt, b.gt, false, true);
         const Reduction vr(x, b.rhoc, b.volume_pair, b.bv, b.gv, true, true);
         const double tau = tr.value / temperature;
-        const double scale = std::inner_product(x.begin(), x.end(), b.rhoc, 0.);
-        const Isotherm isotherm{tables.residual, x, vr.value, tau, ideal_density, scale,
-                                max_density, equilibrium::dot(x, ideal_curvature)};
-        const double rho = isotherm.density(branch, temperature >= tr.value);
-        const double delta = rho * vr.value;
+        Isotherm isotherm{tables.residual, x, tau, ideal_density * vr.value,
+                          equilibrium::dot(x, ideal_curvature)};
+        const double delta = isotherm.select(branch);
+        const double rho = delta / vr.value;
         equilibrium::require(rho > 0 && std::isfinite(rho) && !(delta == 1 && tau == 1));
         Vector gradient(n);
         const auto a = b.residual.evaluate<1>(x, delta, tau, &gradient);
