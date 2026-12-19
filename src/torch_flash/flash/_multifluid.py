@@ -120,9 +120,10 @@ def binary_stability(
         fraction = fraction - gradient / curvature.detach()
         if not bool((fraction > 0) & (fraction < 1)):
             return None
-        fraction = fraction - stationarity(fraction) / curvature.detach()
-        if not bool((fraction > 0) & (fraction < 1)):
-            return None
+        for _ in range(2):
+            fraction = fraction - stationarity(fraction) / curvature.detach()
+            if not bool((fraction > 0) & (fraction < 1)):
+                return None
         trial = torch.stack((fraction, 1.0 - fraction))
         distance = torch.dot(trial, potentials(trial) - reference)
     return StabilityResult(bool(distance >= -10 * tolerance), distance, trial, iterations, True)
@@ -379,12 +380,14 @@ def multicomponent_equilibrium(
     model: object, state: ChemicalState, mode: str, tolerance: float, limit: int
 ) -> FlashResult | StabilityResult | bool | None:
     """Try the shared Eigen search for fixed multifluid tables on CPU float64."""
-    if type(model) is not MultiparameterEOS or len(model.names) < 3:
+    if type(model) is not MultiparameterEOS or len(model.names) < 2:
         return None
     t, p, feed = state.temperature, state.pressure, state.composition
     if (
         torch.compiler.is_compiling()
+        or model.density_root_policy != "outer-branches"
         or not hasattr(_helmholtz_cpu.Kernel, "equilibrium")
+        or not hasattr(_helmholtz_cpu.Kernel, "equilibrium_density_policy")
         or not model.has_ideal_terms
         or t.ndim
         or p.ndim
@@ -443,9 +446,8 @@ def multicomponent_equilibrium(
         )
 
     diagnostics = {
-        "solver": "multicomponent-multifluid",
-        # Older editable builds compared all homogeneous Gibbs roots.
-        "density_root_policy": getattr(kernel, "equilibrium_density_policy", "homogeneous-gibbs"),
+        "solver": "binary-multifluid" if n == 2 else "multicomponent-multifluid",
+        "density_root_policy": kernel.equilibrium_density_policy,
     }
     if not split:
         return FlashResult(

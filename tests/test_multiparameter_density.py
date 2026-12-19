@@ -7,7 +7,7 @@ for GERG and EOS-CG mixtures, including scalar fallback from batched solves.
 import pytest
 import torch
 
-from torch_flash.eos import eoscg2021, gerg2008, gerg2008_hydrogen_2021
+from torch_flash.eos import _density, _helmholtz_cpu, eoscg2021, gerg2008, gerg2008_hydrogen_2021
 from torch_flash.exceptions import ConvergenceError
 
 DTYPE = torch.float64
@@ -48,7 +48,16 @@ def test_scalar_scan_retains_the_interior_gibbs_branch(factory, expected):
     model = factory(("nitrogen", "carbon_dioxide"))
     x = torch.tensor([0.2, 0.8], dtype=DTYPE)
     t, p = x.new_tensor(240.0), x.new_tensor(3.0e6)
+    # The interior crossing passes both local response checks. It is
+    # disconnected from both outer branches by spinodals.
+    outer = model.molar_volume(t, p, x)
+    vapor = model.molar_volume(t, p, x, "vapor")
+    torch.testing.assert_close(outer, vapor, rtol=2e-13, atol=0)
+    torch.testing.assert_close(model.pressure(t, outer, x), p, atol=0, rtol=2e-13)
+    model.density_root_policy = "homogeneous-gibbs"
     v = model.molar_volume(t, p, x)
+    assert model.molar_heat_capacity_cv(t, v.reciprocal(), x) > 0
+    assert outer > v
     assert model.molar_volume(t, p, x, "liquid") < v < model.molar_volume(t, p, x, "vapor")
     torch.testing.assert_close(v, x.new_tensor(expected), atol=0, rtol=2e-13)
     torch.testing.assert_close(model.pressure(t, v, x), p, atol=0, rtol=1e-10)
@@ -113,6 +122,15 @@ def test_co2_water_pressure_crossings(co2_water, num_regression):
         co2_water.pressure(t, v, x), p[:, None].expand_as(v), rtol=1e-9, atol=0
     )
 
+    for phase in ("stable", "liquid", "vapor"):
+        batch = co2_water.molar_volume(t, p, x, phase)
+        single = torch.stack([co2_water.molar_volume(t, value, x, phase) for value in p])
+        for result in (batch, single):
+            torch.testing.assert_close(result, v[:, 2], rtol=2e-13, atol=0)
+            torch.testing.assert_close(co2_water.pressure(t, result, x), p, rtol=1e-12, atol=0)
+
+    # Explicitly reproduce every mathematical crossing from the original search.
+    co2_water.density_root_policy = "homogeneous-gibbs"
     for phase, column in (("stable", 2), ("liquid", 2), ("vapor", 0)):
         batch = co2_water.molar_volume(t, p, x, phase)
         single = torch.stack([co2_water.molar_volume(t, value, x, phase) for value in p])
@@ -186,6 +204,7 @@ def test_admissible_density_preserves_trainable_pressure_identity():
 def test_sole_thermally_unstable_crossing_requires_a_finer_scan(co2_water, monkeypatch):
     x = torch.tensor([0.85, 0.15], dtype=DTYPE)
     t, p = x.new_tensor(260.0), x.new_tensor(4e6)
+    co2_water.density_root_policy = "homogeneous-gibbs"
     scan = co2_water._bracketed_log_densities
     roots = []
 
@@ -249,10 +268,20 @@ def _density_inputs(point):
 
 def test_density_branches_before_shared_search(num_regression, subtests):
     """Verify pressure closure, phase selection and stable-branch derivatives."""
-    # Snapshot from the original, independent vapor and liquid searches.
+    bank = _density_bank("homogeneous-gibbs", subtests)
+    num_regression.check(bank, default_tolerance={"rtol": 1e-11, "atol": 0})
+
+
+def test_outer_density_branches(num_regression, subtests):
+    bank = _density_bank("outer-branches", subtests)
+    num_regression.check(bank, default_tolerance={"rtol": 1e-11, "atol": 0})
+
+
+def _density_bank(policy, subtests):
     bank = {}
     for factory, names, conditions in _DENSITY_CASES:
         model = factory(names)
+        model.density_root_policy = policy
         point = torch.tensor(conditions, dtype=DTYPE)
         t, p, x = _density_inputs(point)
         volumes = {}
@@ -267,7 +296,7 @@ def test_density_branches_before_shared_search(num_regression, subtests):
         )
         with subtests.test(derivatives=factory.__name__):
             _check_stable_density_gradients_and_curvature(model, point)
-    num_regression.check(bank, default_tolerance={"rtol": 1e-11, "atol": 0})
+    return bank
 
 
 def _check_stable_density_gradients_and_curvature(model, point):
@@ -353,7 +382,14 @@ def test_hydrogen_gerg_batched_stable_roots_match_scalar_and_reject_discontinuit
         [[0.75, 0.25], [0.75, 0.25], [0.25, 0.75]],
         dtype=DTYPE,
     )
+    with pytest.raises(ConvergenceError, match="locally admissible"):
+        model.molar_volume(temperature[0], pressure[0], composition[0])
+    with pytest.raises(ConvergenceError, match="locally admissible"):
+        model.molar_volume(temperature, pressure, composition, "liquid")
+    outer = model.molar_volume(temperature[1:], pressure[1:], composition[1:])
+    model.density_root_policy = "homogeneous-gibbs"
     batched = model.molar_volume(temperature, pressure, composition, "liquid")
+    torch.testing.assert_close(outer, batched[1:], rtol=2e-11, atol=1e-15)
     scalar = _scalar_volumes(model, temperature, pressure, composition, "liquid")
     torch.testing.assert_close(batched, scalar, rtol=2.0e-11, atol=1.0e-15)
     pressure_residual = (model.pressure(temperature, batched, composition) - pressure) / pressure
@@ -536,3 +572,191 @@ def test_gerg_batched_vapor_root_accepts_a_unique_dense_co2_rich_phase():
     torch.testing.assert_close(batched, scalar, rtol=2.0e-10, atol=1.0e-14)
     density_scale = torch.sum(compositions[1] * model.critical_density)
     assert batched[1].reciprocal() > density_scale
+
+
+def test_outer_density_search_is_local_to_each_row(monkeypatch):
+    # At 285 K the interior crossing has lower Gibbs energy. At 295 K
+    # only one pressure crossing survives above the two turning points.
+    model = eoscg2021(("carbon_dioxide", "nitrogen", "methane", "oxygen"))
+    t = torch.tensor([285.0, 295.0], dtype=DTYPE)
+    p = t.new_tensor([6e6, 6963514.085410291])
+    x = t.new_tensor([[0.9298, 0.07, 0.0001, 0.0001], [0.95, 0.01, 0.03, 0.01]])
+    reference = _scalar_volumes(model, t, p, x, "stable")
+    assert reference[0].reciprocal() < 5300
+    assert 11400 < reference[1].reciprocal() < 11420
+    torch.testing.assert_close(model.pressure(t, reference, x), p, rtol=2e-12, atol=0)
+    torch.testing.assert_close(model.molar_volume(t, p, x), reference, rtol=2e-13, atol=0)
+
+    # A failure in the native search must only retry the affected row.
+    def incomplete(*args):
+        volumes = reference.clone()
+        volumes[1] = torch.nan
+        return volumes
+
+    monkeypatch.setattr(_helmholtz_cpu, "outer_volumes", incomplete)
+    recovered = model.molar_volume(t, p, x)
+    assert recovered[0] == reference[0]
+    torch.testing.assert_close(recovered, reference, rtol=2e-12, atol=0)
+    model.density_root_policy = "unknown"
+    with pytest.raises(ValueError, match="density root policy"):
+        model.molar_volume(t, p, x)
+
+
+@pytest.mark.parametrize("factory", [gerg2008, eoscg2021])
+def test_tensor_outer_branches_and_implicit_derivatives(factory, monkeypatch):
+    model = factory(("nitrogen", "carbon_dioxide"))
+    t = torch.tensor([240.0, 240.0, 380.0], dtype=DTYPE)
+    p = t.new_tensor([3e6, 6e6, 2e6])
+    x = t.new_tensor([[0.2, 0.8], [0.1775, 0.8225], [0.7, 0.3]])
+    phases = ("stable", "vapor", "liquid")
+    reference = {phase: model.molar_volume(t, p, x, phase) for phase in phases}
+    assert reference["liquid"][0] < reference["vapor"][0]
+    assert reference["stable"][0] == reference["vapor"][0]
+    assert reference["stable"][1].reciprocal() > 2e4
+    monkeypatch.setattr(_helmholtz_cpu, "Kernel", None)
+    with torch.inference_mode():
+        for phase in phases:
+            v = model.molar_volume(t, p, x, phase)
+            torch.testing.assert_close(v, reference[phase], rtol=2e-12, atol=0)
+            torch.testing.assert_close(model.pressure(t, v, x), p, rtol=2e-12, atol=0)
+
+    def closure(temp):
+        v = model.molar_volume(temp, p, x)
+        return (model.pressure(temp, v, x) / p - 1).sum()
+
+    derivative = closure
+    for _ in range(3):
+        derivative = torch.func.grad(derivative)
+    torch.testing.assert_close(derivative(t[0]), t.new_zeros(()), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "factory,temperature,pressure,density",
+    [
+        (gerg2008, 285.0, 6139096.117148616, 14212.6571858179),
+        (eoscg2021, 289.0, 6664022.469507834, 8040.662847997055),
+    ],
+)
+def test_outer_branches_close_to_a_spinodal(factory, temperature, pressure, density, monkeypatch):
+    # A 0.01 Pa offset from the pressure extremum leaves two crossings
+    # inside one grid interval. Vanishing stiffness amplifies density
+    # roundoff. Require pressure closure and the independent slope sign.
+    model = factory(("nitrogen", "carbon_dioxide"))
+    x = torch.tensor([0.07, 0.93], dtype=DTYPE)
+    t, p = x.new_tensor(temperature), x.new_tensor(pressure)
+    expected = x.new_tensor(density)
+    native = model.molar_volume(t, p, x)
+    monkeypatch.setattr(_helmholtz_cpu, "Kernel", None)
+    fallback = model.molar_volume(t, p, x)
+    for volume in (native, fallback):
+        torch.testing.assert_close(volume.reciprocal(), expected, rtol=2e-9, atol=0)
+        torch.testing.assert_close(model.pressure(t, volume, x), p, rtol=2e-13, atol=0)
+        assert model.pressure_and_derivatives(t, volume.reciprocal(), x)[2] > 0
+
+
+def test_density_series_match_autodiff():
+    # Exercise pure, Gaussian and departure terms independently of root choice.
+    model = eoscg2021(("carbon_dioxide", "water", "hydrogen"))
+    x = torch.tensor([0.94, 0.04, 0.02], dtype=DTYPE)
+    pure, pairs, _ = model._residual_series(x.new_tensor(1.06), x)
+    delta = x.new_tensor([0.2, 0.8, 1.3, 2.1])
+    tau = x.new_tensor(1.06)
+
+    def derivative(d):
+        return model._evaluate_nonanalytic(d, tau)
+
+    for actual in _density._critical_derivatives(model, delta, tau):
+        derivative = torch.func.jacrev(derivative)
+        expected = torch.vmap(derivative)(delta)
+        torch.testing.assert_close(actual, expected, rtol=2e-12, atol=2e-11)
+    for series in (pure, pairs):
+
+        def values(d, series=series):
+            return series.evaluate(d, False)
+
+        derivative = values
+        for actual in series.density_derivatives(delta):
+            derivative = torch.func.jacrev(derivative)
+            expected = torch.vmap(derivative)(delta)
+            torch.testing.assert_close(actual, expected, rtol=2e-12, atol=2e-11)
+
+
+def test_single_interior_crossing_is_not_an_outer_branch(monkeypatch):
+    # At 260 K the second pair of spinodals lies between consecutive
+    # coarse samples. The sole crossing is inside both outer bounds.
+    model = gerg2008(("nitrogen", "carbon_dioxide"))
+    x = torch.tensor([0.2, 0.8], dtype=DTYPE)
+    t, p = x.new_tensor(260.0), x.new_tensor(5643289.060784679)
+    rho = x.new_tensor([13500.0, 13700.0, 13900.0])
+    slopes = model.pressure_and_derivatives(t, rho, x)[2]
+    assert slopes[0] > 0 and slopes[1] < 0 and slopes[2] > 0
+    for phase in ("stable", "liquid", "vapor"):
+        with pytest.raises(ConvergenceError, match="locally admissible"):
+            model.molar_volume(t, p, x, phase)
+    monkeypatch.setattr(_helmholtz_cpu, "Kernel", None)
+    with pytest.raises(ConvergenceError, match="locally admissible"):
+        model.molar_volume(t, p, x)
+
+
+def test_reducing_temperature_with_padded_critical_terms(monkeypatch):
+    model = eoscg2021(("nitrogen", "carbon_dioxide"))
+    x = torch.tensor([0.2, 0.8], dtype=DTYPE)
+    t, _ = model.reducing_functions(x)
+    p = x.new_tensor([1e5, 3e6, 15e6])
+    expected = model.molar_volume(t, p, x)
+    monkeypatch.setattr(_helmholtz_cpu, "Kernel", None)
+    t = t.expand_as(p).clone().requires_grad_()
+    v = model.molar_volume(t, p, x)
+    torch.testing.assert_close(v, expected, rtol=2e-12, atol=0)
+    residual = model.pressure(t, v, x) / p - 1
+    torch.testing.assert_close(residual, torch.zeros_like(p), rtol=0, atol=2e-12)
+    for _ in range(3):
+        (residual,) = torch.autograd.grad(residual.sum(), t, create_graph=True)
+        torch.testing.assert_close(residual, torch.zeros_like(p), rtol=0, atol=2e-12)
+
+
+def test_tensor_search_uses_live_fitted_tables(monkeypatch):
+    model = eoscg2021(("nitrogen", "carbon_dioxide"), trainable=True)
+    x = torch.tensor([0.2, 0.8], dtype=DTYPE)
+    t, _ = model.reducing_functions(x)
+    t = t.detach()
+    p = x.new_tensor(3e6)
+    before = model.molar_volume(t, p, x)
+    # Include a nonzero amplitude for a linear padded entry at tau = 1.
+    with torch.no_grad():
+        model.pure_nonanalytic_n[0, 0].fill_(1e-6)
+        model.pure_n[1, 0].add_(1e-5)
+    after = model.molar_volume(t, p, x)
+    assert before != after
+    # A fitted table can be a noncontiguous optimizer view. It cannot
+    # back the native kernel, but the tensor solve must retain its gradient.
+    model.pure_n = torch.nn.Parameter(model.pure_n.mT.contiguous().mT)
+    assert not model.pure_n.is_contiguous()
+    fallback = model.molar_volume(t, p, x)
+    torch.testing.assert_close(fallback, after, rtol=2e-12, atol=0)
+    (sensitivity,) = torch.autograd.grad(fallback, model.pure_n)
+    assert bool(torch.isfinite(sensitivity).all() & (sensitivity != 0).any())
+    monkeypatch.setattr(_helmholtz_cpu, "Kernel", None)
+    v = model.molar_volume(t, p, x)
+    torch.testing.assert_close(v, after, rtol=2e-12, atol=0)
+    residual = model.pressure(t, v, x) / p - 1
+    (gradient,) = torch.autograd.grad(residual, model.pure_n)
+    torch.testing.assert_close(gradient, torch.zeros_like(gradient), rtol=0, atol=2e-12)
+
+
+def test_density_tangent_on_first_use_inside_transform():
+    # Instantiating inside the transform wraps both the state and tables.
+    # The tangent comes exclusively from implicit differentiation of P.
+    names = ("nitrogen", "carbon_dioxide")
+    x = torch.tensor([0.2, 0.8], dtype=DTYPE)
+    t, p = x.new_tensor(240.0), x.new_tensor(3e6)
+    model = gerg2008(names)
+
+    def density(pressure):
+        return gerg2008(names).molar_volume(t, pressure, x).reciprocal()
+
+    rho, tangent = torch.func.jvp(density, (p,), (torch.ones_like(p),))
+    expected = model.molar_volume(t, p, x).reciprocal()
+    slope = model.pressure_and_derivatives(t, expected, x)[2]
+    torch.testing.assert_close(rho, expected, rtol=2e-12, atol=0)
+    torch.testing.assert_close(tangent, slope.reciprocal(), rtol=2e-12, atol=0)

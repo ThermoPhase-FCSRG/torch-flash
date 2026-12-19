@@ -95,6 +95,82 @@ def _kernel(model: MultiparameterEOS, with_ideal: bool = False) -> Any:
     return _kernels[model]
 
 
+def _volume_kernel(model: MultiparameterEOS) -> Any:
+    """Obtain unwrapped storage only inside the discrete search."""
+    if model._parameters:
+        # The discrete search may read fitted coefficients at their current
+        # values. Never retain these views across steps of an optimizer.
+        tables = {**model._buffers, **model._parameters}
+        if any(
+            a is None
+            or not a.is_cpu
+            or a.dtype != torch.float64
+            or a.is_inference()
+            or not a.is_contiguous()
+            or not a.numel()
+            for a in tables.values()
+        ):
+            return None
+        kernel = Kernel(
+            {name: a.detach() for name, a in tables.items() if a is not None},
+            len(model.names),
+            model._has_nonanalytic_terms,
+            model._has_gaob_terms,
+        )
+    else:
+        kernel = _kernel(model, with_ideal=True)
+    return kernel
+
+
+class _VolumeSearch(torch.autograd.Function):
+    """Unwrap only the discrete root search under torch.func transforms."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(states: Tensor, model: MultiparameterEOS, phase: str) -> Tensor:
+        kernel = _volume_kernel(model)
+        if kernel is None:
+            raise ValueError("Density search needs tensor tables")
+        return torch.from_numpy(kernel.outer_volumes(states.numpy(), phase))
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: Any, output: Tensor) -> None:
+        ctx.mark_non_differentiable(output)
+
+    @staticmethod
+    def jvp(ctx: Any, *directions: Any) -> None:
+        return None
+
+
+def outer_volumes(
+    model: MultiparameterEOS, t: Tensor, p: Tensor, x: Tensor, phase: str
+) -> Tensor | None:
+    """Locate roots in float64. The pressure identity supplies all derivatives."""
+    if (
+        torch.compiler.is_compiling()
+        or not hasattr(Kernel, "outer_volumes")
+        or not model.has_ideal_terms
+        or any(not a.is_cpu or a.dtype != torch.float64 for a in (t, p, x))
+        or not _overrides.isdisjoint(vars(model))
+    ):
+        return None
+    if _transformed() and any(
+        torch._C._functorch.is_functorch_wrapped_tensor(b)
+        for b in (*model.buffers(), *model.parameters())
+    ):
+        return None
+    states = (
+        torch.cat((t[..., None], p[..., None], x), dim=-1).detach().reshape(-1, x.shape[-1] + 2)
+    )
+    try:
+        search = _VolumeSearch.apply if _transformed() else _VolumeSearch.forward
+        result: Tensor = search(states, model, phase)
+    except ValueError:
+        return None
+    return result.view(t.shape)
+
+
 _replaying: ContextVar[bool] = ContextVar("helmholtz_graph_replay", default=False)
 _state_methods = {
     "pressure": "pressure",

@@ -30,6 +30,8 @@ def _state(point):
 
 def test_binary_minimum_and_nontrivial_stationarity_derivatives():
     model = gerg2008(("nitrogen", "carbon_dioxide"))
+    # Keep the original pressure scan and its stationary-point regression.
+    model.density_root_policy = "homogeneous-gibbs"
     q = torch.tensor([285.0, 6.0, 0.07, 0.93], dtype=DTYPE)
 
     def solve(point):
@@ -78,7 +80,7 @@ def test_binary_minimum_safeguards(monkeypatch):
     monkeypatch.setattr(
         model, "log_fugacity_coefficients", lambda t, p, x, phase: torch.zeros_like(x)
     )
-    for curvature, gradient in ((-1.0, 0.0), (1.0, 2.0)):
+    for curvature, gradient in ((-1.0, 0.0), (1.0, 2.0), (0.1, 0.0)):
         monkeypatch.setattr(
             torch.func,
             "grad_and_value",
@@ -100,33 +102,37 @@ def _values(result):
     )
 
 
+def _check_binary_split(model, state):
+    result = two_phase_flash(model, state, tolerance=1e-12)
+    assert result.diagnostics["solver"] == "binary-multifluid"
+    assert result.converged and result.nphases == 2
+    liquid, vapor = result.phases
+    assert 0 < result.phase_fractions[1] < 1 and liquid.molar_volume < vapor.molar_volume
+    torch.testing.assert_close(liquid.log_fugacities, vapor.log_fugacities, atol=1e-12, rtol=0)
+    phases = torch.stack((liquid.composition, vapor.composition))
+    torch.testing.assert_close(
+        result.phase_fractions @ phases, state.composition, rtol=0, atol=3e-15
+    )
+
+    wilson = wilson_k_values(model, state.temperature, state.pressure)
+    reference = two_phase_flash(
+        model, state, initial_k_values=wilson, check_stability=False, tolerance=1e-12
+    )
+    assert reference.converged and "solver" not in reference.diagnostics
+    torch.testing.assert_close(_values(result), _values(reference), rtol=0, atol=2e-12)
+    return result, reference
+
+
 def test_binary_helmholtz_splits_match_tensor_bank(num_regression):
+    # Keep all six reference splits under the original homogeneous policy.
     bank = []
     for factory in (gerg2008, gerg2008_hydrogen_2021, eoscg2021):
         for names, coordinates in _CASES:
             model = factory(names)
+            model.density_root_policy = "homogeneous-gibbs"
             state = _state(torch.tensor(coordinates, dtype=DTYPE))
-            result = two_phase_flash(model, state, tolerance=1e-12)
-            assert result.diagnostics["solver"] == "binary-multifluid"
-            assert result.converged and result.nphases == 2
-            liquid, vapor = result.phases
-            assert 0 < result.phase_fractions[1] < 1 and liquid.molar_volume < vapor.molar_volume
-            torch.testing.assert_close(
-                liquid.log_fugacities, vapor.log_fugacities, atol=1e-12, rtol=0
-            )
-            phases = torch.stack((liquid.composition, vapor.composition))
-            torch.testing.assert_close(
-                result.phase_fractions @ phases, state.composition, rtol=0, atol=3e-15
-            )
-
-            wilson = wilson_k_values(model, state.temperature, state.pressure)
-            reference = two_phase_flash(
-                model, state, initial_k_values=wilson, check_stability=False, tolerance=1e-12
-            )
-            assert reference.converged and "solver" not in reference.diagnostics
-            reference_values = _values(reference)
-            torch.testing.assert_close(_values(result), reference_values, rtol=0, atol=2e-12)
-            bank.append(reference_values)
+            _, reference = _check_binary_split(model, state)
+            bank.append(_values(reference))
     fields = ("beta", "x1", "y1", "liquid_z", "vapor_z")
     num_regression.check(
         dict(zip(fields, torch.stack(bank).mT.numpy(), strict=True)),
@@ -173,6 +179,8 @@ def test_binary_helmholtz_rejects_nonphysical_and_unresolved_splits(monkeypatch)
     for ends in ((0.5, 0.5, 1), (0.1, 0.2, 1), (0.99, 0.70, 1)):
         monkeypatch.setattr(two_phase, "binary_split", lambda *args, result=ends: result)
         assert two_phase._multifluid_split(model, state, k, 1e-8) is None
+    # Exercise the Python binary search even with the native kernel installed.
+    monkeypatch.setattr(two_phase, "multicomponent_equilibrium", lambda *args: None)
     fallback = two_phase_flash(model, state, check_stability=False)
     assert fallback.converged and fallback.nphases == 2 and "solver" not in fallback.diagnostics
 
@@ -232,6 +240,110 @@ def _verify_minimum(model, state, minimum, feed_root="stable", trial_root="stabl
     # space is stronger than a small gradient in nearly saturated logits.
     difference = potential(trial, trial_root) - potential(state.composition, feed_root)
     torch.testing.assert_close(difference, minimum.minimum_tpd.expand_as(trial), rtol=0, atol=1e-9)
+
+
+def _check_general_minimum(model, state, minimum, start):
+    # The explicit start bypasses the native TPD iteration. Both searches
+    # must use the same feed and trial roots for the chemical potentials.
+    reference = tangent_plane_stability(
+        model, state, initial_compositions=(state.composition.new_tensor(start),), tolerance=1e-12
+    )
+    assert not reference.stable
+    _verify_minimum(model, state, reference)
+    torch.testing.assert_close(reference.minimum_tpd, minimum.minimum_tpd, rtol=0, atol=2e-12)
+    torch.testing.assert_close(
+        reference.trial_composition, minimum.trial_composition, rtol=0, atol=2e-12
+    )
+
+
+@_NATIVE_MULTIFLUID
+def test_binary_multifluid_outer_branches(num_regression, subtests):
+    bank = []
+    for factory in (gerg2008, gerg2008_hydrogen_2021, eoscg2021):
+        for names, coordinates in _CASES:
+            with subtests.test(model=factory.__name__, components=names):
+                model = factory(names)
+                state = _state(torch.tensor(coordinates, dtype=DTYPE))
+                split, reference = _check_binary_split(model, state)
+                assert reference.stable and reference.residual_norm <= 1e-12
+                assert reference.diagnostics["density_root_policy"] == "outer-branches"
+                assert split.stable and split.diagnostics["density_root_policy"] == "outer-branches"
+                assert split.diagnostics["minimum_phase_curvature"] > 1e-10
+                t, p = state.temperature, state.pressure
+                for phase in split.phases:
+                    x = phase.composition
+                    volume = model.molar_volume(t, p, x, "stable")
+                    torch.testing.assert_close(volume, phase.molar_volume, rtol=2e-12, atol=0)
+                    torch.testing.assert_close(model.pressure(t, volume, x), p, rtol=2e-12, atol=0)
+
+                # StabilityResult has no solver identifier. Call the native
+                # search directly so a fallback is visible as a missing result.
+                minimum = _multifluid.multicomponent_equilibrium(
+                    model, state, "stability", 1e-9, 40
+                )
+                assert minimum is not None and not minimum.stable and not is_stable_tp(model, state)
+                _verify_minimum(model, state, minimum)
+                # CO2/H2 has a dense feed and dilute trial. N2/CO2 reverses them.
+                dense = names[0] == "carbon_dioxide"
+                start = [0.25, 0.75] if dense else [0.016, 0.984]
+                _check_general_minimum(model, state, minimum, start)
+                feed = model.molar_volume(t, p, state.composition)
+                expected = model.molar_volume(
+                    t, p, state.composition, "liquid" if dense else "vapor"
+                )
+                torch.testing.assert_close(feed, expected, rtol=2e-12, atol=0)
+                stability = torch.stack(
+                    (feed.reciprocal(), minimum.minimum_tpd, minimum.trial_composition[0])
+                )
+                bank.append(torch.cat((_values(split), stability)))
+    keys = ("beta", "x1", "y1", "liquid_z", "vapor_z", "feed_density", "tpd", "trial1")
+    num_regression.check(
+        dict(zip(keys, torch.stack(bank).mT.numpy(), strict=True)),
+        default_tolerance={"rtol": 1e-10, "atol": 0},
+    )
+
+
+@_NATIVE_MULTIFLUID
+@pytest.mark.parametrize("operation", ("flash", "stability"))
+def test_binary_multifluid_third_derivatives(multifluid_factory, operation, monkeypatch):
+    model = multifluid_factory(("carbon_dioxide", "hydrogen"))
+    point = torch.tensor([260.0, 4.0, 0.94, 0.06], dtype=DTYPE)
+    direction = point.new_tensor([1.0, 0.2, 0.01, -0.01])
+
+    def derivative(offset, order, *, general=False):
+        u = point.new_tensor(offset, requires_grad=True)
+        state = _tp(point + u * direction)
+        if operation == "flash":
+            start = wilson_k_values(model, point[0], point[1] * 1e6) if general else None
+            split = two_phase_flash(
+                model, state, initial_k_values=start, check_stability=False, tolerance=1e-12
+            )
+            assert split.converged and split.stable and split.nphases == 2
+            assert ("solver" not in split.diagnostics) == general
+            value = split.phase_fractions[1]
+        else:
+            starts = (point.new_tensor([0.25, 0.75]),) if general else None
+            minimum = tangent_plane_stability(
+                model, state, initial_compositions=starts, tolerance=1e-11
+            )
+            assert minimum.converged and not minimum.stable
+            # Stationarity can mask incorrect trial derivatives in the TPD itself.
+            value = minimum.trial_composition[0]
+        for level in range(order):
+            (value,) = torch.autograd.grad(value, u, create_graph=level + 1 < order)
+        return value
+
+    # The perturbation preserves normalization and both physical branches.
+    step = 1e-4
+    numerical = (derivative(step, 2) - derivative(-step, 2)) / (2 * step)
+    for general in (False, True):
+        actual = derivative(0.0, 3, general=general)
+        torch.testing.assert_close(actual, numerical, rtol=1e-6, atol=2e-10)
+
+    # Without the Eigen search, the binary solver differentiates its own
+    # fixed-Jacobian iterations, separately from the general solver.
+    monkeypatch.delattr(_helmholtz_cpu.Kernel, "equilibrium")
+    torch.testing.assert_close(derivative(0.0, 3), numerical, rtol=1e-6, atol=2e-10)
 
 
 @_NATIVE_MULTIFLUID
@@ -484,6 +596,22 @@ def test_cold_multifluid_outer_branches(num_regression, subtests):
                 # Independently solve for a dense feed and a dilute trial.
                 # The homogeneous Gibbs minimum is on an interior loop.
                 _verify_minimum(model, state, minimum, "liquid", "vapor")
+                if len(feed) == 3:
+                    _check_general_minimum(model, state, minimum, [0.25, 0.70, 0.05])
+                    wilson = wilson_k_values(model, state.temperature, state.pressure)
+                    reference = two_phase_flash(
+                        model, state, initial_k_values=wilson, tolerance=1e-12
+                    )
+                    assert reference.converged and reference.stable and reference.nphases == 2
+                    assert "solver" not in reference.diagnostics
+                    assert reference.residual_norm <= 1e-12
+                    torch.testing.assert_close(
+                        _values(reference), _values(result), rtol=0, atol=2e-12
+                    )
+                    for actual, expected in zip(reference.phases, result.phases, strict=True):
+                        torch.testing.assert_close(
+                            actual.composition, expected.composition, rtol=0, atol=2e-12
+                        )
                 bank.append(
                     torch.stack(
                         (
@@ -563,8 +691,9 @@ def test_cold_multifluid_minimum_and_conflicting_density_roots(
 ):
     model = factory(("carbon_dioxide", "hydrogen", "nitrogen"))
     state = _tp(torch.tensor([260.0, 4.0, 0.94, 0.05, 0.01], dtype=DTYPE))
-    # Explicit starts retain the tensor solver's homogeneous Gibbs
-    # convention. Recover the interior minimum from an equimolar trial.
+    # Reproduce the previous Gibbs convention explicitly, including its
+    # conflicting interior minimum and phase-specific flash diagnostics.
+    model.density_root_policy = "homogeneous-gibbs"
     if factory is gerg2008:
         trial = torch.full_like(state.composition, 1 / 3)
         minimum = tangent_plane_stability(model, state, initial_compositions=(trial,))
@@ -649,9 +778,11 @@ def test_trace_fraction_cannot_hide_failed_tpd_stationarity():
     # The gradient in log ratios is tiny at a nearly pure hydrogen trial.
     # The negative distance proves instability, not a converged minimum.
     trial = state.composition.new_tensor([5e-14, 1.0, 1e-14])
-    result = tangent_plane_stability(model, state, initial_compositions=(trial,))
-    assert result.minimum_tpd < 0 and not result.stable and not result.converged
-    assert result.iterations == 1
+    for policy in ("outer-branches", "homogeneous-gibbs"):
+        model.density_root_policy = policy
+        result = tangent_plane_stability(model, state, initial_compositions=(trial,))
+        assert result.minimum_tpd < 0 and not result.stable and not result.converged
+        assert result.iterations == 1
 
 
 @_NATIVE_MULTIFLUID
@@ -694,3 +825,15 @@ def test_invalid_native_phase_amounts_force_a_new_solve(monkeypatch):
     torch.testing.assert_close(
         result.phase_fractions @ phases, state.composition, rtol=0, atol=3e-15
     )
+
+
+def test_outer_roots_in_trust_region_flash():
+    model = gerg2008(("nitrogen", "carbon_dioxide"))
+    state = _tp(torch.tensor([285.0, 6.0, 0.07, 0.93], dtype=DTYPE))
+    reference = two_phase_flash(model, state, tolerance=1e-12)
+    result = two_phase.two_phase_trust_region_flash(
+        model, state, check_stability=False, tolerance=1e-10
+    )
+    assert result.converged and result.stable and result.nphases == 2
+    assert result.diagnostics["density_root_policy"] == "outer-branches"
+    torch.testing.assert_close(_values(result), _values(reference), rtol=0, atol=2e-11)

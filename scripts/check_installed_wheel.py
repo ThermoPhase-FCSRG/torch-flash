@@ -83,6 +83,7 @@ def _check_multifluid_equilibrium() -> None:
     """Exercise the installed Eigen search and its implicit derivative."""
     assert hasattr(_helmholtz_cpu.Kernel, "equilibrium")
     assert hasattr(_helmholtz_cpu.Kernel, "equilibrium_jacobian")
+    assert hasattr(_helmholtz_cpu.Kernel, "outer_volumes")
     temperature = torch.tensor(295.0, dtype=torch.float64, requires_grad=True)
     state = tf.ChemicalState(
         temperature, temperature.new_tensor(7.0e6), temperature.new_tensor([0.95, 0.01, 0.04])
@@ -96,6 +97,17 @@ def _check_multifluid_equilibrium() -> None:
         assert result.nphases == 2 and result.converged and result.residual_norm <= 1e-12
         (slope,) = torch.autograd.grad(result.phase_fractions[1], temperature)
         assert 0.16 < slope < 0.18
+
+        binary = factory(("nitrogen", "carbon_dioxide"))
+        feed = temperature.new_tensor([0.07, 0.93])
+        t, p = temperature.new_tensor(285.0), temperature.new_tensor(6e6)
+        split = tf.two_phase_flash(binary, tf.ChemicalState(t, p, feed))
+        assert split.converged and split.stable and split.nphases == 2
+        assert split.diagnostics["solver"] == "binary-multifluid"
+        assert split.diagnostics["density_root_policy"] == "outer-branches"
+        for phase in split.phases:
+            volume = binary.molar_volume(t, p, phase.composition)
+            torch.testing.assert_close(volume, phase.molar_volume, rtol=2e-12, atol=0)
 
         # A homogeneous Gibbs scan also admits an interior root here.
         cold = tf.ChemicalState(

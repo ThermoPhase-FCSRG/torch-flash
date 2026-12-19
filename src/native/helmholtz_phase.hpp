@@ -147,15 +147,33 @@ struct IsothermalMixture {
 
         // Section 5, step 3(b). A monotone isotherm has one root and need
         // not have a vapor-like or liquid-like curvature everywhere.
-        Point single(const Point& high) {
+        Point single(const Point& high, bool homogeneous) {
             Point previous = at(std::min(1e-8, target * 1e-4));
-            equilibrium::require(previous.slope > 0);
+            equilibrium::require(previous.slope > 0 && high.slope > 0);
             std::optional<Point> root;
+            // A prescribed homogeneous state can have just one crossing
+            // even on a nonmonotone isotherm. Only accept that crossing
+            // outside *all* loops: every pressure extremum must lie on the
+            // same side of the target. This does not assign a phase label.
+            double first_extremum = 0.;
+            auto check_extremum = [&](const Point& a, const Point& b) {
+                equilibrium::require(homogeneous);
+                const Point limit = refine(a, b, &Point::slope);
+                if (first_extremum == 0.)
+                    first_extremum = limit.error;
+                equilibrium::require(first_extremum * limit.error > 0.);
+            };
             for (int i = 1; i <= high.d * intervals_per_unit; ++i) {
                 const Point next = at(static_cast<double>(i) / intervals_per_unit);
-                equilibrium::require(next.slope > 0);
-                if (previous.curvature < 0 && next.curvature > 0)
-                    equilibrium::require(refine(previous, next, &Point::curvature).slope > 0);
+                if ((previous.slope > 0) != (next.slope > 0)) {
+                    check_extremum(previous, next);
+                } else if (previous.slope > 0 && previous.curvature < 0 && next.curvature > 0) {
+                    const auto minimum = refine(previous, next, &Point::curvature);
+                    if (minimum.slope <= 0) {
+                        check_extremum(previous, minimum);
+                        check_extremum(minimum, next);
+                    }
+                }
                 if (previous.error <= 0 && next.error >= 0)
                     root = refine(previous, next, &Point::error);
                 previous = next;
@@ -164,7 +182,7 @@ struct IsothermalMixture {
             return *root;
         }
 
-        double select(Root branch) {
+        double select(Root branch, bool allow_other = false) {
             // Some water-rich solutions exceed 3 rho_r. Extend the finite
             // bound once if the pressure equation is not enclosed there.
             Point high = at(3.);
@@ -173,12 +191,20 @@ struct IsothermalMixture {
             equilibrium::require(high.error >= 0);
             if (branch != Root::stable) {
                 const auto requested = outer(branch == Root::liquid, high);
-                return requested ? requested->d : single(high).d;
+                if (requested)
+                    return requested->d;
+                // Homogeneous phase labels are preferences. With a single
+                // admissible branch both labels return the same volume.
+                if (allow_other) {
+                    if (const auto other = outer(branch != Root::liquid, high))
+                        return other->d;
+                }
+                return single(high, allow_other).d;
             }
             const auto vapor = outer(false, high);
             const auto liquid = outer(true, high);
             if (!vapor)
-                return liquid ? liquid->d : single(high).d;
+                return liquid ? liquid->d : single(high, allow_other).d;
             if (!liquid)
                 return vapor->d;
             // Section 5, step 4. Compare Gibbs energies only after testing

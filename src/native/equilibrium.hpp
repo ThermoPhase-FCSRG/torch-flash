@@ -260,7 +260,7 @@ template <class Model>
 py::tuple solve(const Model& eos, const Vector& feed, const std::string& mode,
                 double tolerance, int limit) {
     require(mode == "decision" || mode == "stability" || mode == "split" || mode == "flash");
-    require(tolerance > 0 && limit > 0 && eos.n >= 3);
+    require(tolerance > 0 && limit > 0 && eos.n >= 2);
     require(feed.size() == static_cast<size_t>(eos.n));
     for (double fraction : feed)
         require(fraction > 1e-12 && std::isfinite(fraction));

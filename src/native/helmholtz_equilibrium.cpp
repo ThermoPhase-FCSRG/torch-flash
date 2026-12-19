@@ -22,6 +22,44 @@ struct EquilibriumModel : IsothermalMixture {
     }
 };
 
+// One packed row per homogeneous state: T, P and normalized mole fractions.
+// The same isotherm serves stability, phase splits and homogeneous properties.
+// No Wilson estimates or composition gradients are needed for volume alone.
+equilibrium::Array outer_volumes(const HelmholtzTables& b, const Ideal& ideal, size_t n,
+                                 const equilibrium::Array& states, const std::string& phase) {
+    using Root = equilibrium::Root;
+    equilibrium::require(states.ndim() == 2 && states.shape(1) == static_cast<py::ssize_t>(n + 2));
+    equilibrium::require(phase == "stable" || phase == "vapor" || phase == "liquid");
+    const auto branch = phase == "stable" ? Root::stable :
+                        phase == "vapor" ? Root::vapor : Root::liquid;
+    const auto inputs = states.unchecked<2>();
+    equilibrium::Array output(states.shape(0));
+    auto volumes = output.mutable_unchecked<1>();
+    Vector x(n);
+    for (py::ssize_t row = 0; row < states.shape(0); ++row) {
+        const double t = inputs(row, 0), p = inputs(row, 1);
+        equilibrium::require(t > 0 && p > 0 && std::isfinite(t) && std::isfinite(p));
+        double ideal_curvature = 0.;
+        for (size_t i = 0; i < n; ++i) {
+            x[i] = inputs(row, i + 2);
+            equilibrium::require(x[i] >= 0 && std::isfinite(x[i]));
+            ideal_curvature += x[i] *
+                ideal.thermal<IdealRequest::CurvatureOnly>(i, b.tc[i] / t).curvature;
+        }
+        const Reduction tr(x, b.tc, b.tc_pair, b.bt, b.gt, false, false);
+        const Reduction vr(x, b.rhoc, b.volume_pair, b.bv, b.gv, true, false);
+        IsothermalMixture::Isotherm curve{b.residual, x, tr.value / t, p * vr.value / (*b.gas * t),
+                                          ideal_curvature};
+        try {
+            volumes(row) = vr.value / curve.select(branch, true);
+        } catch (const py::value_error&) {
+            // Retry only this row in the independent tensor search.
+            volumes(row) = std::numeric_limits<double>::quiet_NaN();
+        }
+    }
+    return output;
+}
+
 py::tuple equilibrium_search(const HelmholtzTables& tables, const Ideal& ideal, double t, double p,
                              const Vector& feed, Vector wilson, const std::string& mode,
                              double tolerance, int limit) {
@@ -36,7 +74,7 @@ equilibrium::Array equilibrium_jacobian(const HelmholtzTables& tables, int n,
                                         const equilibrium::Array& rows,
                                         const equilibrium::Array& state, bool split) {
     const int width = 2 * n + 3;
-    if (n < 3 || rows.ndim() != 2 || rows.shape(0) != 2 || rows.shape(1) != width ||
+    if (n < 2 || rows.ndim() != 2 || rows.shape(0) != 2 || rows.shape(1) != width ||
         state.ndim() != 1 || state.shape(0) != n + 2)
         throw py::value_error("Inconsistent equilibrium dimensions");
     const auto solution = rows.unchecked<2>();

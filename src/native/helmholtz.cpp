@@ -15,6 +15,9 @@ namespace py = pybind11;
 namespace helmholtz {
 
 // Keep Eigen and the large LibTorch headers in separate translation units.
+py::array_t<double> outer_volumes(const HelmholtzTables&, const Ideal&, size_t,
+                                  const py::array_t<double>&, const std::string&);
+
 py::tuple equilibrium_search(const HelmholtzTables&, const Ideal&, double, double, const Vector&,
                              Vector, const std::string&, double, int);
 
@@ -673,6 +676,10 @@ PYBIND11_MODULE(_torch_flash_helmholtz_v1, module) {
     cls.def(py::init<const py::dict&, size_t, bool, bool>())
         .def("current", &Kernel::current)
         .def("isotherm", &Kernel::isotherm)
+        .def("outer_volumes", [](const Kernel& kernel, const py::array_t<double>& states,
+                                 const std::string& phase) {
+            return helmholtz::outer_volumes(kernel, kernel.ideal, kernel.count, states, phase);
+        })
         .def("equilibrium", [](const Kernel& kernel, double t, double p, const Vector& feed,
                                Vector wilson, const std::string& mode, double tol, int limit) {
             if (feed.size() != kernel.count || wilson.size() != kernel.count)

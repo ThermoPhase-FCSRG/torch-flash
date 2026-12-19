@@ -16,6 +16,7 @@ import torch
 from torch import Tensor
 
 from torch_flash.components import ComponentSet
+from torch_flash.eos.multiparameter import MultiparameterEOS
 from torch_flash.initialization import wilson_k_values
 from torch_flash.properties.state import StateModel
 from torch_flash.solvers import minimize_dense_trust_region
@@ -78,7 +79,16 @@ def _newton_minimize(
             candidate = torch.clamp(coordinates + step * direction, -80.0, 80.0)
             candidate_value = objective(candidate)
             sufficient_decrease = value + 1.0e-4 * step * torch.dot(gradient, direction)
-            if bool(torch.isfinite(candidate_value) & (candidate_value < sufficient_decrease)):
+            descent = torch.isfinite(candidate_value) & (candidate_value < sufficient_decrease)
+            if step == 1.0 and not bool(descent):
+                # Near a minimum the predicted decrease is quadratic and
+                # can fall below the rounding error of the TPD itself.
+                # Accept an indistinguishable full step only if it at least
+                # halves the stationarity residual. Test convergence as usual.
+                rounding = 16 * torch.finfo(value.dtype).eps * value.abs().clamp_min(1.0)
+                if bool((candidate_value - value).abs() <= rounding):
+                    descent = gradient_at(candidate).abs().max() < 0.5 * gradient.abs().max()
+            if bool(descent):
                 coordinates = candidate
                 value = candidate_value
                 accepted = True
@@ -194,7 +204,7 @@ def is_stable_tp(model: StateModel, state: ChemicalState) -> bool:
     Both cubic and general models can stop at this witness. A nonnegative
     local minimum cannot certify global stability. For a differentiable
     minimum and trial composition use :func:`tangent_plane_stability`.
-    The native multicomponent Helmholtz search uses the same outer
+    The native and general Helmholtz searches use the same default outer
     density branches as that minimization for the feed and each trial.
     """
     decision = scalar_equilibrium(model, state, "decision", _DEFAULT_TOLERANCE, 40)
@@ -276,15 +286,18 @@ def tangent_plane_stability(
     it combines normalized substitution
     and constrained Newton steps, then checks the curvature of the selected
     minimum. The converged interior minimum is differentiated implicitly.
-    The same multicomponent search applies to fixed multiparameter tables
-    with ideal terms. For the feed and each trial the C++ solver compares
+    For fixed multiparameter tables with ideal terms the native solver
+    supports binary and larger mixtures. For the feed and each trial the
+    default policy compares
     Gibbs energies only on admissible outer branches, following Gernert,
     Jäger and Span (2014), Sec. 5, Eqs. (46)-(52),
     doi:10.1016/j.fluid.2014.05.012. It eliminates molar volume from the
     Helmholtz Hessian at fixed pressure and retains the feed and trial
     roots for implicit differentiation. Explicit starts and unresolved
-    searches use the general minimizer. Its homogeneous Gibbs selection
-    can give a different TPD if an interior density root is present.
+    searches use the general minimizer with the same density policy.
+    A different start can reach another local minimum. Setting the model's
+    ``density_root_policy`` to ``"homogeneous-gibbs"`` also admits interior
+    roots in the homogeneous Gibbs comparison.
     See Michelsen (1982), Part I, Eqs. (11)-(13) and (19),
     doi:10.1016/0378-3812(82)85001-2. A change of minimum or phase root
     can make the derivative discontinuous.
@@ -428,7 +441,12 @@ def tangent_plane_stability(
         # close to a simplex face. Preserve the iteration derivative there.
         mismatch = stationary(ratios).abs().max()
         if bool(mismatch <= 10.0 * tolerance):
-            ratios = _attach_roots(stationary, ratios, mismatch <= 10.0 * tolerance)
+            ratios = _attach_roots(
+                stationary,
+                ratios,
+                mismatch <= 10.0 * tolerance,
+                order=3 if isinstance(model, MultiparameterEOS) else 2,
+            )
             corrected = _independent_softmax(ratios)
             best_composition = best_composition.detach() + (corrected - corrected.detach())
             objective = _trial_tpd(log_phi, best_composition, reference)
