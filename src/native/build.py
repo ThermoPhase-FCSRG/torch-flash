@@ -45,7 +45,7 @@ def main() -> None:
             cxx_std=17,
             depends=sorted(p.name for p in Path(".").glob("*.hpp"))
             if kernel == "helmholtz"
-            else [],
+            else ["rachford_rice.hpp"],
             **(dict(include_dirs=[str(eigen)]) if kernel == "cubic" else _helmholtz_options()),
             extra_compile_args=["/fp:strict"] if sys.platform == "win32" else ["-ffp-contract=off"],
         )

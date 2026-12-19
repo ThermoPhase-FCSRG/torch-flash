@@ -9,6 +9,13 @@ The cubic solver uses unmodified Eigen 3.4.1 headers from cmeel-eigen.
 
 ## Runtime selection
 
+- The cubic flash and both Rachford–Rice interfaces share a safeguarded
+  Newton search in [rachford_rice.hpp](rachford_rice.hpp). For contiguous
+  float64 CPU tensors with three or more components, PyTorch checks the
+  final residual and computes the derivatives. The NumPy interface uses
+  a compensated correction for both fractions and compositions. It falls
+  back to double-double arithmetic when the correction is unreliable or
+  the compiled module is unavailable.
 - For eligible multicomponent cubic models, Eigen handles the reduced
   Hessian, Newton correction and lowest eigenvalue. Python handles model
   selection, diagnostics and implicit derivatives.

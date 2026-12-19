@@ -41,6 +41,7 @@ NATIVE_SOURCES = (
     "helmholtz_hessian.hpp",
     "helmholtz_response.hpp",
     "jet.hpp",
+    "rachford_rice.hpp",
 )
 PORTABLE_MODULES = {
     "_torch_flash_portable_v1/_torch_flash_cubic_v1",
