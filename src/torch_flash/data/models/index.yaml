@@ -143,6 +143,11 @@ parameter_sets:
     aliases:
       - poling
       - poling-ideal-gas
+  transport.muzny-2013-normal-hydrogen:
+    path: transport/muzny-2013-normal-hydrogen.yaml
+    aliases:
+      - muzny
+      - muzny-hydrogen
   transport.pedersen-2024:
     path: transport/pedersen-2024.yaml
     aliases:

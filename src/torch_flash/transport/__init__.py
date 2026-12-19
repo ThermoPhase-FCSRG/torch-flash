@@ -23,6 +23,7 @@ from .thermal_conductivity import (
 )
 from .viscosity import (
     corresponding_states_viscosity,
+    evaluate_muzny_normal_hydrogen_viscosity,
     friction_theory_viscosity,
     heavy_oil_corresponding_states_viscosity,
     kinematic_viscosity,
@@ -40,6 +41,7 @@ __all__ = [
     "corresponding_states_thermal_conductivity",
     "corresponding_states_viscosity",
     "evaluate_heavy_oil_corresponding_states_profile",
+    "evaluate_muzny_normal_hydrogen_viscosity",
     "fit_heavy_oil_csp_factors",
     "friction_theory_viscosity",
     "hayduk_minhas_n_paraffin_diffusion_coefficient",

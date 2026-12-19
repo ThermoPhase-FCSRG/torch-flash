@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -8,15 +10,17 @@ from torch_flash import (
     ComponentSet,
     component_set,
     corresponding_states_viscosity,
+    evaluate_muzny_normal_hydrogen_viscosity,
     friction_theory_viscosity,
     lbc_pseudocomponent_critical_volume,
     lbc_viscosity,
     lee_gas_viscosity,
+    load_model_parameters,
     peng_robinson_1976,
     peng_robinson_1978,
     soave_redlich_kwong,
 )
-from torch_flash.exceptions import InvalidStateError
+from torch_flash.exceptions import InvalidStateError, ParameterDatabaseError
 from torch_flash.transport.viscosity import (
     methane_bwr_density,
     methane_bwr_pressure,
@@ -448,3 +452,89 @@ def test_viscosity_regression(num_regression):
         basename="transport_viscosity_outputs",
         default_tolerance={"rtol": 1.0e-5, "atol": 0.0},
     )
+
+
+def test_muzny_erratum_and_dilute_limit(subtests):
+    """Check every published control value in the authors' units."""
+    density = torch.tensor([0.0, 50.0, 100.0], dtype=DTYPE, requires_grad=True)
+    viscosity = evaluate_muzny_normal_hydrogen_viscosity(density.new_tensor(40.0), density)
+    with subtests.test("Muzny et al. (2022), p. 2855"):
+        # Half of the last printed digit in each viscosity (microPa s).
+        expected = density.new_tensor([1.9772, 5.9905, 49.034])
+        rounding = density.new_tensor([5e-5, 5e-5, 5e-4])
+        assert torch.all((1e6 * viscosity - expected).abs() <= rounding)
+    with subtests.test("initial slope at zero density"):
+        # Independent decimal evaluation of Eqs. 3-7, including N_A sigma³/M.
+        slope = torch.autograd.grad(viscosity[0], density)[0][0]
+        assert slope.item() == pytest.approx(1.7654339379066923e-8, rel=2e-14, abs=0)
+    with subtests.test("zero-density calibration at 25 °C, Muzny et al. (2013), p. 975"):
+        dilute = evaluate_muzny_normal_hydrogen_viscosity(density.new_tensor(298.15), density[0])
+        assert (1e6 * dilute).item() == pytest.approx(8.8997, abs=5e-5)
+
+
+@pytest.mark.parametrize(("dtype", "rtol"), [(torch.float32, 4e-6), (DTYPE, 3e-14)])
+def test_muzny_broadcast_and_negative_liquid_virial_term(dtype, rtol):
+    t = torch.tensor([[20.0], [40.0]], dtype=dtype)
+    rho = torch.tensor([0.0, 75.0], dtype=dtype)
+    values = evaluate_muzny_normal_hydrogen_viscosity(t, rho, parameter_set="muzny")
+    assert values.shape == (2, 2)
+    assert values.device == t.device
+    # At 20 K the initial-density term is negative. Clipping it alters the liquid.
+    # Direct summation with 70-digit decimal arithmetic, in microPa s.
+    expected = t.new_tensor(
+        [[1.0018903448824712, 17.38727754121595], [1.9772121139241344, 13.560864526098506]]
+    )
+    torch.testing.assert_close(1e6 * values, expected, rtol=rtol, atol=0.0)
+
+
+def test_muzny_batched_state_derivatives():
+    t = torch.tensor([20.0, 33.2, 300.0, 1000.0], dtype=DTYPE, requires_grad=True)
+    rho = torch.tensor([75.0, 31.0, 10.0, 20.0], dtype=DTYPE, requires_grad=True)
+    # Scale Pa s to microPa s so gradcheck's absolute tolerance resolves the slopes.
+    assert torch.autograd.gradcheck(
+        lambda t, rho: 1e6 * evaluate_muzny_normal_hydrogen_viscosity(t, rho),
+        (t, rho),
+        eps=1e-4,
+        atol=1e-9,
+        rtol=1e-7,
+    )
+
+
+@pytest.mark.parametrize(
+    ("temperature", "density"),
+    [
+        (0.0, 1.0),
+        (float("nan"), 1.0),
+        (300.0, -1.0),
+        (300.0, float("inf")),
+        (14.0, 27.0),  # A two-phase bulk density gives a nonphysical homogeneous value.
+        (300.0, 1.0e6),  # Overflow in the dense term.
+    ],
+)
+def test_muzny_rejects_invalid_states(temperature, density):
+    with pytest.raises(InvalidStateError):
+        evaluate_muzny_normal_hydrogen_viscosity(
+            torch.tensor([300.0, temperature], dtype=DTYPE),
+            torch.tensor([1.0, density], dtype=DTYPE),
+        )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"component": "methane"},
+        {"sigma": None},
+        {"density_scale": 0.0},
+        {"b": [1.0]},
+        {"a": [float("nan")] * 5},
+    ],
+)
+def test_muzny_checks_custom_parameter_identity_and_shape(changes):
+    source = load_model_parameters("muzny")
+    custom = replace(
+        source, identifier="transport.test", parameters={**source.as_dict(), **changes}
+    )
+    with pytest.raises(ParameterDatabaseError, match="Muzny"):
+        evaluate_muzny_normal_hydrogen_viscosity(
+            torch.tensor(40.0), torch.tensor(50.0), parameter_set=custom
+        )

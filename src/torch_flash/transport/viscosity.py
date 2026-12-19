@@ -1,6 +1,6 @@
-"""Pedersen corresponding-states and Lohrenz-Bray-Clark viscosity models.
+"""Viscosity correlations for pure fluids and mixtures.
 
-Equations and constants follow Pedersen, *Phase Behavior of Petroleum
+Petroleum corresponding-states equations and constants follow Pedersen, *Phase Behavior of Petroleum
 Reservoir Fluids*, 3rd ed. (2024), section 10.1.1,
 doi:10.1201/9780429457418. The corresponding-states mixture model originates
 with Pedersen et al., *Chemical Engineering Science* 39 (1984), 1011-1016,
@@ -22,9 +22,9 @@ from torch import Tensor
 
 from torch_flash.components import ComponentSet
 from torch_flash.constants import R
-from torch_flash.database import load_model_parameters
+from torch_flash.database import ParameterSource, load_model_parameters
 from torch_flash.eos.cubic import CubicEOS
-from torch_flash.exceptions import InvalidStateError
+from torch_flash.exceptions import InvalidStateError, ParameterDatabaseError
 from torch_flash.types import PhaseKind, normalize_composition
 
 _METHANE_TC = 190.564
@@ -588,6 +588,116 @@ def kinematic_viscosity(dynamic_viscosity: Tensor, mass_density: Tensor) -> Tens
         raise InvalidStateError("viscosity must be non-negative and density finite and positive")
     result: Tensor = viscosity / density
     return result
+
+
+def _muzny_polynomial(x: Tensor, coefficients: tuple[float, ...]) -> Tensor:
+    """Evaluate Eq. 4 or 7 by Horner's rule in the table's ascending order."""
+    value = coefficients[-1] * x + coefficients[-2]
+    for coefficient in reversed(coefficients[:-2]):
+        value = value * x + coefficient
+    return value
+
+
+def evaluate_muzny_normal_hydrogen_viscosity(
+    temperature: Tensor,
+    mass_density: Tensor,
+    *,
+    parameter_set: ParameterSource = "transport.muzny-2013-normal-hydrogen",
+) -> Tensor:
+    """Evaluate the dynamic viscosity of homogeneous normal hydrogen.
+
+    Parameters
+    ----------
+    temperature
+        Finite positive temperature in K, scalar or batched.
+    mass_density
+        Finite mass density in kg/m³, broadcastable with ``temperature``.
+        Zero selects the dilute-gas limit. For a molar volume in m³/mol,
+        divide the molar mass in kg/mol by that volume.
+    parameter_set
+        Bundled identifier, path to a compatible YAML file or explicit
+        parameter set in the same SI units. The default uses the 2022 erratum.
+
+    Returns
+    -------
+    Tensor
+        Dynamic viscosity in Pa s with the broadcast state shape and the
+        promoted floating-point dtype. The result is differentiable in both
+        inputs, including at zero density.
+
+    Raises
+    ------
+    InvalidStateError
+        If any input is nonfinite, temperature is nonpositive, density is
+        negative, or the computed viscosity is nonfinite or nonpositive.
+    ParameterDatabaseError
+        If the parameter set is incompatible with this correlation.
+
+    Notes
+    -----
+    The published range extends from the triple point to 1000 K and up to
+    200 MPa. The authors discuss extrapolation to 2000 K. The caller must
+    check the pressure, phase and range of applicability. This direct
+    calculation omits critical enhancement and does not solve for density
+    or determine phase stability. Use normal hydrogen only.
+
+    References
+    ----------
+    C. D. Muzny, M. L. Huber and A. F. Kazakov, "Correlation for the Viscosity
+    of Normal Hydrogen Obtained from Symbolic Regression", J. Chem. Eng. Data
+    58 (2013), 969-979, Eqs. 3-7 and 9, Tables 2-4, doi:10.1021/je301273j.
+    The same authors' erratum, J. Chem. Eng. Data 67 (2022), 2855,
+    doi:10.1021/acs.jced.2c00523, specifies Eqs. 6, 7 and 9.
+    """
+    source = load_model_parameters(parameter_set)
+    p = source.parameters
+    if source.model_kind != "transport" or p.get("component") != "hydrogen":
+        raise ParameterDatabaseError("expected Muzny normal-hydrogen viscosity parameters")
+    try:
+        scales = (
+            p["molar_mass"],
+            p["sigma"],
+            p["epsilon_over_k"],
+            p["avogadro_constant"],
+            p["critical_temperature"],
+            p["density_scale"],
+        )
+        a, b, c = p["a"], p["b"], p["c"]
+        if (
+            (len(a), len(b), len(c)) != (5, 7, 6)
+            or not all(math.isfinite(v) and v > 0 for v in scales)
+            or not all(math.isfinite(v) for v in (*a, *b, *c))
+        ):
+            raise ParameterDatabaseError("invalid Muzny scales or coefficients")
+    except (KeyError, TypeError) as error:
+        raise ParameterDatabaseError("malformed Muzny parameter set") from error
+
+    dtype = torch.promote_types(temperature.dtype, mass_density.dtype)
+    t, rho = torch.broadcast_tensors(temperature.to(dtype), mass_density.to(dtype))
+    if bool((~torch.isfinite(t) | ~torch.isfinite(rho) | (t <= 0) | (rho < 0)).any()):
+        raise InvalidStateError(
+            "expected finite positive temperature and non-negative mass density"
+        )
+
+    mass, sigma, epsilon_k, avogadro, tc, rho_scale = scales
+    # Eqs. 3-4 use g/mol, nm and microPa s. Convert the prefactor to SI.
+    t_star = t / epsilon_k
+    prefactor = 1.0e-6 * 0.021357 * math.sqrt(1000.0 * mass) / (1.0e9 * sigma) ** 2
+    dilute = prefactor * t.sqrt() * torch.exp(-_muzny_polynomial(t_star.log(), a))
+
+    # Eqs. 5-7 give a molar virial coefficient (m³/mol) multiplying rho/M.
+    virial = avogadro * sigma**3 * _muzny_polynomial(t_star.reciprocal(), b)
+    initial = dilute * virial * (rho / mass)
+
+    # Eq. 9 uses a compressed-state density scale distinct from the critical density.
+    c1, c2, c3, c4, c5, c6 = c
+    tr = t / tc
+    rho_r2 = (rho / rho_scale).square()
+    exponent = c2 * tr + c3 / tr + c4 * rho_r2 / (c5 + tr) + c6 * rho_r2.pow(3)
+    viscosity: Tensor = dilute + initial + c1 * rho_r2 * torch.exp(exponent)
+    if bool((~torch.isfinite(viscosity) | (viscosity <= 0)).any()):
+        raise InvalidStateError("Muzny viscosity must be finite and positive")
+    return viscosity
 
 
 def lee_gas_viscosity(

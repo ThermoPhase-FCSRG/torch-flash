@@ -1,0 +1,49 @@
+format: torch-flash-model-parameters
+schema_version: 1
+id: transport.muzny-2013-normal-hydrogen
+model_kind: transport
+model: Muzny normal hydrogen viscosity
+version: "2013-erratum-2022"
+description: >-
+  Dynamic viscosity of homogeneous normal hydrogen from the triple point to
+  1000 K at pressures up to 200 MPa. The authors discuss extrapolation to
+  2000 K. Equation 9 omits the critical enhancement.
+units:
+  temperature: K
+  pressure: Pa
+  mass_density: kg m^-3
+  dynamic_viscosity: Pa s
+  molar_mass: kg mol^-1
+  sigma: m
+  epsilon_over_k: K
+  avogadro_constant: mol^-1
+  critical_temperature: K
+  density_scale: kg m^-3
+  a: dimensionless
+  b: dimensionless
+  c: first coefficient in Pa s, remaining coefficients dimensionless
+references:
+  - citation: >-
+      C. D. Muzny, M. L. Huber and A. F. Kazakov, Correlation for the Viscosity
+      of Normal Hydrogen Obtained from Symbolic Regression, J. Chem. Eng. Data
+      58 (2013) 969-979, Eqs. 3-7 and 9, Tables 2-4.
+    doi: 10.1021/je301273j
+  - citation: >-
+      C. D. Muzny, M. L. Huber and A. F. Kazakov, Erratum, J. Chem. Eng. Data
+      67 (2022) 2855, Eqs. 6, 7 and 9 and three check values at 40 K.
+    doi: 10.1021/acs.jced.2c00523
+parameters:
+  component: hydrogen
+  # Eq. 3 uses M = 2.01588 g/mol and sigma = 0.297 nm.
+  molar_mass: 0.00201588
+  sigma: 2.97e-10
+  epsilon_over_k: 30.41
+  # Retain the value specified in the erratum for this correlation.
+  avogadro_constant: 6.022137e+23
+  critical_temperature: 33.145
+  density_scale: 90.909090909
+  # Tables 2 and 3, ascending powers of ln(T*) and 1/T*, respectively.
+  a: [0.209630, -0.455274, 0.143602, -0.0335325, 0.00276981]
+  b: [-0.1870, 2.4871, 3.7151, -11.0972, 9.0965, -3.8292, 0.5166]
+  # Table 4, c1 = 6.43449673 microPa s converted to Pa s.
+  c: [6.43449673e-6, 0.0456334068, 0.232797868, 0.958326120, 0.127941189, 0.363576595]
