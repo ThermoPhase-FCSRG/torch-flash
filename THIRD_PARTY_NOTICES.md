@@ -190,11 +190,35 @@ from Python distributions:
 - Joachim Moortgat, “Vapor-liquid equilibrium of water-hydrogen mixtures,”
   *PLOS ONE* 20, e0332157 (2025),
   <https://doi.org/10.1371/journal.pone.0332157>.
+- B. Betken et al., *International Journal of Thermophysics* 45, 60
+  (2024), Table 10, <https://doi.org/10.1007/s10765-023-03328-6>.
+- B. Betken et al., *International Journal of Thermophysics* 46, 55
+  (2025), Table 8, <https://doi.org/10.1007/s10765-024-03492-3>.
+- F. J. Owuna et al., *International Journal of Thermophysics* 45, 119
+  (2024), Table 6, <https://doi.org/10.1007/s10765-024-03394-4>.
 - License: <https://creativecommons.org/licenses/by/4.0/>.
 
 The repository CSV files normalize column names and SI units and select model
 validation fields. Attribution, this modification notice, and the CC BY 4.0
 license link must remain with redistributed copies.
+
+## Normal hydrogen viscosity
+
+The correlation coefficients follow Muzny, Huber and Kazakov (2013),
+<https://doi.org/10.1021/je301273j>, and their 2022 erratum,
+<https://doi.org/10.1021/acs.jced.2c00523>. Both publications identify this
+work as a NIST contribution outside U.S. copyright. The package stores
+the numerical parameters in SI and implements the equations independently.
+
+Data provided by the National Institute of Standards and Technology (NIST).
+The [ThermoML archive](https://doi.org/10.18434/mds2-2422) supplies the
+[measurements of Sakoda et al.](https://doi.org/10.1016/j.jct.2015.04.028)
+under the [NIST data terms](https://www.nist.gov/open/license).
+On 2026-12-19 the project selected the 20 hydrogen observations, renamed
+columns, converted kPa to Pa and added the authors' expanded uncertainty
+alongside the compiler's assessment. The project generated viscosity
+predictions and plots at the reported conditions. NIST does not endorse
+these modifications or the model.
 
 ## NIST teqp
 

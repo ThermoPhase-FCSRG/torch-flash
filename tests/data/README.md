@@ -34,8 +34,8 @@ redistribution status is unresolved live only under
 as excluded from package distributions. Keeping data out of a package does
 not by itself grant permission to publish it in a public Git repository.
 
-The machine-readable [`rights.yaml`](rights.yaml) ledger covers all 52
-declared CSV artifacts. Of these, 5 have a verified open basis, 16 are project-generated
+The machine-readable [`rights.yaml`](rights.yaml) ledger covers all 55
+declared CSV artifacts. Of these, 7 have a verified open basis, 17 are project-generated
 software outputs, and 31 are marked `not-cleared`. The audit scans recursively,
 fails if a CSV is added without an explicit rights decision, and enforces that
 locally present `not-cleared` files are confined to the ignored subdirectory.
@@ -348,6 +348,35 @@ The source authors do not endorse `torch-flash`.
   experimental series; pressure alone is converted from MPa to Pa.
   [doi:10.1007/s10765-021-02933-7](https://doi.org/10.1007/s10765-021-02933-7).
 
+### Normal hydrogen viscosity
+
+`hydrogen_viscosity_experiments.csv` contains all 175 finite-pressure
+measurements of pure hydrogen from the following
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) tables.
+`pixi run python scripts/extract_hydrogen_viscosity.py` preserves source
+order and repeat runs, converts MPa to Pa and µPa s to Pa s, and retains
+the calculated densities separately. The two molar-density columns in
+the Betken tables convert to kg/m³ using 2.01588 g/mol.
+
+- [Betken et al. (2024), Table 10](https://doi.org/10.1007/s10765-023-03328-6)
+  supplies 18 measurements and three repeats. The unstarred column uses
+  the authors' measured hydrogen-to-helium viscosity ratio.
+- [Betken et al. (2025), Table 8](https://doi.org/10.1007/s10765-024-03492-3)
+  supplies 89 measurements and eight repeats. Table 9 contains extrapolated
+  zero-density estimates and is excluded.
+- [Owuna et al. (2024), Table 6](https://doi.org/10.1007/s10765-024-03394-4)
+  supplies 57 measurements. The three rows at 248.26 K and 16.97 MPa are
+  preserved as printed. The comparison uses the tabulated pressures through
+  28.73 MPa.
+
+`nist_thermoml_hydrogen_viscosity.csv` contains all 20 normal-hydrogen
+measurements from [Sakoda et al. (2015), dataset 1](https://trc.nist.gov/ThermoML/10.1016/j.jct.2015.04.028.html).
+Run `pixi exec --spec thermoml-io=0.1.3 python scripts/extract_thermoml_hydrogen_viscosity.py`
+to retrieve the [NIST ThermoML archive](https://doi.org/10.18434/mds2-2422),
+select pure hydrogen and convert kPa to Pa. The extractor records the
+authors' 1.4% expanded uncertainty (k = 2) and the compiler's 95% assessment
+in separate columns. All four studies postdate the 2013 regression.
+
 ## Published model-generated databank
 
 - `gerg2008_h2_ch4_reference.csv` contains every one of the 1,010 H2/CH4
@@ -383,6 +412,11 @@ The source authors do not endorse `torch-flash`.
   uses the product of the numerical values of \(\sigma^3\) in nm³ and
   mass density in kg/m³ in the linear term. The tests isolate these
   conventions separately from the comparison of raw viscosities.
+- `muzny_experimental_states.csv` uses the same generator and settings at the
+  temperatures and pressures in `hydrogen_viscosity_experiments.csv` followed
+  by `nist_thermoml_hydrogen_viscosity.csv` in row order. The viscosity
+  columns contain predictions only. The two source files retain the measured
+  values and uncertainties.
 - `thermopack_pr78_covolume.csv` contains six homogeneous PR78 states
   generated with ThermoPack 2.2.3 for C1/NC10, its own frozen pure constants,
   its default `k12=0.04361`, and `l12=-0.05`, `0.04`, and `0.10`. Each

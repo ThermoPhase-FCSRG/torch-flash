@@ -602,3 +602,63 @@ def test_muzny_common_density_bank(num_regression, subtests):
         },
         default_tolerance={"rtol": 1e-5, "atol": 0.0},
     )
+
+
+def test_muzny_hydrogen_experimental_tables(num_regression):
+    """Predict from measured T and P only, including every published repeat."""
+    data = Path(__file__).with_name("data")
+    measurements = []
+    for name in ("hydrogen_viscosity_experiments.csv", "nist_thermoml_hydrogen_viscosity.csv"):
+        with (data / name).open(encoding="utf-8", newline="") as stream:
+            measurements.extend(csv.DictReader(stream))
+    with (data / "muzny_experimental_states.csv").open(encoding="utf-8", newline="") as stream:
+        software = list(csv.DictReader(stream))
+    assert len(software) == len(measurements) == 195
+
+    def column(rows, key):
+        return torch.tensor([float(row[key]) for row in rows], dtype=DTYPE)
+
+    t = column(measurements, "temperature_K")
+    p = column(measurements, "pressure_Pa")
+    observed = column(measurements, "viscosity_Pa_s")
+    uncertainty = column(measurements, "expanded_uncertainty_Pa_s")
+    # Betken (2024), Table 10, first row in MPa and microPa s. The last
+    # ThermoML pressure is in kPa, while viscosity is already in Pa s.
+    assert (p[0], observed[0], uncertainty[0]) == (2984180.0, 8.922e-6, 6.2e-8)
+    assert (p[-1], observed[-1]) == (701600.0, 1.425e-5)
+    assert torch.equal(t, column(software, "temperature_K"))
+    assert torch.equal(p, column(software, "pressure_Pa"))
+    assert torch.all((observed > 0) & (uncertainty > 0))
+
+    eos = leachman_normal_hydrogen(dtype=DTYPE)
+    volume = eos.molar_volume(t, p, phase="stable")
+    torch.testing.assert_close(eos.pressure(t, volume), p, rtol=1e-10, atol=0)
+    rho = eos.molar_mass / volume
+    torch.testing.assert_close(rho, column(software, "mass_density_kg_m3"), rtol=1e-10, atol=0)
+    eta = evaluate_muzny_normal_hydrogen_viscosity(t, rho)
+    absolute = (eta - observed).abs()
+    # All four exceedances belong to Sakoda et al. (2015), using their
+    # stated 1.4% expanded uncertainty rather than the archive assessment.
+    assert [
+        row["point_number"]
+        for row, outside in zip(measurements, absolute > uncertainty, strict=True)
+        if outside
+    ] == ["11", "15", "16", "20"]
+    results = {}
+    for name, predicted in (
+        ("muzny", eta),
+        ("coolprop", column(software, "coolprop_viscosity_Pa_s")),
+        ("neqsim", column(software, "neqsim_viscosity_Pa_s")),
+    ):
+        error = 100.0 * (predicted / observed - 1.0)
+        for source in ("betken2024", "betken2025", "owuna2024", "sakoda2015"):
+            mask = torch.tensor([row["source"] == source for row in measurements])
+            selected = error[mask]
+            results[f"{name}_{source}"] = torch.stack(
+                [selected.mean(), selected.abs().mean(), selected.abs().max()]
+            ).numpy()
+    num_regression.check(
+        results,
+        data_index=["bias_percent", "mean_absolute_percent", "max_absolute_percent"],
+        default_tolerance={"rtol": 1e-5, "atol": 0.0},
+    )
