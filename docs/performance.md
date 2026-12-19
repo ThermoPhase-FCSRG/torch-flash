@@ -2201,7 +2201,7 @@ distinct state. The notebook compares the eleven fields with the CPU
 reference for all 80 states and checks a weighted gradient for each
 mixture against the corresponding CPU gradient.
 
-Run `pixi run --locked -e default python -m pytest tests/test_molar_helmholtz_properties.py tests/test_molar_dispatch.py`
+Run `pixi run --locked -e default python -m pytest tests/test_molar_helmholtz_properties.py`
 to check the derivatives and execution paths. For all 80 states,
 the tests differentiate a weighted sum of the fields twice. The
 result includes directional fourth derivatives of the Helmholtz
@@ -2264,6 +2264,6 @@ The separate database comparison uses the recorded teqp targets from
 two torch-flash models and checks each against its own reference.
 
 For the frozen comparisons and higher derivatives, run
-`pixi run --locked -e default python -m pytest tests/test_gerg_iso.py tests/test_gerg_reference_derivatives.py tests/test_molar_teqp.py tests/test_molar_helmholtz_properties.py tests/test_molar_dispatch.py`.
+`pixi run --locked -e default python -m pytest tests/test_gerg_reference.py tests/test_molar_teqp.py tests/test_molar_helmholtz_properties.py`.
 The tests use recorded inputs and outputs without loading the three
 external libraries.

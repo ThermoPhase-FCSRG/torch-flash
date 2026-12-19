@@ -487,7 +487,7 @@ display(
 # For complete numerical matrices at a fixed state, use the matrix
 # methods. Use the gradient API to compose a loss or reuse a derivative
 # graph. Recording the second reverse pass for further differentiation
-# replays the tensor equations. The [tests](../../tests/test_helmholtz_hessians.py)
+# replays the tensor equations. The [tests](../../tests/test_helmholtz_hessian.py)
 # check mixed third derivatives and a fourth derivative. These timings
 # do not cover higher orders, trainable coefficients, GPU execution or
 # phase equilibrium. See the [reproduction guide](../../docs/performance.md#reproducing-study-41).

@@ -90,7 +90,7 @@ print("D_d μʳ in J/mol per step", product.tolist())
 # saved inputs for changes. Active state scalars use the full graph.
 # Requesting another derivative with `create_graph=True` on the second
 # reverse pass rebuilds the tensor equations. Their pair arrays can use
-# quadratic storage. The [tests](../../tests/test_helmholtz_amount_graph.py)
+# quadratic storage. The [tests](../../tests/test_helmholtz_autograd.py)
 # compare derivatives through order four with successive forward
 # derivatives of a tensor gradient.
 

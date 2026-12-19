@@ -36,7 +36,6 @@ def test_tpd_rejects_the_stationary_feed_maximum(trial):
 @pytest.mark.parametrize("trials", [(0.1, 0.02, 0.98), (0.98, 0.02, 0.1)])
 def test_tpd_selects_the_lower_of_two_distinct_minima(trials):
     feed = 0.1
-    assert minimize_tpd(regular, feed, (feed,), 1e-12, 40) == (0.0, feed, 1)
     distance, x, _ = minimize_tpd(regular, feed, trials, 1e-12, 40)
     assert x > 0.9
     assert distance < 0.0
@@ -46,6 +45,8 @@ def test_tpd_selects_the_lower_of_two_distinct_minima(trials):
 
 
 def test_tpd_requires_convergence_from_every_start():
+    # A converged feed trial cannot mask a failed second trial.
+    assert minimize_tpd(regular, 0.1, (0.1,), 1e-12, 40) == (0.0, 0.1, 1)
     assert minimize_tpd(regular, 0.1, (0.1, 0.98), 1e-12, 1) is None
 
 

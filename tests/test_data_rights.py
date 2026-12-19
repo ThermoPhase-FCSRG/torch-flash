@@ -24,81 +24,35 @@ def test_public_figures_stay_within_declared_release_boundary() -> None:
     )
 
 
-def test_public_figure_audit_rejects_uncleared_undeclared_point_level_data(
-    tmp_path: Path,
-) -> None:
-    (tmp_path / "unsafe.png").write_bytes(b"placeholder")
-    manifest = {
-        "figures": {
-            "unsafe.png": {
-                "evidence_class": "validation",
-                "publication_form": "point-level",
-                "observation_level_values": True,
-                "data_artifacts": ["pedersen_2024_gerg_z.csv"],
-            }
-        }
+def test_public_figure_audit_enforces_figure_only_boundary(tmp_path: Path) -> None:
+    figure = {
+        "evidence_class": "validation",
+        "publication_form": "rendered-plot",
+        "observation_level_markers": True,
+        "machine_readable_observation_values": False,
+        "data_tables_distributed": False,
+        "data_artifacts": ["pedersen_2024_gerg_z.csv"],
     }
     manifest_path = tmp_path / "manifest.yaml"
-    manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
 
-    violations = audit_public_figure_manifest(
-        manifest_path,
-        ROOT / "tests" / "data" / "rights.yaml",
+    def audit(name, entry):
+        (tmp_path / name).write_bytes(b"placeholder")
+        manifest_path.write_text(yaml.safe_dump({"figures": {name: entry}}), encoding="utf-8")
+        return audit_public_figure_manifest(manifest_path, ROOT / "tests" / "data" / "rights.yaml")
+
+    assert not audit("plot.png", figure)
+    with_table = audit("unsafe.png", {**figure, "data_tables_distributed": True})
+    assert any("outside the declared figure-only boundary" in item for item in with_table)
+    points = audit(
+        "unsafe.png",
+        {
+            "evidence_class": "validation",
+            "publication_form": "point-level",
+            "observation_level_values": True,
+            "data_artifacts": ["pedersen_2024_gerg_z.csv"],
+        },
     )
-
-    assert any("outside the declared figure-only boundary" in item for item in violations)
-
-
-def test_public_figure_audit_allows_declared_rendered_plot(
-    tmp_path: Path,
-) -> None:
-    (tmp_path / "plot.png").write_bytes(b"placeholder")
-    manifest = {
-        "figures": {
-            "plot.png": {
-                "evidence_class": "validation",
-                "publication_form": "rendered-plot",
-                "observation_level_markers": True,
-                "machine_readable_observation_values": False,
-                "data_tables_distributed": False,
-                "data_artifacts": ["pedersen_2024_gerg_z.csv"],
-            }
-        }
-    }
-    manifest_path = tmp_path / "manifest.yaml"
-    manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
-
-    assert not audit_public_figure_manifest(
-        manifest_path,
-        ROOT / "tests" / "data" / "rights.yaml",
-    )
-
-
-def test_public_figure_audit_rejects_rendered_plot_with_table_values(
-    tmp_path: Path,
-) -> None:
-    (tmp_path / "unsafe.png").write_bytes(b"placeholder")
-    manifest = {
-        "figures": {
-            "unsafe.png": {
-                "evidence_class": "validation",
-                "publication_form": "rendered-plot",
-                "observation_level_markers": True,
-                "machine_readable_observation_values": False,
-                "data_tables_distributed": True,
-                "data_artifacts": ["pedersen_2024_gerg_z.csv"],
-            }
-        }
-    }
-    manifest_path = tmp_path / "manifest.yaml"
-    manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
-
-    violations = audit_public_figure_manifest(
-        manifest_path,
-        ROOT / "tests" / "data" / "rights.yaml",
-    )
-
-    assert any("outside the declared figure-only boundary" in item for item in violations)
+    assert any("outside the declared figure-only boundary" in item for item in points)
 
 
 def test_repository_audit_rejects_tracked_uncleared_csv() -> None:
@@ -113,7 +67,7 @@ def test_repository_audit_rejects_tracked_uncleared_csv() -> None:
     )
 
 
-def test_ledger_allows_absent_uncleared_csv(tmp_path: Path) -> None:
+def test_ledger_restricts_uncleared_csv_to_dedicated_subdirectory(tmp_path: Path) -> None:
     ledger = {
         "artifacts": {
             "private.csv": {
@@ -127,46 +81,14 @@ def test_ledger_allows_absent_uncleared_csv(tmp_path: Path) -> None:
     ledger_path.write_text(yaml.safe_dump(ledger), encoding="utf-8")
 
     assert not audit_data_rights(tmp_path, ledger_path)
-
-
-def test_ledger_allows_uncleared_csv_only_in_dedicated_subdirectory(
-    tmp_path: Path,
-) -> None:
-    not_cleared = tmp_path / "not-cleared"
-    not_cleared.mkdir()
-    (not_cleared / "private.csv").write_text("value\n1\n", encoding="utf-8")
-    ledger = {
-        "artifacts": {
-            "private.csv": {
-                "status": "not-cleared",
-                "basis": "permission not established",
-                "source": "https://example.com/private",
-            }
-        }
-    }
-    ledger_path = tmp_path / "rights.yaml"
-    ledger_path.write_text(yaml.safe_dump(ledger), encoding="utf-8")
-
+    private = tmp_path / "not-cleared" / "private.csv"
+    private.parent.mkdir()
+    private.write_text("value\n1\n", encoding="utf-8")
     assert not audit_data_rights(tmp_path, ledger_path)
-
-
-def test_ledger_rejects_uncleared_csv_at_data_root(tmp_path: Path) -> None:
-    (tmp_path / "private.csv").write_text("value\n1\n", encoding="utf-8")
-    ledger = {
-        "artifacts": {
-            "private.csv": {
-                "status": "not-cleared",
-                "basis": "permission not established",
-                "source": "https://example.com/private",
-            }
-        }
-    }
-    ledger_path = tmp_path / "rights.yaml"
-    ledger_path.write_text(yaml.safe_dump(ledger), encoding="utf-8")
-
-    violations = audit_data_rights(tmp_path, ledger_path)
-
-    assert violations == ("private.csv: not-cleared CSV must be under not-cleared/",)
+    private.rename(tmp_path / private.name)
+    assert audit_data_rights(tmp_path, ledger_path) == (
+        "private.csv: not-cleared CSV must be under not-cleared/",
+    )
 
 
 def test_ledger_rejects_open_csv_in_not_cleared_subdirectory(

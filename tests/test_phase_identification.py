@@ -1,7 +1,10 @@
+"""Homogeneous and equilibrium phase diagnostics."""
+
 from __future__ import annotations
 
 from dataclasses import replace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -266,11 +269,12 @@ def test_li_pseudo_critical_temperature_and_negative_flash_match_equations():
     torch.testing.assert_close(negative_flash_residual(model, state), expected_residual)
 
 
-def test_phase_response_autodiff_recovers_ideal_gas_derivatives():
+def test_phase_response_and_identification_recover_ideal_gas_limits():
     temperature = torch.tensor(350.0, dtype=torch.float64, requires_grad=True)
     pressure = torch.tensor(2.0e6, dtype=torch.float64)
     state = ChemicalState(temperature, pressure, torch.ones(1, dtype=torch.float64))
-    response = phase_response_derivatives(_IdealGasResponseModel(), state)
+    model = _IdealGasResponseModel()
+    response = phase_response_derivatives(model, state)
 
     torch.testing.assert_close(response.molar_volume, R * temperature / pressure)
     torch.testing.assert_close(
@@ -296,6 +300,32 @@ def test_phase_response_autodiff_recovers_ideal_gas_derivatives():
     torch.testing.assert_close(
         temperature.grad,
         2.0 / temperature.detach().pow(3),
+    )
+
+    # At the same ideal state, the phase identification parameter is
+    # constant. Clear the response gradient before its independent backward.
+    temperature.grad = None
+    parameter = phase_identification_parameter(model, state)
+    torch.testing.assert_close(
+        parameter,
+        torch.ones((), dtype=torch.float64),
+        atol=2.0e-15,
+        rtol=0.0,
+    )
+    identification = identify_phase(
+        model,
+        state,
+        method="venkatarathnam-oellrich-phase-identification-parameter",
+    )
+    assert identification.kind == "vapor"
+    assert identification.ambiguous
+    parameter.backward()
+    assert temperature.grad is not None
+    torch.testing.assert_close(
+        temperature.grad,
+        torch.zeros_like(temperature),
+        atol=1.0e-16,
+        rtol=0.0,
     )
 
 
@@ -418,44 +448,18 @@ def test_phase_identification_parameter_matches_analytic_van_der_waals_derivativ
     )
 
 
-def test_phase_identification_parameter_recovers_ideal_gas_limit():
-    temperature = torch.tensor(350.0, dtype=torch.float64, requires_grad=True)
-    state = ChemicalState(
-        temperature,
-        torch.tensor(2.0e6, dtype=torch.float64),
-        torch.ones(1, dtype=torch.float64),
-    )
-    parameter = phase_identification_parameter(_IdealGasResponseModel(), state)
-    torch.testing.assert_close(
-        parameter,
-        torch.ones((), dtype=torch.float64),
-        atol=2.0e-15,
-        rtol=0.0,
-    )
-    identification = identify_phase(
-        _IdealGasResponseModel(),
-        state,
-        method="venkatarathnam-oellrich-phase-identification-parameter",
-    )
-    assert identification.kind == "vapor"
-    assert identification.ambiguous
-    parameter.backward()
-    assert temperature.grad is not None
-    torch.testing.assert_close(
-        temperature.grad,
-        torch.zeros_like(temperature),
-        atol=1.0e-16,
-        rtol=0.0,
-    )
-
-
-def test_derivative_identification_retains_trainable_model_gradient():
+@pytest.fixture
+def trainable_methane_co2():
     components = component_set(("methane", "carbon_dioxide"), dtype=torch.float64)
-    model = peng_robinson_1978(
+    return peng_robinson_1978(
         components,
         kij=torch.tensor([[0.0, 0.08], [0.08, 0.0]], dtype=torch.float64),
         trainable=True,
     )
+
+
+def test_derivative_identification_retains_trainable_model_gradient(trainable_methane_co2):
+    model = trainable_methane_co2
     state = ChemicalState(
         torch.tensor(180.0, dtype=torch.float64),
         torch.tensor(3.0e6, dtype=torch.float64),
@@ -497,13 +501,8 @@ def test_derivative_identification_retains_trainable_model_gradient():
     assert float(interaction_gradient[0, 1].abs()) > 0.0
 
 
-def test_phase_identification_parameter_retains_state_and_model_gradients():
-    components = component_set(("methane", "carbon_dioxide"), dtype=torch.float64)
-    model = peng_robinson_1978(
-        components,
-        kij=torch.tensor([[0.0, 0.08], [0.08, 0.0]], dtype=torch.float64),
-        trainable=True,
-    )
+def test_phase_identification_parameter_retains_state_and_model_gradients(trainable_methane_co2):
+    model = trainable_methane_co2
     temperature = torch.tensor(240.0, dtype=torch.float64, requires_grad=True)
     state = ChemicalState(
         temperature,
@@ -646,14 +645,15 @@ def test_new_method_input_validation_and_unavailable_results():
         batched_response.thermal_expansion_temperature_derivative,
         -response_temperature.reciprocal().square(),
     )
+    mismatched_batch = ChemicalState(
+        response_temperature,
+        torch.tensor([1.0e5, 1.0e5, 1.0e5]),
+        torch.ones((2, 1)),
+    )
     with pytest.raises(ValueError, match="shapes"):
         phase_response_derivatives(
             _IdealGasResponseModel(),
-            ChemicalState(
-                torch.tensor([300.0, 310.0]),
-                torch.tensor([1.0e5, 1.0e5, 1.0e5]),
-                torch.ones((2, 1)),
-            ),
+            mismatched_batch,
         )
     with pytest.raises(TypeError, match="pressure and molar_volume"):
         phase_response_derivatives(object(), _state(300.0))
@@ -671,11 +671,7 @@ def test_new_method_input_validation_and_unavailable_results():
     with pytest.raises(ValueError, match="shapes"):
         phase_identification_parameter(
             _IdealGasResponseModel(),
-            ChemicalState(
-                torch.tensor([300.0, 310.0]),
-                torch.tensor([1.0e5, 1.0e5, 1.0e5]),
-                torch.ones((2, 1)),
-            ),
+            mismatched_batch,
         )
     with pytest.raises(ValueError, match="relative tolerance"):
         phase_identification_parameter(
@@ -811,3 +807,49 @@ def test_flash_result_phase_identification_and_regime(binary_model, two_phase_st
     two_unknown = replace(unknown, phases=(unknown_phase, unknown_phase))
     assert two_unknown.phase_regime == "2-phase-unknown"
     assert replace(unknown, phases=()).phase_regime == "unknown"
+
+
+def test_response_uses_one_pressure_evaluation_per_batch(monkeypatch, num_regression):
+    model = peng_robinson_1978(component_set(("methane", "n_butane")))
+    t = torch.tensor([[340.0, 370.0], [320.0, 355.0]], dtype=torch.float64)
+    p = t.new_tensor([[1.4e6, 1.8e6], [1.2e6, 2e6]])
+    x = t.new_tensor([[[0.6, 0.4], [0.5, 0.5]], [[0.8, 0.2], [0.7, 0.3]]])
+    state = ChemicalState(t, p, x)
+    pressure = Mock(wraps=model.pressure)
+    monkeypatch.setattr(model, "pressure", pressure)
+    parameter = phase_identification_parameter(model, state, "vapor")
+    pressure.assert_called_once()
+    pressure.reset_mock()
+    response = phase_response_derivatives(model, state, "vapor")
+    pressure.assert_called_once()
+
+    # Differentiate the selected volume V(T,P) directly. Its log derivatives
+    # give alpha and -kappa, independently of explicit pressure derivatives.
+    def log_volume(temperature, pressure):
+        return model.molar_volume(temperature, pressure, x, "vapor").log()
+
+    def slopes(temperature, pressure):
+        inputs = temperature, pressure
+        ones, zeros = torch.ones_like(t), torch.zeros_like(t)
+        alpha = torch.func.jvp(log_volume, inputs, (ones, zeros))[1]
+        kappa = -torch.func.jvp(log_volume, inputs, (zeros, ones))[1]
+        return alpha, kappa
+
+    (alpha, kappa), (alpha_t, kappa_t) = torch.func.jvp(
+        slopes, (t, p), (torch.ones_like(t), torch.zeros_like(p))
+    )
+    for expected, result in (
+        (alpha, response.thermal_expansion_coefficient),
+        (kappa, response.isothermal_compressibility),
+        (alpha_t, response.thermal_expansion_temperature_derivative),
+        (kappa_t, response.isothermal_compressibility_temperature_derivative),
+    ):
+        torch.testing.assert_close(result, expected, rtol=2e-12, atol=1e-22)
+    num_regression.check(
+        {
+            "parameter": parameter.flatten().numpy(),
+            "alpha_T": response.thermal_expansion_temperature_derivative.flatten().numpy(),
+            "kappa_T": response.isothermal_compressibility_temperature_derivative.flatten().numpy(),
+        },
+        default_tolerance={"rtol": 2e-12, "atol": 1e-22},
+    )

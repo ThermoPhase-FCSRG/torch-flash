@@ -1,17 +1,27 @@
-"""Check release boundaries with archive fixtures, without requiring a compiler."""
+"""Package metadata, public exports and distribution archive checks."""
+
+from __future__ import annotations
 
 import io
 import tarfile
 import zipfile
+from importlib.metadata import version
 from pathlib import Path
 from runpy import run_path
 from types import SimpleNamespace
 
 import pytest
 
+import torch_flash
+
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check_distribution.py"
 check = SimpleNamespace(**run_path(str(_SCRIPT)))
 _PREFIX = "torch_flash-0.2.0"
+
+
+def test_package_metadata_and_public_surface():
+    assert torch_flash.__version__ == version("torch-flash")
+    assert "two_phase_flash" in torch_flash.__all__
 
 
 def _wheel(path, *members):

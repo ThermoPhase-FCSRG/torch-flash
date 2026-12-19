@@ -67,7 +67,7 @@ print("Change per step (J/mol)", response.tolist())
 # also requires a gradient, the product rule contributes $RB$ to the
 # temperature derivative in addition to $RT\,\partial_T B$. Moving
 # $RT$ into a constant gradient seed would omit that term. The
-# [regression tests](../../tests/test_helmholtz_external_scale.py)
+# [regression tests](../../tests/test_helmholtz_autograd.py)
 # include active temperature and volume, variable multipliers and
 # derivatives through fourth order.
 #

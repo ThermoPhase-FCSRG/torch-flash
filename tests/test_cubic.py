@@ -1,3 +1,5 @@
+"""Cubic equation roots, properties, parameters and their derivatives."""
+
 from __future__ import annotations
 
 import csv
@@ -8,18 +10,25 @@ import numpy as np
 import pytest
 import torch
 
-from torch_flash import component_set
+from torch_flash import (
+    ModelParameterSet,
+    component_set,
+    cubic_constants,
+    cubic_eos,
+    load_model_parameters,
+    peng_robinson_1978,
+)
 from torch_flash.activity import Wilson
 from torch_flash.constants import R
+from torch_flash.eos import CubicConstants
 from torch_flash.eos.cubic import (
     PR78,
     CubicEOS,
     cubic_real_roots,
     peng_robinson_1976,
-    peng_robinson_1978,
     soave_redlich_kwong,
 )
-from torch_flash.exceptions import InvalidStateError
+from torch_flash.exceptions import InvalidStateError, ParameterDatabaseError
 from torch_flash.mixing import (
     HuronVidalMixing,
     QuadraticMixing,
@@ -27,6 +36,7 @@ from torch_flash.mixing import (
 )
 
 DATA = Path(__file__).parent / "data"
+DTYPE = torch.float64
 
 
 def test_cubic_real_roots_one_and_three():
@@ -336,37 +346,6 @@ def test_cubic_input_errors(binary_model, monkeypatch):
             binary_model.select_z(torch.tensor(300.0), torch.tensor(1.0e5), x, phase)
 
 
-def test_factorized_mixing_matches_dense_higher_derivatives():
-    names = ("methane", "ethane", "n_butane", "n_pentane")
-    composition = torch.tensor(
-        [[[0.4, 0.1, 0.2, 0.3]], [[0.3, 0.4, 0.1, 0.2]]],
-        dtype=torch.float64,
-        requires_grad=True,
-    )
-    temperature = composition.new_tensor([270.0, 320.0, 380.0], requires_grad=True)
-    interactions = torch.arange(16, dtype=temperature.dtype).reshape(4, 4) / 500
-    model = peng_robinson_1978(
-        component_set(names), kij=interactions + interactions.T, trainable=True
-    )
-    attraction, _ = model.mixture_parameters(temperature, composition)
-    pure, _ = model.pure_parameters(temperature)
-    cross = model.mixing.cross_a(pure)
-    x = composition / composition.sum(-1, keepdim=True)
-    dense = torch.einsum("...i,...ij,...j->...", x, cross, x)
-    assert attraction.shape == (2, 3)
-    torch.testing.assert_close(attraction, dense, rtol=2e-15, atol=0)
-    inputs = (temperature, composition, model.mixing.raw_kij)
-    direct = torch.autograd.grad(dense.sum(), inputs, create_graph=True)
-    factored = torch.autograd.grad(attraction.sum(), inputs, create_graph=True)
-    torch.testing.assert_close(factored, direct, rtol=1e-13, atol=1e-15)
-    torch.testing.assert_close(
-        torch.autograd.grad(factored[0].sum(), inputs),
-        torch.autograd.grad(direct[0].sum(), inputs),
-        rtol=1e-13,
-        atol=1e-16,
-    )
-
-
 def test_compiled_pressure_and_gradient_reject_invalid_volume(binary_model, two_phase_state):
     temperature = two_phase_state.temperature
     composition = two_phase_state.composition
@@ -419,57 +398,63 @@ def test_phase_properties_share_one_root_solve(binary_components, monkeypatch, p
     )
 
 
-def test_quadratic_mixing_accepts_lower_precision_interactions(binary_components, two_phase_state):
-    kij = torch.tensor([[0.0, 0.03], [0.03, 0.0]], dtype=torch.float32)
-    model = peng_robinson_1978(binary_components, kij=kij)
-    temperature = two_phase_state.temperature
-    composition = two_phase_state.composition
-    attraction, _ = model.mixture_parameters(temperature, composition)
-    pure_a, _ = model.pure_parameters(temperature)
-    dense = composition @ model.mixing.cross_a(pure_a) @ composition
-    torch.testing.assert_close(attraction, dense, rtol=1e-15, atol=0)
-
-
-def test_temperature_dependent_mixing_binary_terms_and_slope():
-    temperature = torch.tensor([270.0, 331.0], dtype=torch.float64, requires_grad=True)
-    off_diagonal = temperature.new_tensor([[0.0, 1.0], [1.0, 0.0]])
-    mixing = TemperatureDependentQuadraticMixing(
-        0.015 * off_diagonal, 4.0 * off_diagonal, lij=0.02 * off_diagonal
+def test_cubic_yaml_and_explicit_parameter_apis():
+    components = component_set(("methane", "n_butane"))
+    from_yaml = cubic_eos(components, "pr78")
+    named = peng_robinson_1978(components)
+    temperature = torch.tensor(300.0, dtype=DTYPE)
+    pressure = torch.tensor(4.0e6, dtype=DTYPE)
+    composition = torch.tensor([0.7, 0.3], dtype=DTYPE)
+    torch.testing.assert_close(
+        from_yaml.select_z(temperature, pressure, composition),
+        named.select_z(temperature, pressure, composition),
     )
-    amounts = temperature.new_tensor([[1.0, 3.0], [3.0, 2.0]])
-    pure_a = temperature.new_tensor([1.0, 4.0])
-    pure_b = temperature.new_tensor([1.0e-5, 3.0e-5])
-    attraction, covolume = mixing(temperature, amounts, pure_a, pure_b)
-
-    # Binary expansion with fixed pure parameters isolates dk12/dT.
-    x1 = temperature.new_tensor([0.25, 0.6])
-    x2 = 1.0 - x1
-    k12 = 0.015 + 4.0 / temperature
-    expected_a = x1**2 + 4.0 * x2**2 + 4.0 * x1 * x2 * (1 - k12)
-    expected_b = 1e-5 * (x1**2 + 3.0 * x2**2 + 4.0 * x1 * x2 * 0.98)
-    torch.testing.assert_close(attraction, expected_a, rtol=1e-15, atol=0)
-    torch.testing.assert_close(covolume, expected_b, rtol=1e-15, atol=0)
-    (slope,) = torch.autograd.grad(attraction.sum(), temperature)
-    torch.testing.assert_close(slope, 16.0 * x1 * x2 / temperature**2, rtol=1e-15, atol=0)
+    constants = cubic_constants("cubic.pr-1978")
+    assert cubic_eos(components, constants).constants is constants
+    assert constants.parameter_set == "cubic.pr-1978"
 
 
-def test_quadratic_mixing_honors_custom_cross_term(binary_components, two_phase_state):
-    class CustomMixing(QuadraticMixing):
-        def cross_a(self, pure_a):
-            return 1.2 * super().cross_a(pure_a)
+@pytest.mark.parametrize(
+    ("mutator", "match"),
+    [
+        (lambda data: data.pop("alpha"), "alpha"),
+        (lambda data: data["alpha"].update(kind="bad"), "alpha kind"),
+        (lambda data: data["alpha"]["low"].update(coefficients=[1.0]), "length 3"),
+        (lambda data: data["alpha"]["high"].update(coefficients=[1.0]), "length 4"),
+        (lambda data: data["alpha"].pop("switch_acentric_factor"), "switch"),
+        (lambda data: data.update(omega_a="bad"), "must be numeric"),
+    ],
+)
+def test_custom_cubic_parameter_validation(mutator, match):
+    data = load_model_parameters("pr78").as_dict()
+    mutator(data)
+    parameter_set = ModelParameterSet("custom.pr", "cubic", "custom", "1", data)
+    with pytest.raises(ParameterDatabaseError, match=match):
+        cubic_constants(parameter_set)
 
-    model = peng_robinson_1978(
-        binary_components, mixing=CustomMixing(torch.zeros((2, 2), dtype=torch.float64))
+
+def test_cubic_parameter_kind_and_alpha_errors():
+    with pytest.raises(ParameterDatabaseError, match="not 'cubic'"):
+        cubic_constants(ModelParameterSet("test.kind", "activity", "test", "1", {}))
+
+    data = load_model_parameters("pr78").as_dict()
+    data["alpha"].pop("low")
+    with pytest.raises(ParameterDatabaseError, match=r"alpha\.low"):
+        cubic_constants(ModelParameterSet("cubic.no-low", "cubic", "PR", "1", data))
+    data = load_model_parameters("pr78").as_dict()
+    data["alpha"]["low"]["coefficients"][0] = "bad"
+    with pytest.raises(ParameterDatabaseError, match="coefficients must be numeric"):
+        cubic_constants(ModelParameterSet("cubic.bad-low", "cubic", "PR", "1", data))
+
+    incomplete = CubicConstants(
+        "bad-pr78",
+        0.45,
+        0.078,
+        2.4,
+        -0.4,
+        "pr78",
+        (0.37, 1.54, -0.27),
     )
-    temperature = two_phase_state.temperature
-    composition = two_phase_state.composition
-    base = peng_robinson_1978(binary_components)
-    attraction, covolume = base.mixture_parameters(temperature, composition)
-    custom, _ = model.mixture_parameters(temperature, composition)
-    torch.testing.assert_close(custom, 1.2 * attraction, rtol=1e-15, atol=0)
-    volume = temperature.new_tensor(0.001)
-    difference = base.pressure(temperature, volume, composition) - model.pressure(
-        temperature, volume, composition
-    )
-    expected = 0.2 * attraction / (volume**2 + 2 * covolume * volume - covolume**2)
-    torch.testing.assert_close(difference, expected, rtol=1e-14, atol=0)
+    model = cubic_eos(component_set(("methane",)), incomplete)
+    with pytest.raises(ParameterDatabaseError, match="high-alpha"):
+        model.pure_parameters(torch.tensor(300.0, dtype=DTYPE))

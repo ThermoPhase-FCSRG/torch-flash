@@ -12,16 +12,21 @@ from torch_flash.material_balance.rachford_rice import rachford_rice_numpy
 
 @pytest.mark.serial
 @pytest.mark.slow
-def test_all_10008_whitson_contest_cases():
+def test_all_10008_whitson_contest_cases(pytestconfig: pytest.Config):
+    """Require all 10,008 balances to close whenever the contest data are supplied."""
     configured = os.environ.get("TORCH_FLASH_WHITSON_DATA")
     root = Path(configured) if configured else Path(__file__).parent / "data" / "whitson"
-    if not root.exists():
-        pytest.skip("set TORCH_FLASH_WHITSON_DATA to the optional Whitson contest checkout")
+    if configured == "" or not root.is_dir():
+        message = "set TORCH_FLASH_WHITSON_DATA to the Whitson contest checkout"
+        if configured is not None or pytestconfig.getoption("--require-whitson"):
+            pytest.fail(message)
+        pytest.skip(message)
     with (root / "compositions.csv").open() as stream:
         composition_rows = list(csv.reader(stream))[1:]
     with (root / "k-values.csv").open() as stream:
         k_rows = list(csv.reader(stream))[1:]
 
+    assert len(composition_rows) == len(k_rows) == 10_008
     failures = []
     for case, (composition_row, k_row) in enumerate(
         zip(composition_rows, k_rows, strict=True),
@@ -47,7 +52,8 @@ def test_all_10008_whitson_contest_cases():
         )
         lower = 1.0 / (1.0 - k_values.max())
         upper = 1.0 / (1.0 - k_values.min())
-        if max(normalized_residuals) > 1.0 or not lower < beta_v < upper:
-            failures.append((case, max(normalized_residuals)))
+        # A NaN can escape a comparison with Python's max. Reject it in any residual.
+        largest = np.max(normalized_residuals)
+        if not (largest <= 1.0 and lower < beta_v < upper):
+            failures.append((case, largest))
     assert not failures
-    assert len(composition_rows) == 10_008
