@@ -1,13 +1,12 @@
 """Publish selected plot outputs from the executed validation notebooks.
 
-The local-only notebooks and their research inputs are intentionally excluded
-from Git and package distributions.  This script copies only selected PNG
-outputs into the documentation and records the source notebook, cell, data
-dependencies, and publication form in a machine-auditable manifest.
+Select one or more studies with --study to refresh their entries in the
+manifest while preserving the figures and provenance of other studies.
 """
 
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import json
@@ -39,6 +38,26 @@ class FigureSpec:
     publication_form: str = "rendered-plot"
     observation_level_values: bool = False
 
+
+_MUZNY = ("https://doi.org/10.1021/je301273j", "https://doi.org/10.1021/acs.jced.2c00523")
+_HYDROGEN_SOFTWARE = (
+    *_MUZNY,
+    "https://doi.org/10.1063/1.3160306",
+    "https://github.com/CoolProp/CoolProp/tree/v8.0.0",
+    "https://github.com/equinor/neqsim/tree/v3.16.0",
+)
+_HYDROGEN_MEASUREMENTS = (
+    "hydrogen_viscosity_experiments.csv",
+    "nist_thermoml_hydrogen_viscosity.csv",
+)
+_HYDROGEN_SOURCES = (
+    *_MUZNY,
+    "https://doi.org/10.1063/1.3160306",
+    "https://doi.org/10.1016/j.jct.2015.04.028",
+    "https://doi.org/10.1007/s10765-023-03328-6",
+    "https://doi.org/10.1007/s10765-024-03394-4",
+    "https://doi.org/10.1007/s10765-024-03492-3",
+)
 
 FIGURES = (
     FigureSpec(
@@ -614,6 +633,76 @@ FIGURES = (
         ),
         publication_form="non-reconstructive-aggregate",
     ),
+    FigureSpec(
+        "50_muzny_hydrogen_isotherms.png",
+        "50_muzny_hydrogen_viscosity",
+        "notebooks/verification/50_muzny_hydrogen_viscosity.ipynb",
+        10,
+        0,
+        "verification",
+        True,
+        ("muzny_hydrogen_viscosity.csv",),
+        _HYDROGEN_SOFTWARE,
+        "Normal hydrogen isotherms with CoolProp and NeqSim at matched mass densities.",
+    ),
+    FigureSpec(
+        "50_muzny_hydrogen_differences.png",
+        "50_muzny_hydrogen_viscosity",
+        "notebooks/verification/50_muzny_hydrogen_viscosity.ipynb",
+        12,
+        0,
+        "verification",
+        True,
+        ("muzny_hydrogen_viscosity.csv",),
+        _HYDROGEN_SOFTWARE,
+        "Signed viscosity differences against CoolProp and NeqSim at 276 states.",
+    ),
+    FigureSpec(
+        "51_hydrogen_viscosity_measurements.png",
+        "51_normal_hydrogen_viscosity",
+        "notebooks/validation/51_normal_hydrogen_viscosity.ipynb",
+        8,
+        0,
+        "validation",
+        True,
+        _HYDROGEN_MEASUREMENTS,
+        _HYDROGEN_SOURCES,
+        "Muzny predictions and measured viscosities with expanded uncertainties.",
+    ),
+    FigureSpec(
+        "51_hydrogen_viscosity_deviations.png",
+        "51_normal_hydrogen_viscosity",
+        "notebooks/validation/51_normal_hydrogen_viscosity.ipynb",
+        10,
+        0,
+        "validation",
+        True,
+        _HYDROGEN_MEASUREMENTS,
+        _HYDROGEN_SOURCES,
+        "Viscosity deviations scaled by the authors' expanded measurement uncertainties.",
+    ),
+    FigureSpec(
+        "51_hydrogen_viscosity_models.png",
+        "51_normal_hydrogen_viscosity",
+        "notebooks/validation/51_normal_hydrogen_viscosity.ipynb",
+        18,
+        0,
+        "validation",
+        True,
+        ("hydrogen_viscosity_experiments.csv",),
+        (
+            *_MUZNY,
+            "https://doi.org/10.1063/1.3160306",
+            "https://doi.org/10.1007/s10765-024-03394-4",
+            "https://doi.org/10.1007/s10765-024-03492-3",
+            "https://doi.org/10.1016/S0378-3812(00)00474-X",
+            "https://doi.org/10.2118/915-PA",
+            "https://doi.org/10.1016/0009-2509(84)87009-8",
+            "https://doi.org/10.1016/0011-2275(75)90010-7",
+            "https://doi.org/10.2118/1340-PA",
+        ),
+        "Six viscosity predictions and hydrogen measurements at 283.14 and 373.15 K.",
+    ),
 )
 
 
@@ -637,9 +726,7 @@ def _image_payloads(cell: dict[str, Any]) -> list[bytes]:
 def _extract(spec: FigureSpec) -> tuple[str, dict[str, Any]]:
     notebook_path = REPO_ROOT / spec.notebook
     if not notebook_path.is_file():
-        raise FileNotFoundError(
-            f"{spec.notebook} is required; restore the paired local-only notebook"
-        )
+        raise FileNotFoundError(f"Missing executed notebook {spec.notebook}")
     document = json.loads(notebook_path.read_text(encoding="utf-8"))
     cells = document.get("cells")
     if not isinstance(cells, list) or spec.cell_index >= len(cells):
@@ -665,9 +752,12 @@ def _extract(spec: FigureSpec) -> tuple[str, dict[str, Any]]:
 
 
 def main() -> int:
-    """Extract all declared figures and write their provenance manifest."""
+    """Extract selected figures and update their provenance manifest."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--study", action="append", choices=sorted({s.study_id for s in FIGURES}))
+    selected = parser.parse_args().study
     OUTPUT_DIRECTORY.mkdir(parents=True, exist_ok=True)
-    records = dict(_extract(spec) for spec in FIGURES)
+    records = dict(_extract(s) for s in FIGURES if not selected or s.study_id in selected)
     manifest = {
         "schema_version": 2,
         "policy": "docs/licensing.md",
@@ -679,6 +769,9 @@ def main() -> int:
         },
         "figures": records,
     }
+    if MANIFEST_PATH.is_file():
+        manifest = yaml.safe_load(MANIFEST_PATH.read_text(encoding="utf-8"))
+        manifest["figures"].update(records)
     MANIFEST_PATH.write_text(
         yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True),
         encoding="utf-8",

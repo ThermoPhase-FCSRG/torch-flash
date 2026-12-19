@@ -769,8 +769,8 @@ figures:
     source_material:
     - https://doi.org/10.1016/j.fluid.2013.08.039
     - https://doi.org/10.2118/129844-PA
-    description: Trust-Region-polished phase-region maps and digitized published
-      calculation boundaries for Petitfrere-Nichita Figures 3 and 4.
+    description: Trust-Region-polished phase-region maps and digitized published calculation
+      boundaries for Petitfrere-Nichita Figures 3 and 4.
     publication_form: rendered-plot
     observation_level_values: false
     executed_artifact_sha256: c07a3c96b173e9544b81da976ed054a039baf1cab2e2852d9c900c7e32cdd29c
@@ -787,8 +787,8 @@ figures:
     source_material:
     - https://doi.org/10.1016/j.fluid.2013.08.039
     - https://doi.org/10.2118/129844-PA
-    description: Comparison of all six physical phase-identification methods on
-      the same Trust-Region-polished equilibrium states.
+    description: Comparison of all six physical phase-identification methods on the
+      same Trust-Region-polished equilibrium states.
     publication_form: rendered-plot
     observation_level_values: false
     executed_artifact_sha256: c07a3c96b173e9544b81da976ed054a039baf1cab2e2852d9c900c7e32cdd29c
@@ -827,9 +827,9 @@ figures:
     source_material:
     - https://doi.org/10.1201/9780429457418
     - https://doi.org/10.2118/88364-PA
-    description: PR78 phase-aware Heavy Oil 5 corresponding-states viscosity
-      with source-factor and simultaneous two-factor calibrated curves against
-      all 21 experimental observations.
+    description: PR78 phase-aware Heavy Oil 5 corresponding-states viscosity with
+      source-factor and simultaneous two-factor calibrated curves against all 21 experimental
+      observations.
     publication_form: rendered-plot
     observation_level_values: false
     executed_artifact_sha256: f0c02ce2472c05c09039c7b5ed296d4bfe74190a5ee6422cf406c3fd4612068c
@@ -865,8 +865,8 @@ figures:
     source_material:
     - https://doi.org/10.1201/9780429457418
     - https://doi.org/10.1002/aic.690010208
-    description: PR76 methane-n-butane P-x-y states coupled to Weinaug-Katz and
-      Lee-Chien interfacial tension, plus Brock-Bird n-butane surface tension.
+    description: PR76 methane-n-butane P-x-y states coupled to Weinaug-Katz and Lee-Chien
+      interfacial tension, plus Brock-Bird n-butane surface tension.
     publication_form: rendered-plot
     observation_level_values: false
     executed_artifact_sha256: f0c02ce2472c05c09039c7b5ed296d4bfe74190a5ee6422cf406c3fd4612068c
@@ -883,10 +883,129 @@ figures:
     source_material:
     - https://doi.org/10.1201/9780429457418
     - https://doi.org/10.1002/cjce.5450600213
-    description: PR78-LBC n-decane liquid viscosity coupled to the SI kinematic
-      definition and Hayduk-Minhas infinite-dilution n-paraffin diffusion.
+    description: PR78-LBC n-decane liquid viscosity coupled to the SI kinematic definition
+      and Hayduk-Minhas infinite-dilution n-paraffin diffusion.
     publication_form: rendered-plot
     observation_level_values: false
     executed_artifact_sha256: f0c02ce2472c05c09039c7b5ed296d4bfe74190a5ee6422cf406c3fd4612068c
+    machine_readable_observation_values: false
+    data_tables_distributed: false
+  50_muzny_hydrogen_isotherms.png:
+    study_id: 50_muzny_hydrogen_viscosity
+    notebook: notebooks/verification/50_muzny_hydrogen_viscosity.ipynb
+    cell_index: 10
+    image_index: 0
+    evidence_class: verification
+    observation_level_markers: true
+    data_artifacts:
+    - muzny_hydrogen_viscosity.csv
+    source_material:
+    - https://doi.org/10.1021/je301273j
+    - https://doi.org/10.1021/acs.jced.2c00523
+    - https://doi.org/10.1063/1.3160306
+    - https://github.com/CoolProp/CoolProp/tree/v8.0.0
+    - https://github.com/equinor/neqsim/tree/v3.16.0
+    description: Normal hydrogen isotherms with CoolProp and NeqSim at matched mass
+      densities.
+    publication_form: rendered-plot
+    observation_level_values: false
+    executed_artifact_sha256: 25752cc449bbbb909fb30a091c96a1e1411d203310d4913e293825a1d55deebf
+    machine_readable_observation_values: false
+    data_tables_distributed: false
+  51_hydrogen_viscosity_measurements.png:
+    study_id: 51_normal_hydrogen_viscosity
+    notebook: notebooks/validation/51_normal_hydrogen_viscosity.ipynb
+    cell_index: 8
+    image_index: 0
+    evidence_class: validation
+    observation_level_markers: true
+    data_artifacts:
+    - hydrogen_viscosity_experiments.csv
+    - nist_thermoml_hydrogen_viscosity.csv
+    source_material:
+    - https://doi.org/10.1021/je301273j
+    - https://doi.org/10.1021/acs.jced.2c00523
+    - https://doi.org/10.1063/1.3160306
+    - https://doi.org/10.1016/j.jct.2015.04.028
+    - https://doi.org/10.1007/s10765-023-03328-6
+    - https://doi.org/10.1007/s10765-024-03394-4
+    - https://doi.org/10.1007/s10765-024-03492-3
+    description: Muzny predictions and measured viscosities with expanded uncertainties.
+    publication_form: rendered-plot
+    observation_level_values: false
+    executed_artifact_sha256: 55f0dd5fc58e0fec7088f14cabc22cfb541d5f852733afdb1816eda3922153fb
+    machine_readable_observation_values: false
+    data_tables_distributed: false
+  51_hydrogen_viscosity_deviations.png:
+    study_id: 51_normal_hydrogen_viscosity
+    notebook: notebooks/validation/51_normal_hydrogen_viscosity.ipynb
+    cell_index: 10
+    image_index: 0
+    evidence_class: validation
+    observation_level_markers: true
+    data_artifacts:
+    - hydrogen_viscosity_experiments.csv
+    - nist_thermoml_hydrogen_viscosity.csv
+    source_material:
+    - https://doi.org/10.1021/je301273j
+    - https://doi.org/10.1021/acs.jced.2c00523
+    - https://doi.org/10.1063/1.3160306
+    - https://doi.org/10.1016/j.jct.2015.04.028
+    - https://doi.org/10.1007/s10765-023-03328-6
+    - https://doi.org/10.1007/s10765-024-03394-4
+    - https://doi.org/10.1007/s10765-024-03492-3
+    description: Viscosity deviations scaled by the authors' expanded measurement
+      uncertainties.
+    publication_form: rendered-plot
+    observation_level_values: false
+    executed_artifact_sha256: 55f0dd5fc58e0fec7088f14cabc22cfb541d5f852733afdb1816eda3922153fb
+    machine_readable_observation_values: false
+    data_tables_distributed: false
+  51_hydrogen_viscosity_models.png:
+    study_id: 51_normal_hydrogen_viscosity
+    notebook: notebooks/validation/51_normal_hydrogen_viscosity.ipynb
+    cell_index: 18
+    image_index: 0
+    evidence_class: validation
+    observation_level_markers: true
+    data_artifacts:
+    - hydrogen_viscosity_experiments.csv
+    source_material:
+    - https://doi.org/10.1021/je301273j
+    - https://doi.org/10.1021/acs.jced.2c00523
+    - https://doi.org/10.1063/1.3160306
+    - https://doi.org/10.1007/s10765-024-03394-4
+    - https://doi.org/10.1007/s10765-024-03492-3
+    - https://doi.org/10.1016/S0378-3812(00)00474-X
+    - https://doi.org/10.2118/915-PA
+    - https://doi.org/10.1016/0009-2509(84)87009-8
+    - https://doi.org/10.1016/0011-2275(75)90010-7
+    - https://doi.org/10.2118/1340-PA
+    description: Six viscosity predictions and hydrogen measurements at 283.14 and
+      373.15 K.
+    publication_form: rendered-plot
+    observation_level_values: false
+    executed_artifact_sha256: 55f0dd5fc58e0fec7088f14cabc22cfb541d5f852733afdb1816eda3922153fb
+    machine_readable_observation_values: false
+    data_tables_distributed: false
+  50_muzny_hydrogen_differences.png:
+    study_id: 50_muzny_hydrogen_viscosity
+    notebook: notebooks/verification/50_muzny_hydrogen_viscosity.ipynb
+    cell_index: 12
+    image_index: 0
+    evidence_class: verification
+    observation_level_markers: true
+    data_artifacts:
+    - muzny_hydrogen_viscosity.csv
+    source_material:
+    - https://doi.org/10.1021/je301273j
+    - https://doi.org/10.1021/acs.jced.2c00523
+    - https://doi.org/10.1063/1.3160306
+    - https://github.com/CoolProp/CoolProp/tree/v8.0.0
+    - https://github.com/equinor/neqsim/tree/v3.16.0
+    description: Signed viscosity differences against CoolProp and NeqSim at 276 states.
+    publication_form: rendered-plot
+    observation_level_values: false
+    executed_artifact_sha256: 25752cc449bbbb909fb30a091c96a1e1411d203310d4913e293825a1d55deebf
     machine_readable_observation_values: false
     data_tables_distributed: false
