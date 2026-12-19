@@ -561,15 +561,15 @@ def identify_grid_phases(
         machine epsilon. It is ignored by all other methods.
     pip_autodiff_chunk_size
         Positive maximum number of independent equilibrium phases passed to
-        one batched forward-mode autodiff evaluation of the
+        one batched evaluation of the
         Venkatarathnam-Oellrich parameter. Smaller chunks reduce temporary
-        memory; larger chunks reduce repeated nested-JVP setup and result
+        memory; larger chunks reduce repeated setup and result
         assembly. The default balances throughput with temporary memory for
         multicomponent CPU batches. This setting does not couple states or
         change the defining equations.
     response_autodiff_chunk_size
         Positive maximum number of independent equilibrium phases passed to
-        one batched forward-mode autodiff evaluation of either response
+        one batched evaluation of either response
         derivative criterion. Each requested method is evaluated
         independently; work is not shared between methods.
 
@@ -598,7 +598,8 @@ def identify_grid_phases(
 
     The two response-derivative criteria and the
     Venkatarathnam-Oellrich pressure-derivative parameter evaluate first and
-    second PyTorch autodiff derivatives at every equilibrium composition. The
+    second pressure derivatives at every equilibrium composition. Cubic
+    models with classical quadratic mixing use analytical partials. The
     Li pseudo-critical-temperature and Perschke negative-flash algebra is also
     evaluated over one leading phase batch when the required component
     properties are tensors; models without those properties retain the scalar
@@ -609,11 +610,10 @@ def identify_grid_phases(
     :func:`identify_phase` API retains its autodiff graph.
     """
     from torch_flash.properties.phase_identification import (
-        _negative_flash_scale,
+        _negative_flash_terms,
         _phase_response_details,
         identify_phase,
         li_pseudo_critical_temperature,
-        negative_flash_residual,
         phase_identification_parameter,
         volume_to_covolume_ratio,
     )
@@ -760,8 +760,9 @@ def identify_grid_phases(
                 equilibrium.pressures[state_indices],
                 equilibrium.phase_compositions[state_indices, phase_indices],
             )
-            residual = negative_flash_residual(model, state)
-            scale = _negative_flash_scale(model, state)
+            terms = _negative_flash_terms(model, state)
+            residual = terms.sum(dim=-1)
+            scale = terms.abs().sum(dim=-1)
             zero = residual.new_zeros(())
             store_batched_identification(
                 method_index,

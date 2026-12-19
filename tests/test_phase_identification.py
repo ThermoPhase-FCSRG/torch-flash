@@ -14,6 +14,7 @@ from torch_flash import (
     FlashResult,
     PhaseIdentification,
     PhaseIdentificationCriterion,
+    VolumeTranslation,
     component_set,
     identify_flash_phases,
     identify_phase,
@@ -103,6 +104,9 @@ class _FixedVolumePathologicalModel:
         del composition
         if self.behavior == "nonfinite":
             return temperature * molar_volume * temperature.new_tensor(float("nan"))
+        if self.behavior == "singular-curvature":
+            # At 300 K the pressure and both slopes are finite, but P_TT diverges.
+            return R * temperature / molar_volume + (temperature - 300.0).pow(1.5)
         return R * temperature * molar_volume
 
     def molar_volume(self, temperature, pressure, composition, phase="stable"):
@@ -525,6 +529,62 @@ def test_phase_identification_parameter_retains_state_and_model_gradients(traina
     assert float(interaction_gradient[0, 1].abs()) > 0.0
 
 
+@pytest.mark.parametrize(
+    "inverse_temperature", [False, True], ids=["constant-kij", "kij-a-b-over-t"]
+)
+def test_translated_cubic_diagnostics_match_autodiff_through_third_order(
+    monkeypatch, inverse_temperature
+):
+    # A nonconstant shift contributes to both the mixed and the second
+    # temperature derivative of pressure at fixed physical volume.
+    components = component_set(("methane", "n_butane"), dtype=torch.float64)
+    t = torch.tensor([270.0, 370.0], dtype=torch.float64, requires_grad=True)
+    p = t.new_tensor([3e6, 1e6], requires_grad=True)
+    x = t.new_tensor([[0.25, 0.75], [0.6, 0.4]], requires_grad=True)
+    interactions = t.new_tensor([[0.0, 0.05], [0.05, 0.0]])
+    coefficients = (
+        {"kij_a": interactions, "kij_b": 50 * interactions}
+        if inverse_temperature
+        else {"kij": interactions}
+    )
+    model = peng_robinson_1978(
+        components,
+        **coefficients,
+        lij=0.1 * interactions,
+        trainable=True,
+        trainable_lij=True,
+        volume_translation=VolumeTranslation(
+            t.new_tensor([1e-6, -2e-6]), t.new_tensor([2e-8, -1e-8])
+        ),
+    )
+
+    def diagnostics():
+        state = ChemicalState(t, p, x)
+        response = phase_response_derivatives(model, state)
+        scores = torch.stack(
+            (
+                phase_identification_parameter(model, state),
+                1e10 * response.isothermal_compressibility_temperature_derivative,
+                1e5 * response.thermal_expansion_temperature_derivative,
+            )
+        )
+        first = torch.autograd.grad(
+            scores.sum(),
+            (t, p, x, *model.mixing.parameters()),
+            create_graph=True,
+        )
+        second = torch.autograd.grad(first[0].sum(), t, create_graph=True)[0]
+        third = torch.autograd.grad(second.sum(), t)[0]
+        return (scores, *first, second, third)
+
+    actual = diagnostics()
+    # An overridden pressure must always use the generic derivative path.
+    monkeypatch.setattr(model, "pressure", Mock(wraps=model.pressure))
+    oracle = diagnostics()
+    for value, expected in zip(actual, oracle, strict=True):
+        torch.testing.assert_close(value, expected, rtol=2e-11, atol=1e-20)
+
+
 def test_phase_identification_option_validation(subtests):
     model = _NoCovolumeModel()
     state = _state(300.0)
@@ -617,6 +677,24 @@ def test_new_method_input_validation_and_unavailable_results():
             )
     with pytest.raises(TypeError, match="critical constants"):
         negative_flash_residual(object(), _state(300.0))
+    # Invalid Wilson inputs must not yield a scalar label or ambiguity flag.
+    for pressure, message in (
+        (components.critical_pressure[None], "scalar"),
+        (torch.full_like(components.critical_pressure, torch.nan), "finite"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            identify_phase(
+                replace(components, critical_pressure=pressure),
+                _state(300.0),
+                method="perschke-negative-flash",
+            )
+    # If a shift swallows the parent volume in float64, the untranslated
+    # state can no longer be evaluated within the cubic pressure domain.
+    invalid_shift = peng_robinson_1978(
+        components, volume_translation=torch.full((2,), 1e16, dtype=torch.float64)
+    )
+    with pytest.raises(ValueError, match="exceed"):
+        phase_response_derivatives(invalid_shift, _state(300.0))
     response_temperature = torch.tensor([300.0, 310.0])
     response_pressure = torch.tensor([1.0e5, 2.0e5])
     batched_response = phase_response_derivatives(
@@ -701,6 +779,7 @@ def test_new_method_input_validation_and_unavailable_results():
     for behavior, message in (
         ("invalid-volume", "finite positive"),
         ("nonfinite", "nonfinite"),
+        ("singular-curvature", "second derivatives are nonfinite"),
         ("unstable", "mechanically stable"),
     ):
         with pytest.raises(ValueError, match=message):
@@ -815,6 +894,8 @@ def test_response_uses_one_pressure_evaluation_per_batch(monkeypatch, num_regres
     p = t.new_tensor([[1.4e6, 1.8e6], [1.2e6, 2e6]])
     x = t.new_tensor([[[0.6, 0.4], [0.5, 0.5]], [[0.8, 0.2], [0.7, 0.3]]])
     state = ChemicalState(t, p, x)
+    direct_parameter = phase_identification_parameter(model, state, "vapor")
+    direct_response = phase_response_derivatives(model, state, "vapor")
     pressure = Mock(wraps=model.pressure)
     monkeypatch.setattr(model, "pressure", pressure)
     parameter = phase_identification_parameter(model, state, "vapor")
@@ -822,6 +903,8 @@ def test_response_uses_one_pressure_evaluation_per_batch(monkeypatch, num_regres
     pressure.reset_mock()
     response = phase_response_derivatives(model, state, "vapor")
     pressure.assert_called_once()
+    torch.testing.assert_close(direct_parameter, parameter, rtol=2e-12, atol=1e-22)
+    torch.testing.assert_close(vars(direct_response), vars(response), rtol=2e-12, atol=1e-22)
 
     # Differentiate the selected volume V(T,P) directly. Its log derivatives
     # give alpha and -kappa, independently of explicit pressure derivatives.
