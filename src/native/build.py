@@ -56,7 +56,7 @@ def main() -> None:
             cxx_std=17,
             depends=sorted(p.name for p in Path(".").glob("*.hpp"))
             if kernel == "helmholtz"
-            else ["equilibrium.hpp", "rachford_rice.hpp"],
+            else ["cubic_grid.hpp", "cubic_saturation.hpp", "equilibrium.hpp", "rachford_rice.hpp"],
             **(dict(include_dirs=[str(eigen)]) if kernel == "cubic" else _helmholtz_options()),
             extra_compile_args=flags.copy(),
         )

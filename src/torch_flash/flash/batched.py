@@ -17,6 +17,7 @@ from torch import Tensor
 from torch_flash.components import ComponentSet
 from torch_flash.initialization import wilson_k_values
 from torch_flash.material_balance import rachford_rice
+from torch_flash.mixing import QuadraticMixing
 from torch_flash.properties.state import StateModel
 from torch_flash.types import (
     BatchedStabilityResult,
@@ -30,6 +31,7 @@ from ._fugacity import (
     _equilibrium_residual,
     _fixed_tp_log_phi,
     _uses_cubic_fugacity,
+    _uses_standard_cubic_phases,
 )
 from ._implicit import _attach_roots, _blocks, _tracked
 
@@ -199,6 +201,17 @@ def batched_tangent_plane_stability(
         residual = (target - log_moles).abs().amax(dim=-1)
         return composition, target, residual
 
+    # Shrinking the trial batch pays off on CPU once dense evaluation
+    # dominates the gather/scatter cost. Rebuilding temperature-dependent
+    # pair matrices for each remaining start would forfeit their reuse.
+    compact = (
+        composition.is_cpu
+        and trials.numel() >= 4096
+        and _uses_cubic_fugacity(model)
+        and type(model.mixing) is QuadraticMixing
+        and not _tracked(reference, trials)
+    )
+
     def search() -> tuple[Tensor, Tensor, Tensor, Tensor, int]:
         log_trial_moles = torch.log(torch.clamp_min(trials, 1.0e-30))
         trial_composition, target, residual_norm = trial_properties(log_trial_moles)
@@ -206,6 +219,20 @@ def batched_tangent_plane_stability(
             active = residual_norm > tolerance
             if not bool(active.any()):
                 break
+            if compact and int(active.sum()) < active.numel() // 2:
+                # Preserve converged starts in place for the final minimum.
+                # Only the remaining (state, start) pairs need another EoS call.
+                rows, starts = torch.where(active)
+                pair = rows, starts
+                current = _bounded_log_k(target[pair])
+                trial = torch.softmax(current, dim=-1)
+                active_phi = _fixed_tp_log_phi(model, temperature[rows], pressure[rows])
+                updated = reference[rows] - active_phi(trial, "stable")
+                log_trial_moles[pair] = current
+                trial_composition[pair] = trial
+                target[pair] = updated
+                residual_norm[pair] = (updated - current).abs().amax(dim=-1)
+                continue
             log_trial_moles = torch.where(
                 active[..., None],
                 _bounded_log_k(target),
@@ -350,9 +377,20 @@ def batched_two_phase_flash(
 
     log_phi = _fixed_tp_log_phi(model, temperature, pressure)
 
+    # The grid checks both compositions on the stable root. Put the phase
+    # axis before the states to broadcast the existing fixed T,P terms.
+    # Keep separate reductions in differentiated solves. Vector math
+    # across a new leading axis can change low bits of the iterates.
+    shared_root = (
+        phase_roots[0] == phase_roots[1]
+        and _uses_standard_cubic_phases(model)
+        and not _tracked(temperature, pressure, composition, k_values, *model.parameters())
+    )
+
     def coefficients(phases: tuple[Tensor, ...]) -> tuple[Tensor, Tensor]:
-        # Keep the original state axis for both calls. Combining it with
-        # the phase axis changes floating-point reductions in some batches.
+        if shared_root:
+            values = log_phi(torch.stack(phases), phase_roots[0])
+            return values[0], values[1]
         first, second = phases
         return log_phi(first, phase_roots[0]), log_phi(second, phase_roots[1])
 

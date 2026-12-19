@@ -80,6 +80,8 @@ only-include = [
   "src/native/hatch_build.py",
   "src/native/critical_terms.hpp",
   "src/native/cubic.cpp",
+  "src/native/cubic_grid.hpp",
+  "src/native/cubic_saturation.hpp",
   "src/native/equilibrium.hpp",
   "src/native/helmholtz_equilibrium.cpp",
   "src/native/helmholtz_phase.hpp",

@@ -204,6 +204,165 @@ def test_saturation_points_and_envelope(equimolar_270_k, binary_model, monkeypat
         )
 
 
+def test_bubble_points_require_stable_separated_phases(binary_model, num_regression):
+    # At 330 K a direct Wilson start used to accept a point near 8.05 MPa
+    # with a small residual but a negative directional Gibbs curvature.
+    temperatures = torch.tensor([305.0, 330.0, 360.0, 370.0, 375.0], dtype=DTYPE)
+    z = temperatures.new_tensor([0.5, 0.5])
+    branch = phase_envelope(binary_model, temperatures, z, kinds=("bubble",))["bubble"]
+    assert not branch[-1].converged
+    pressures, vapor = [], []
+    for point in branch[1:-1]:
+        t = point.temperature
+        with torch.inference_mode():
+            direct = saturation_point(binary_model, t, z, "bubble")
+        assert point.converged and direct.converged
+        assert direct.residual_norm <= 1e-8
+        y = direct.incipient_composition
+        assert y[0] - z[0] > 0.04
+        torch.testing.assert_close(y.sum(), y.new_tensor(1.0), atol=1e-14, rtol=0)
+        torch.testing.assert_close(direct.pressure, point.pressure, rtol=1e-9, atol=0)
+        torch.testing.assert_close(y, point.incipient_composition, rtol=0, atol=1e-8)
+        phi = binary_model.log_fugacity_coefficients
+        torch.testing.assert_close(
+            z.log() + phi(t, direct.pressure, z, "liquid"),
+            y.log() + phi(t, direct.pressure, y, "vapor"),
+            atol=1e-8,
+            rtol=0,
+        )
+        pressures.append(float(direct.pressure))
+        vapor.append(float(y[0]))
+    num_regression.check(
+        {"temperature_K": temperatures[1:-1].numpy(), "pressure_Pa": pressures, "y_methane": vapor},
+        default_tolerance={"rtol": 1e-7, "atol": 0.0},
+    )
+
+    homogeneous = saturation_point(
+        binary_model,
+        z.new_tensor(500.0),
+        z,
+        "bubble",
+        initial_pressure=z.new_tensor(1e6),
+        initial_k_values=torch.ones_like(z),
+    )
+    assert not homogeneous.converged and homogeneous.residual_norm < 1e-12
+    # The fixed-x solver must recover a separated vapor even if x=y
+    # is itself a zero of the algebraic residual. Respect pressure bounds.
+    for ceiling in (9e6, 12e6):
+        retried = binary_bubble_point(
+            binary_model,
+            temperatures[1],
+            z,
+            initial_pressure=z.new_tensor(8.05e6),
+            initial_vapor_composition=z,
+            maximum_pressure=ceiling,
+        )
+        assert retried.converged == (ceiling == 12e6)
+        assert retried.pressure <= ceiling
+        if retried.converged:
+            assert retried.residual_norm <= 1e-8
+            torch.testing.assert_close(retried.pressure, branch[1].pressure, atol=0, rtol=1e-9)
+            torch.testing.assert_close(
+                retried.vapor_composition, branch[1].incipient_composition, atol=1e-9, rtol=0
+            )
+    # Identical compositions are admissible at pure-fluid saturation.
+    pure = peng_robinson_1978(component_set(("propane",)))
+    x = z.new_ones(1)
+    point = saturation_point(pure, z.new_tensor(285.0), x, "bubble")
+    assert point.converged
+    assert pure.select_z(point.temperature, point.pressure, x, "liquid") < pure.select_z(
+        point.temperature, point.pressure, x, "vapor"
+    )
+
+
+def test_local_solvers_distinguish_residual_convergence_from_stability(binary_model):
+    # At the spinodal the fugacity differences are small even at an
+    # unstable endpoint. Do not confuse a small residual with coexistence.
+    t = torch.tensor(330.0, dtype=DTYPE)
+    p = t.new_tensor(8.05223e6)
+    x = t.new_tensor([0.5, 0.5])
+    y = t.new_tensor([0.5001, 0.4999])
+    candidates = (
+        phase_transition_pressure(
+            binary_model, t, x, initial_pressure=p, initial_incipient_composition=y
+        ),
+        binary_vle_point(binary_model, t, p, x, y),
+        binary_bubble_temperature(
+            binary_model, p, x, initial_temperature=t, initial_vapor_composition=y
+        ),
+    )
+    for candidate in candidates:
+        assert candidate.residual_norm <= 1e-8
+        assert not candidate.converged
+
+    physical = saturation_point(binary_model, t, x, "bubble")
+    batch = solve_batched_phase_transition_pressures(
+        binary_model,
+        t.expand(2),
+        x.expand(2, -1),
+        phase_kinds=("liquid", "vapor"),
+        initial_pressure=torch.stack((p, physical.pressure)),
+        initial_incipient_composition=torch.stack((y, physical.incipient_composition)),
+    )
+    assert batch.solver_converged.all() and (batch.phase_separation > 1e-6).all()
+    assert batch.converged.tolist() == [False, True]
+
+
+def test_cubic_envelope_matches_tensor_corrector(monkeypatch):
+    from torch_flash.flash import _scalar_cubic
+
+    z = torch.tensor([0.3, 0.2, 0.5], dtype=DTYPE)
+    kij = z.new_tensor([[0, 0.01, 0.02], [0.01, 0, -0.01], [0.02, -0.01, 0]])
+    model = peng_robinson_1978(
+        component_set(("methane", "ethane", "n_butane")), kij=kij, lij=0.3 * kij
+    )
+    temperatures = z.new_tensor([265.0, 265.0, 270.0, 275.0])
+
+    def trace():
+        results = []
+        for kind, points in phase_envelope(model, temperatures, z).items():
+            seed = points[-1]
+            targets = seed.k_values[0].log() + z.new_tensor([-0.01, -0.02])
+            extension = envelope.continue_saturation_branch(model, z, seed, targets)
+            for point in (*points, *extension):
+                assert point.kind == kind and point.converged and point.residual_norm <= 1e-8
+                results.append(
+                    (point.temperature, point.pressure, point.incipient_composition, point.k_values)
+                )
+        return results
+
+    actual = trace()
+    monkeypatch.setattr(_scalar_cubic, "_native", None)
+    torch.testing.assert_close(actual, trace(), rtol=1e-10, atol=1e-12)
+
+
+def test_predictive_bubble_point_keeps_pair_indices_and_rejects_collapsed_seed():
+    from torch_flash.flash import _scalar_cubic
+
+    components = component_set(("methane", "n_decane"))
+    model = predictive_peng_robinson_1978(components)
+    t = torch.tensor(411.0, dtype=DTYPE)
+    x = t.new_tensor([0.80, 0.20])
+    pressure = t.new_tensor(31e6)
+    assert _scalar_cubic._can_use_native_cubic(model, t, x, pressure)
+    assert not _scalar_cubic._can_use_native_cubic(model, t.clone().requires_grad_(), x)
+    assert not _scalar_cubic._can_use_native_cubic(
+        predictive_peng_robinson_1978(components, trainable=True), t, x
+    )
+    point = binary_bubble_point(
+        model, t, x, initial_pressure=pressure, initial_vapor_composition=x, tolerance=1e-11
+    )
+    tensor_point = saturation_point(
+        model, t.clone().requires_grad_(), x, "bubble", initial_pressure=pressure, tolerance=1e-11
+    )
+    assert point.converged and tensor_point.converged and point.residual_norm <= 1e-11
+    assert point.vapor_composition[0] - x[0] > 0.1
+    torch.testing.assert_close(point.pressure, tensor_point.pressure, rtol=1e-11, atol=0)
+    torch.testing.assert_close(
+        point.vapor_composition, tensor_point.incipient_composition, rtol=1e-11, atol=1e-12
+    )
+
+
 def test_ternary_log_k_continuation_preserves_local_derivatives(monkeypatch):
     model = peng_robinson_1978(component_set(("methane", "ethane", "n_butane")))
     z = torch.tensor([0.3, 0.2, 0.5], dtype=DTYPE)
@@ -225,6 +384,15 @@ def test_ternary_log_k_continuation_preserves_local_derivatives(monkeypatch):
     actual = solve()
     monkeypatch.setattr(model, "log_fugacity_coefficients", model.log_fugacity_coefficients)
     torch.testing.assert_close(actual, solve(), rtol=2e-12, atol=1e-13)
+
+    # An inaccessible coordinate must leave the next solve on the
+    # previous converged branch rather than propagate the failed state.
+    failed, recovered = envelope.continue_saturation_branch(
+        model, z, seed, z.new_tensor([100.0, seed.k_values[0].log()]), max_iterations=1
+    )
+    assert not failed.converged and failed.residual_norm > 1
+    assert recovered.converged
+    torch.testing.assert_close(recovered.pressure, seed.pressure)
 
 
 def test_saturation_point_validates_inputs(binary_model):
@@ -282,6 +450,22 @@ def test_phase_transition_pressure_matches_binary_bubble_point(
         rtol=1.0e-8,
         atol=1.0e-10,
     )
+
+    differentiable = phase_transition_pressure(
+        binary_model,
+        temperature.clone().requires_grad_(),
+        composition,
+        initial_pressure=result.pressure * 0.98,
+        initial_incipient_composition=result.incipient_composition,
+        tolerance=1e-12,
+    )
+    assert differentiable.converged and differentiable.residual_norm < 1e-12
+    torch.testing.assert_close(differentiable.pressure, result.pressure, rtol=2e-9, atol=0)
+    slope = torch.autograd.grad(
+        differentiable.pressure, differentiable.temperature, create_graph=True
+    )[0]
+    curvature = torch.autograd.grad(slope, differentiable.temperature)[0]
+    assert slope > 0 and torch.isfinite(curvature) and curvature != 0
 
 
 def test_batched_phase_transition_pressures_match_scalar_and_preserve_gradients(
@@ -1303,6 +1487,54 @@ def test_saturation_substitution_is_projected_to_newton_bounds(fixed_k_model, mo
     assert torch.isfinite(point.pressure)
     assert torch.isfinite(point.incipient_composition).all()
     assert maximum_evaluated_pressure <= maximum_pressure * (1.0 + 1.0e-12)
+
+    # An overflowing exp(log K) must never become the new pressure seed.
+    model.log_k = torch.tensor([1000.0, -1000.0], dtype=DTYPE)
+    overflow = saturation_point(
+        model,
+        torch.tensor(300.0, dtype=DTYPE),
+        torch.tensor([0.5, 0.5], dtype=DTYPE),
+        "bubble",
+        initial_pressure=torch.tensor(1e5, dtype=DTYPE),
+        initial_k_values=torch.ones(2, dtype=DTYPE),
+        max_iterations=1,
+    )
+    assert not overflow.converged
+    assert torch.isfinite(overflow.pressure) and overflow.pressure <= maximum_pressure
+
+
+def test_custom_mixing_keeps_its_saturation_and_flash_equations(
+    binary_model, binary_components, two_phase_state
+):
+    from torch_flash.mixing import QuadraticMixing
+
+    class UserMixing(QuadraticMixing):
+        """An equivalent user implementation outside the native dispatch contract."""
+
+    state = two_phase_state
+    z = state.composition
+    model = peng_robinson_1978(binary_components, mixing=UserMixing(z.new_zeros((2, 2))))
+    actual = saturation_point(model, state.temperature, z, "bubble")
+    reference = saturation_point(binary_model, state.temperature, z, "bubble")
+    assert actual.converged and reference.converged
+    torch.testing.assert_close(actual.pressure, reference.pressure, rtol=1e-10, atol=0)
+    transitions = solve_batched_phase_transition_pressures(
+        model,
+        state.temperature[None],
+        z[None],
+        phase_kinds=("liquid", "vapor"),
+        initial_pressure=0.98 * actual.pressure[None],
+        initial_incipient_composition=actual.incipient_composition[None],
+        tolerance=1e-11,
+    )
+    assert transitions.converged.all() and transitions.residual_norm.max() <= 1e-11
+    torch.testing.assert_close(transitions.pressure[0], reference.pressure, rtol=2e-9, atol=0)
+    split = two_phase_flash(model, state)
+    expected = two_phase_flash(binary_model, state)
+    assert split.converged and split.nphases == expected.nphases == 2
+    torch.testing.assert_close(
+        split.phase_fractions, expected.phase_fractions, rtol=1e-8, atol=1e-12
+    )
 
 
 def test_binary_vle_rejects_invalid_inputs(binary_model, subtests):

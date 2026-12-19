@@ -266,14 +266,38 @@ More generally, for any response \(F(T,V,\mathbf{x})\),
 These identities are the common calculation behind the two response
 derivatives and the Venkatarathnam–Oellrich parameter.
 
-Given the molar volume, each call to `phase_response_derivatives` or
-`phase_identification_parameter` evaluates the explicit pressure once for
-the entire batch. Each pressure depends only on
-the corresponding \(T,V,\mathbf{x}\). Differentiating the sum of pressures
-with respect to the temperature and volume arrays therefore gives \(P_T\)
-and \(P_V\) for each state. `torch.func.grad` computes both arrays in one
-reverse pass. Further differentiation preserves the dependence on the
-selected root, the state variables and trainable model parameters.
+### Pressure derivatives for phase identification
+
+For SRK, PR76 and PR78 with quadratic mixing, `phase_response_derivatives`
+and `phase_identification_parameter` differentiate the factored cubic
+pressure equation analytically. Each call reuses the pure-component
+parameters from the selected volume root. The analytical expressions use
+PyTorch tensors, so further differentiation retains the dependence on the
+state, the root and any trainable interactions.
+
+For example, write the attraction term in
+[Peng and Robinson (1976), Eqs. (17), (20) and (22)](https://doi.org/10.1021/i160057a011)
+as \(a=\mathbf u^{\mathsf T} M\mathbf u\), where
+\(u_i=x_i\sqrt{a_i(T)}\) and \(M_{ij}=1-k_{ij}\).
+On each smooth branch of the square-root temperature correlation,
+\(\mathbf u''=-\mathbf u'/(2T)\). For constant \(k_{ij}\), this gives
+
+\[
+a_T=2{\mathbf u'}^{\mathsf T} M\mathbf u,\qquad
+a_{TT}=2{\mathbf u'}^{\mathsf T} M\mathbf u'-\frac{a_T}{2T}.
+\]
+
+For \(k_{ij}=A_{ij}+B_{ij}/T\), the product rule also includes
+\(M'_{ij}=B_{ij}/T^2\) and \(M''_{ij}=-2B_{ij}/T^3\).
+The pressure equation uses the untranslated volume \(w=V-c(T)\),
+where \(c(T)\) is the additive mixture shift. Holding the physical
+volume \(V\) fixed gives \(w_T=-c'(T)\). This term contributes to
+\(P_T\), \(P_{VT}\) and \(P_{TT}\).
+
+Other mixing rules, noncubic models and custom pressure functions use
+PyTorch autodiff. Each pressure depends only on the matching
+\(T,V,\mathbf{x}\). A single reverse pass through the sum of the pressures
+therefore gives \(P_T\) and \(P_V\) at every state in the batch.
 
 ## Li pseudo-critical temperature
 
@@ -460,9 +484,9 @@ The same quantity can be evaluated without expanding the fraction:
 \]
 
 `phase_response_derivatives` uses this chain rule for both isothermal
-compressibility and thermal expansion. It sums each response over the batch,
-then uses `torch.func.jacrev` to differentiate the two sums with respect to
-temperature and volume. Because the states are independent, each row of
+compressibility and thermal expansion. The autodiff path sums each response
+over the batch. It then uses `torch.func.jacrev` to differentiate the two
+sums with respect to temperature and volume. Each row of
 the Jacobian gives the partial derivatives of one response at every state.
 
 The following decision rule uses the constant-pressure derivative of
@@ -522,9 +546,9 @@ P_{TT}+2P_{VT}\dot V+P_{VV}\dot V^2
 -\alpha_P^2.
 \]
 
-The second row of the response Jacobian supplies the partial derivatives
-of \(\alpha_P\) for the chain rule. The resulting score has units
-\(\mathrm{K^{-2}}\), and Bennett's decision is
+The analytical path differentiates \(\alpha_P=\kappa_T P_T\) directly.
+The autodiff path uses the second row of the response Jacobian. The score
+has units \(\mathrm{K^{-2}}\), and Bennett's decision is
 
 \[
 \begin{cases}
@@ -538,7 +562,7 @@ of \(\alpha_P\) for the chain rule. The resulting score has units
 ## Venkatarathnam–Oellrich phase-identification parameter
 
 The dimensionless parameter was proposed by
-[Venkatarathnam and Oellrich (2011)](https://doi.org/10.1016/j.fluid.2010.12.001):
+[Venkatarathnam and Oellrich (2011), Eq. (17)](https://doi.org/10.1016/j.fluid.2010.12.001).
 
 \[
 \Pi
@@ -572,8 +596,8 @@ decision boundary. If \(P_T<0\), the sign relation reverses; if \(P_T=0\),
 \(\Pi\) is undefined. The published criterion assumes the conventional
 positive-\(P_T\) states for which the equivalence is used.
 
-`phase_identification_parameter` retains \(P_T\) and \(P_V\) from the first
-reverse pass. A second call to `torch.func.grad` differentiates the sum of
+On the autodiff path, `phase_identification_parameter` retains \(P_T\) and
+\(P_V\) from the first reverse pass. A second pass differentiates the sum of
 \(P_V\) over the batch with respect to temperature and volume. This gives
 \(P_{VT}\) and \(P_{VV}\) for each state without forming a dense Jacobian
 across states.

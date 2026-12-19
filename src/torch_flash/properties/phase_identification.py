@@ -19,7 +19,10 @@ from torch import Tensor
 
 from torch_flash.components import ComponentSet
 from torch_flash.constants import R
+from torch_flash.eos.cubic import CubicEOS
+from torch_flash.exceptions import InvalidStateError
 from torch_flash.initialization import wilson_k_values
+from torch_flash.mixing import QuadraticMixing, TemperatureDependentQuadraticMixing
 from torch_flash.types import (
     ChemicalState,
     PhaseIdentification,
@@ -42,7 +45,7 @@ class _PhaseIdentificationParameterSingularityError(ValueError):
 
 @dataclass(frozen=True)
 class PhaseResponseDerivatives:
-    """Autodiff response functions used by the two derivative criteria.
+    """Differentiable response functions used by the two derivative criteria.
 
     Attributes
     ----------
@@ -59,8 +62,8 @@ class PhaseResponseDerivatives:
 
     Notes
     -----
-    The derivatives are assembled from first and second PyTorch autodiff
-    derivatives of the model's explicit ``P(T, V, x)`` function. The supplied
+    The derivatives are assembled from first and second partials of the
+    model's explicit ``P(T, V, x)`` function. The supplied
     homogeneous root is evaluated once per state; no finite-difference step is
     used. Matching leading state batches are supported.
     """
@@ -122,7 +125,11 @@ def _covolume(model: object, state: ChemicalState) -> Tensor | None:
             state.composition,
         ),
     )
-    if not bool(torch.isfinite(covolume).all().detach()) or bool((covolume <= 0.0).any().detach()):
+    return _checked_covolume(covolume)
+
+
+def _checked_covolume(covolume: Tensor) -> Tensor:
+    if not bool(((covolume > 0.0) & (covolume < torch.inf)).all()):
         raise ValueError("model mixture covolume must be finite and positive")
     return covolume
 
@@ -221,20 +228,9 @@ def volume_to_covolume_ratio(
     select_z: Any = getattr(model, "select_z", None)
     if not callable(select_z):
         raise TypeError("phase-identification model must implement select_z")
-    covolume = _covolume(model, state)
-    if covolume is None:
+    ratio = _pedersen_ratio(model, state, phase)
+    if ratio is None:
         raise TypeError("phase-identification model does not expose a mixture covolume")
-    compressibility_factor = cast(
-        Tensor,
-        select_z(
-            state.temperature,
-            state.pressure,
-            state.composition,
-            phase,
-        ),
-    )
-    equation_of_state_volume = compressibility_factor * R * state.temperature / state.pressure
-    ratio = equation_of_state_volume / covolume
     if not bool(torch.isfinite(ratio).all().detach()) or bool((ratio <= 0.0).any().detach()):
         raise ValueError("volume-to-covolume ratio must be finite and positive")
     return ratio
@@ -285,17 +281,120 @@ def negative_flash_residual(model: object, state: ChemicalState) -> Tensor:
     required = ("critical_temperature", "critical_pressure", "acentric_factor")
     if not all(isinstance(getattr(model, name, None), Tensor) for name in required):
         raise TypeError("negative-flash method requires critical constants and acentric factors")
-    components = cast(ComponentSet, model)
-    k_values = wilson_k_values(components, state.temperature, state.pressure)
-    terms = state.composition * (k_values - 1.0) / (1.0 + 0.5 * (k_values - 1.0))
-    return terms.sum(dim=-1)
+    return _negative_flash_terms(model, state).sum(dim=-1)
 
 
-def _negative_flash_scale(model: object, state: ChemicalState) -> Tensor:
-    components = cast(ComponentSet, model)
-    k_values = wilson_k_values(components, state.temperature, state.pressure)
-    terms = state.composition * (k_values - 1.0) / (1.0 + 0.5 * (k_values - 1.0))
-    return terms.abs().sum(dim=-1)
+def _negative_flash_terms(model: object, state: ChemicalState) -> Tensor:
+    """Reuse Wilson ratios for both the signed residual and the ambiguity scale."""
+    k_minus_one = wilson_k_values(cast(ComponentSet, model), state.temperature, state.pressure) - 1
+    return state.composition * k_minus_one / (1.0 + 0.5 * k_minus_one)
+
+
+def _quadratic_attraction(
+    model: CubicEOS,
+    mixing: QuadraticMixing | TemperatureDependentQuadraticMixing,
+    t: Tensor,
+    x: Tensor,
+    pure_a: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return mixture attraction and its first two derivatives at fixed composition."""
+    # Peng and Robinson (1976), Eqs. (17), (20), (22). With u_i = x_i sqrt(a_i),
+    # a = u^T M u and u_TT = -u_T/(2 T) on each smooth alpha branch.
+    root_a = pure_a.sqrt()
+    kappa = model._kappa()
+    root_tr = (t[..., None] / model.critical_temperature).sqrt()
+    alpha_factor = 1.0 + kappa * (1.0 - root_tr)
+    u = x * root_a
+    u_t = -0.5 * u * kappa * root_tr / (t[..., None] * alpha_factor)
+    if isinstance(mixing, QuadraticMixing):
+        interaction = 1.0 - mixing.kij
+        rows = u @ interaction
+        attraction = (x * (root_a * rows)).sum(-1)
+        first = 2 * (u_t * rows).sum(-1)
+        second = 2 * (u_t * (u_t @ interaction)).sum(-1) - first / (2 * t)
+        return attraction, first, second
+
+    # For M = 1 - A - B/T, M_T = B/T² and M_TT = -2 M_T/T.
+    # Contract each constant matrix before broadcasting over temperatures.
+    constant, coefficient_b = 1.0 - mixing.a, mixing.b
+    correction = (u @ coefficient_b) / t[..., None]
+    rows = u @ constant - correction
+    fixed_rows_t = u_t @ constant - (u_t @ coefficient_b) / t[..., None]
+    attraction = (x * mixing._attraction_rows(t, x, pure_a)).sum(-1)
+    fixed_slope = 2 * (u_t * rows).sum(-1)
+    interaction_slope = (u * correction).sum(-1) / t
+    first = fixed_slope + interaction_slope
+    second = (
+        2 * (u_t * fixed_rows_t).sum(-1)
+        - fixed_slope / (2 * t)
+        + (4 * (u_t * correction).sum(-1) - 2 * interaction_slope) / t
+    )
+    return attraction, first, second
+
+
+def _response_point(
+    model: Any, state: ChemicalState, phase: PhaseKind, volume: Tensor | None = None
+) -> tuple[Tensor, tuple[Tensor, Tensor, Tensor, Tensor, Tensor] | None]:
+    """Select V and, for classical cubics, reuse the pure terms for explicit partials."""
+    t, p = state.temperature, state.pressure
+    if (
+        type(model) is not CubicEOS
+        or type(model.mixing) not in (QuadraticMixing, TemperatureDependentQuadraticMixing)
+        or volume is not None
+        or {
+            "pressure",
+            "pure_parameters",
+            "component_volume_translation",
+            "molar_volume",
+            "select_z",
+            "dimensionless_parameters",
+            "mixture_parameters",
+        }.intersection(vars(model))
+        or {"_attraction_rows", "cross_a", "forward", "kij"}.intersection(vars(model.mixing))
+        or model.critical_temperature.dtype != t.dtype
+        or t.dtype != state.composition.dtype
+        or (isinstance(model.mixing, QuadraticMixing) and model.mixing.raw_kij.dtype != t.dtype)
+        or (
+            isinstance(model.mixing, TemperatureDependentQuadraticMixing)
+            and (model.mixing.raw_a.dtype != t.dtype or model.mixing.raw_b.dtype != t.dtype)
+        )
+    ):
+        return (
+            model.molar_volume(t, p, state.composition, phase) if volume is None else volume
+        ), None
+
+    x = normalize_composition(state.composition)
+    pure_a, pure_b = model.pure_parameters(t)
+    # Keep the root calculation identical to CubicEOS.molar_volume, including
+    # the mixing rule's own normalization and all admissibility checks.
+    mixing = cast(QuadraticMixing | TemperatureDependentQuadraticMixing, model.mixing)
+    a, b = mixing(t, x, pure_a, pure_b)
+    dim_a, dim_b = model._dimensionless_from_mixture(t, p, a, b)
+    z = model._select_z_from_dimensionless(dim_a, dim_b, phase)
+    shift = (x * model.component_volume_translation(t)).sum(-1)
+    volume = z * R * t / p + shift
+    covolume, _ = mixing._covolume_terms(x, pure_b)
+    attraction, attraction_t, attraction_tt = _quadratic_attraction(model, mixing, t, x, pure_a)
+
+    # Peng and Robinson (1976), Eq. (4), in the model's factored cubic form.
+    # First differentiate at fixed untranslated volume w, then use w = V - c(T).
+    w = volume - shift
+    if bool((w <= covolume).any()):
+        raise InvalidStateError("molar volume must exceed the mixture covolume")
+    shift_t = (x * model.volume_translation_slope).sum(-1)
+    repulsion = (w - covolume).reciprocal()
+    first = (w + model.constants.delta1 * covolume).reciprocal()
+    second = (w + model.constants.delta2 * covolume).reciprocal()
+    inverse = first * second
+    slope = first + second
+    p_t = R * repulsion - attraction_t * inverse
+    p_v = -R * t * repulsion.square() + attraction * inverse * slope
+    p_vt = -R * repulsion.square() + attraction_t * inverse * slope
+    p_vv = 2 * R * t * repulsion.pow(3) - attraction * inverse * (
+        slope.square() + first.square() + second.square()
+    )
+    p_tt = -attraction_tt * inverse - 2 * shift_t * p_vt + shift_t.square() * p_vv
+    return volume, (p_t - shift_t * p_v, p_v, p_vt - shift_t * p_vv, p_vv, p_tt)
 
 
 def _pressure_partials(
@@ -384,8 +483,11 @@ def phase_identification_parameter(
 
     Notes
     -----
-    Each pressure depends only on the matching state. Differentiating the
-    sum of pressures therefore returns the independent first derivatives.
+    The parameter follows Venkatarathnam and Oellrich (2011), Eq. (17),
+    doi:10.1016/j.fluid.2010.12.001. Cubics with classical quadratic
+    mixing use analytic pressure derivatives. Other models use PyTorch
+    autodiff. Differentiating the pressure sum gives independent first
+    derivatives because each pressure depends only on the matching state.
     A second reverse pass through the same evaluation gives the mixed and
     second volume derivatives without building a cross-state Jacobian.
 
@@ -403,20 +505,8 @@ def phase_identification_parameter(
     volume_function: Any = getattr(model, "molar_volume", None)
     if not callable(pressure_function) or not callable(volume_function):
         raise TypeError("phase-identification parameter requires pressure and molar_volume methods")
-    volume = cast(
-        Tensor,
-        volume_function(
-            state.temperature,
-            state.pressure,
-            state.composition,
-            phase,
-        ),
-    )
-    if (
-        volume.shape != state_shape
-        or not bool(torch.isfinite(volume).all().detach())
-        or bool((volume <= 0.0).any().detach())
-    ):
+    volume, cubic = _response_point(model, state, phase)
+    if volume.shape != state_shape or not bool(((volume > 0) & (volume < torch.inf)).all()):
         raise ValueError(
             "phase-identification molar volume must match the state shape and be finite positive"
         )
@@ -425,13 +515,19 @@ def phase_identification_parameter(
         partials = _pressure_partials(pressure_function, t, v, state.composition)
         return partials[1].sum(), partials
 
-    (
-        (pressure_volume_temperature, pressure_volume_second),
+    if cubic is None:
+        (
+            (pressure_volume_temperature, pressure_volume_second),
+            (pressure_temperature, pressure_volume),
+        ) = torch.func.grad(volume_slope, argnums=(0, 1), has_aux=True)(state.temperature, volume)
+    else:
         (
             pressure_temperature,
             pressure_volume,
-        ),
-    ) = torch.func.grad(volume_slope, argnums=(0, 1), has_aux=True)(state.temperature, volume)
+            pressure_volume_temperature,
+            pressure_volume_second,
+            _,
+        ) = cubic
     derivatives = torch.stack(
         (
             pressure_temperature,
@@ -454,16 +550,14 @@ def phase_identification_parameter(
     )
     pressure_temperature_scale = torch.abs(state.pressure / state.temperature)
     pressure_volume_scale = torch.abs(state.pressure / volume)
-    if bool(
-        (torch.abs(pressure_temperature) <= relative_tolerance * pressure_temperature_scale)
-        .any()
-        .detach()
-    ) or bool(
-        (torch.abs(pressure_volume) <= relative_tolerance * pressure_volume_scale).any().detach()
-    ):
+    singular = (pressure_temperature.abs() <= relative_tolerance * pressure_temperature_scale) | (
+        pressure_volume.abs() <= relative_tolerance * pressure_volume_scale
+    )
+    if bool(singular.any()):
         raise _PhaseIdentificationParameterSingularityError(
             "phase-identification parameter has a scaled singular P_T or P_V denominator"
         )
+    # Venkatarathnam and Oellrich (2011), Eq. (17).
     return cast(
         Tensor,
         volume
@@ -488,24 +582,8 @@ def _phase_response_details(
     volume_function: Any = getattr(model, "molar_volume", None)
     if not callable(pressure_function) or not callable(volume_function):
         raise TypeError("phase-response derivatives require pressure and molar_volume methods")
-    volume = (
-        cast(
-            Tensor,
-            volume_function(
-                state.temperature,
-                state.pressure,
-                state.composition,
-                phase,
-            ),
-        )
-        if molar_volume is None
-        else molar_volume
-    )
-    if (
-        volume.shape != state_shape
-        or not bool(torch.isfinite(volume).all().detach())
-        or bool((volume <= 0.0).any().detach())
-    ):
+    volume, cubic = _response_point(model, state, phase, molar_volume)
+    if volume.shape != state_shape or not bool(((volume > 0) & (volume < torch.inf)).all()):
         raise ValueError("phase molar volume must match the state shape and be finite positive")
 
     def response_sums(temperature: Tensor, current_volume: Tensor) -> tuple[Tensor, Tensor]:
@@ -520,9 +598,21 @@ def _phase_response_details(
         )
         return torch.stack((compressibility.sum(), expansion.sum())), response
 
-    (response_temperature, response_volume), response = torch.func.jacrev(
-        response_sums, argnums=(0, 1), has_aux=True
-    )(state.temperature, volume)
+    if cubic is None:
+        (response_temperature, response_volume), response = torch.func.jacrev(
+            response_sums, argnums=(0, 1), has_aux=True
+        )(state.temperature, volume)
+    else:
+        # Bennett and Schmidt (2017), Eqs. (8) and (9). Keep the T and V
+        # partials separate for the ambiguity scale near a sign change.
+        p_t, p_v, p_vt, p_vv, p_tt = cubic
+        volume_t = -p_t / p_v
+        kappa = -1.0 / (volume * p_v)
+        kappa_t = -kappa * p_vt / p_v
+        kappa_v = -kappa * (volume.reciprocal() + p_vv / p_v)
+        response = torch.stack((kappa, volume_t / volume, volume_t, p_v), dim=-1)
+        response_temperature = torch.stack((kappa_t, kappa_t * p_t + kappa * p_tt))
+        response_volume = torch.stack((kappa_v, kappa_v * p_t + kappa * p_vt))
     if not bool(torch.isfinite(response).all().detach()):
         raise ValueError("phase-response autodiff produced nonfinite values")
     if bool((response[..., 3] >= 0.0).any().detach()):
@@ -577,7 +667,7 @@ def phase_response_derivatives(
     state: ChemicalState,
     phase: PhaseKind = "stable",
 ) -> PhaseResponseDerivatives:
-    r"""Evaluate batched homogeneous response functions with PyTorch autodiff.
+    r"""Evaluate differentiable batched homogeneous response functions.
 
     Parameters
     ----------
@@ -613,10 +703,13 @@ def phase_response_derivatives(
 
     Notes
     -----
-    Each output state depends only on the matching input state. Evaluating
-    the Jacobian of two sums, one per response, therefore gives separate
-    state derivatives using one pressure evaluation. The Jacobian has two
-    rows regardless of batch size.
+    The response definitions follow Bennett and Schmidt (2017), Eqs. (8)
+    and (9), doi:10.1021/acs.energyfuels.6b02316. Cubics with classical
+    quadratic mixing use analytic derivatives of the factored pressure
+    equation. Other models use PyTorch autodiff. Because each state depends
+    only on its matching input, the Jacobian of two response sums gives
+    separate state derivatives with one pressure evaluation. The Jacobian
+    has two rows regardless of batch size.
     """
     return _phase_response_details(model, state, phase).values
 
@@ -646,19 +739,30 @@ def _scalar_identification(
     )
 
 
-def _from_state_values(
-    model: object,
-    state: ChemicalState,
-    compressibility_factor: Tensor,
-    *,
-    threshold: float,
-    ambiguity_relative_tolerance: float,
+def _pedersen_ratio(model: Any, state: ChemicalState, phase: PhaseKind) -> Tensor | None:
+    """Compute Z and b in one pass through the mixing rule for standard cubic roots."""
+    t, p, x = state.temperature, state.pressure, state.composition
+    if type(model) is CubicEOS and not {"select_z", "dimensionless_parameters"}.intersection(
+        vars(model)
+    ):
+        attraction, covolume = model.mixture_parameters(t, x)
+        _checked_covolume(covolume)
+        dim_a, dim_b = model._dimensionless_from_mixture(t, p, attraction, covolume)
+        z = model._select_z_from_dimensionless(dim_a, dim_b, phase)
+    else:
+        z = model.select_z(t, p, x, phase)
+        mixed_b = _covolume(model, state)
+        if mixed_b is None:
+            return None
+        covolume = mixed_b
+    return (z * R * t / p) / covolume
+
+
+def _pedersen_identification(
+    ratio: Tensor | None, *, threshold: float, ambiguity_relative_tolerance: float
 ) -> PhaseIdentification:
-    covolume = _covolume(model, state)
-    if covolume is None:
+    if ratio is None:
         return _unavailable_identification()
-    equation_of_state_volume = compressibility_factor * R * state.temperature / state.pressure
-    ratio = equation_of_state_volume / covolume
     if ratio.ndim != 0 or not bool(torch.isfinite(ratio).detach()) or bool((ratio <= 0.0).detach()):
         raise ValueError("volume-to-covolume ratio must be a finite positive scalar")
     threshold_tensor = ratio.new_tensor(threshold)
@@ -752,19 +856,8 @@ def identify_phase(
         select_z: Any = getattr(model, "select_z", None)
         if not callable(select_z):
             raise TypeError("phase-identification model must implement select_z")
-        compressibility_factor = cast(
-            Tensor,
-            select_z(
-                state.temperature,
-                state.pressure,
-                state.composition,
-                phase,
-            ),
-        )
-        return _from_state_values(
-            model,
-            state,
-            compressibility_factor,
+        return _pedersen_identification(
+            _pedersen_ratio(model, state, phase),
             threshold=threshold,
             ambiguity_relative_tolerance=ambiguity_relative_tolerance,
         )
@@ -795,8 +888,9 @@ def identify_phase(
         required = ("critical_temperature", "critical_pressure", "acentric_factor")
         if not all(_model_tensor(model, name) is not None for name in required):
             return _unavailable_identification()
-        residual = negative_flash_residual(model, state)
-        scale = _negative_flash_scale(model, state)
+        terms = _negative_flash_terms(model, state)
+        residual = terms.sum(dim=-1)
+        scale = terms.abs().sum(dim=-1)
         zero = residual.new_zeros(())
         return _scalar_identification(
             criterion=residual,
@@ -877,10 +971,10 @@ def identify_phase_from_properties(
     _validate_options(threshold, ambiguity_relative_tolerance)
     if state.temperature.ndim != 0 or state.pressure.ndim != 0 or state.composition.ndim != 1:
         return _unavailable_identification()
-    return _from_state_values(
-        model,
-        state,
-        properties.compressibility_factor,
+    covolume = _covolume(model, state)
+    volume = properties.compressibility_factor * R * state.temperature / state.pressure
+    return _pedersen_identification(
+        None if covolume is None else volume / covolume,
         threshold=threshold,
         ambiguity_relative_tolerance=ambiguity_relative_tolerance,
     )

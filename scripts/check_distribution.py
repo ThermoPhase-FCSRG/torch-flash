@@ -34,6 +34,8 @@ NATIVE_SOURCES = (
     "build.py",
     "hatch_build.py",
     "cubic.cpp",
+    "cubic_grid.hpp",
+    "cubic_saturation.hpp",
     "equilibrium.hpp",
     "helmholtz_equilibrium.cpp",
     "helmholtz_phase.hpp",

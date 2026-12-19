@@ -62,6 +62,10 @@ or transfer any trademark rights.
 
 ### thermo
 
+`scripts/generate_ppr78_reference.py` calls `thermo` 0.6.1 to compute
+methane/n-decane bubble and critical states with PR78 and PPR78. The two
+reference files contain calculated pressures and mole fractions.
+
 The original-UNIFAC parameter YAML was mechanically generated from and
 cross-checked against `thermo` 0.6.0:
 

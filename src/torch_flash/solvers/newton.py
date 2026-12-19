@@ -314,9 +314,9 @@ def damped_newton(
         jacobian_function = torch.func.jacrev(residual_function)
     jacobian: Tensor | None = None
     accepted_since_refresh = jacobian_refresh_interval
+    current_norm = float(value.detach().abs().max())
     for _iteration in range(1, max_iterations + 1):
-        residual_norm = value.abs().max()
-        if float(residual_norm.detach()) <= tolerance:
+        if current_norm <= tolerance:
             converged = True
             break
         if jacobian is None or accepted_since_refresh >= jacobian_refresh_interval:
@@ -333,9 +333,11 @@ def damped_newton(
         for _ in range(max_line_search):
             candidate = project(variables + factor * step)
             candidate_value = residual_function(candidate)
-            if bool(torch.isfinite(candidate_value.detach()).all()) and float(
-                candidate_value.detach().abs().max()
-            ) < float(residual_norm.detach()):
+            # max(abs(.)) propagates NaNs. Neither NaN nor infinity can
+            # satisfy strict decrease, so one reduction suffices per trial.
+            candidate_norm = float(candidate_value.detach().abs().max())
+            if candidate_norm < current_norm:
+                current_norm = candidate_norm
                 accepted_since_refresh += 1
                 if accepted_since_refresh < jacobian_refresh_interval:
                     # A rank-one update is useful only if the next step will reuse it.
@@ -357,6 +359,7 @@ def damped_newton(
         if not accepted:
             variables = project(variables + factor * step)
             value = residual_function(variables)
+            current_norm = float(value.detach().abs().max())
             jacobian = None
             accepted_since_refresh = jacobian_refresh_interval
     residual_norm = value.abs().max()

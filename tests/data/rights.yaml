@@ -168,6 +168,14 @@ artifacts:
     status: generated
     basis: Project-generated teqp 0.23.2 numerical output.
     source: tests/data/README.md
+  thermo_methane_decane_bubbles.csv:
+    status: generated
+    basis: PR78 and PPR78 bubble predictions from thermo 0.6.1 and SciPy 1.18.0. No observations.
+    source: scripts/generate_ppr78_reference.py
+  thermo_methane_decane_critical.csv:
+    status: generated
+    basis: PR78 and PPR78 critical predictions from thermo 0.6.1 and SciPy 1.18.0. No observations.
+    source: scripts/generate_ppr78_reference.py
   thermopack_2_2_3_pr78_co2_n2_envelope.csv:
     status: generated
     basis: Project-generated ThermoPack 2.2.3 numerical output.

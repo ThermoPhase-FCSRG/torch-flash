@@ -21,6 +21,7 @@ from torch_flash import (
     peng_robinson_1978,
     polish_grid_equilibrium_with_trust_region,
     refine_flash_grid_phase_boundaries,
+    saturation_point,
     solve_batched_binary_three_phase_invariants,
     solve_binary_three_phase_invariant,
 )
@@ -96,7 +97,7 @@ def north_ward_estes_state(north_ward_estes_streams) -> ChemicalState:
 
 @pytest.mark.serial
 def test_grid_flash_recovers_published_north_ward_estes_three_phase_state(
-    north_ward_estes_state, north_ward_estes_model
+    north_ward_estes_state, north_ward_estes_model, num_regression
 ):
     model = north_ward_estes_model
     state = north_ward_estes_state
@@ -124,6 +125,18 @@ def test_grid_flash_recovers_published_north_ward_estes_three_phase_state(
         result.gibbs_reduction,
         atol=2.0e-7,
         rtol=0.0,
+    )
+
+    # Identify the phases by CO2 content so the snapshot does not
+    # depend on the order in which the optimizer discovered the roots.
+    order = result.phase_compositions[0, :, 0].argsort()
+    num_regression.check(
+        {
+            "phase_fraction": result.phase_fractions[0, order].numpy(),
+            "carbon_dioxide": result.phase_compositions[0, order, 0].numpy(),
+            "methane": result.phase_compositions[0, order, 1].numpy(),
+        },
+        default_tolerance={"rtol": 1.0e-10, "atol": 1.0e-13},
     )
 
     identification = identify_grid_phases(
@@ -199,6 +212,52 @@ def test_grid_continuation_recovers_north_ward_estes_llv_boundary_state(
         atol=2.0e-7,
         rtol=0.0,
     )
+
+    # A rejected line search must leave a visible residual. Repeating
+    # the identical Newton system cannot yield a different step.
+    inputs = (
+        model,
+        result.temperatures,
+        result.pressures,
+        result.feeds,
+        0.99 * result.phase_fractions + 0.01 / 3,
+        result.phase_compositions,
+    )
+    calls = 0
+
+    def reject(_log_phi, _feeds, current, *_args):
+        nonlocal calls
+        calls += 1
+        return current
+
+    with monkeypatch.context() as patch:
+        patch.setattr(grid_module, "_native", None)
+        patch.setattr(grid_module, "_backtrack_three_phase", reject)
+        stalled = grid_module._batched_refine_three_phase(*inputs, GridFlashOptions())
+        assert calls == 1
+        assert bool((stalled[-1] > GridFlashOptions().fugacity_tolerance).all())
+
+    # A single correction also checks the composition Jacobian, which
+    # can differ between two solvers that reach the same final solution.
+    if hasattr(grid_module._native, "refine_grid"):
+        options = GridFlashOptions(three_phase_newton_iterations=1)
+        with monkeypatch.context() as patch:
+            patch.setattr(grid_module, "_native", None)
+            expected = grid_module._batched_refine_three_phase(*inputs, options)
+        assert bool((expected[-1] > 0).all())
+        with monkeypatch.context() as patch:
+            # Reject a silent fallback to the same autodiff implementation.
+            def unexpected_tensor_step(*_args):
+                pytest.fail("expected the analytical cubic corrector")
+
+            patch.setattr(grid_module, "_backtrack_three_phase", unexpected_tensor_step)
+            actual = grid_module._batched_refine_three_phase(*inputs, options)
+        torch.testing.assert_close(actual, expected, rtol=2e-12, atol=1e-12)
+        invalid = result.feeds.new_full((2, 16), torch.nan)
+        assert grid_module._native_three_phase_variables(*inputs[:4], invalid, options) is None
+        with monkeypatch.context() as patch:
+            patch.setattr(grid_module, "_interaction_matrices", lambda *_args: None)
+            assert grid_module._native_three_phase_variables(*inputs[:4], invalid, options) is None
 
     # Perturb both equilibria so the comparison exercises the Newton directions.
     # An overridden fugacity method uses separate reverse passes per equation.
@@ -1069,6 +1128,29 @@ def test_grid_phase_identification_covers_single_two_phase_and_unavailable_regio
         )
 
 
+def test_grid_resolves_a_small_vapor_fraction_at_tighter_cutoffs(binary_model):
+    # Just inside the bubble line the split is smaller than the default
+    # reporting thresholds. Lower both cutoffs to resolve that same state.
+    t = torch.tensor(270.0, dtype=torch.float64)
+    z = t.new_tensor([0.5, 0.5])
+    bubble = saturation_point(binary_model, t, z, "bubble")
+    assert bubble.converged
+    state = ChemicalState(t[None], (1.0 - 1.0e-5) * bubble.pressure[None], z)
+    default = flash_grid(binary_model, state)
+    assert default.converged.all() and default.phase_counts.item() == 1
+    torch.testing.assert_close(default.phase_compositions[0, 0], z, atol=0, rtol=0)
+    resolved = flash_grid(
+        binary_model,
+        state,
+        options=GridFlashOptions(phase_fraction_tolerance=1e-8, gibbs_reduction_tolerance=1e-12),
+    )
+    assert resolved.converged.all() and resolved.phase_counts.item() == 2
+    assert 0 < resolved.phase_fractions[0, :2].min() < 1e-4
+    assert 0 < resolved.gibbs_reduction.item() < 2e-7
+    assert resolved.fugacity_residual.item() <= 1e-8
+    assert resolved.material_balance_residual.item() <= 5e-11
+
+
 def test_grid_two_phase_batch_isolates_non_straddling_k_values(srk_methane_co2):
     model = srk_methane_co2
     temperatures = torch.full((2,), 180.0, dtype=torch.float64)
@@ -1166,6 +1248,11 @@ def test_grid_internal_phase_merge_refinement_and_topology_helpers(
     bracketed = grid_module._bracketed_lower_phase_indices(counts, 3, 4)
     assert 1 in bracketed
     assert 5 in bracketed
+    # A run between three-phase cells is bracketed even when the
+    # nearest neighbors are also two-phase, in either orientation.
+    run = torch.tensor([2, 3, 2, 2, 2, 3, 2])
+    assert grid_module._bracketed_lower_phase_indices(run, 1, 7) == [2, 3, 4]
+    assert grid_module._bracketed_lower_phase_indices(run, 7, 1) == [2, 3, 4]
     assert grid_module._three_phase_boundary_indices(
         torch.tensor([[3, 2, 2, 2]], dtype=torch.int64).reshape(-1),
         1,
@@ -1324,6 +1411,16 @@ def test_binary_invariant_split_rejects_inapplicable_invariants(
         is None
     )
 
+    # Screen a mixed batch once. The centered lever rule still rejects
+    # feeds outside the outer compositions even when both T and P match.
+    assert grid_module._binary_invariant_indices(
+        (replace(invariant, converged=False), invariant),
+        invariant.temperature + invariant.temperature.new_tensor([0, 0, 1, 0]),
+        invariant.pressure + invariant.pressure.new_tensor([0, 0, 0, 1]),
+        invariant.pressure.new_tensor([[0.5, 0.5], [0.99, 0.01], [0.5, 0.5], [0.5, 0.5]]),
+        options,
+    ) == [0]
+
     unconverged = solve_binary_three_phase_invariant(
         model,
         torch.tensor(180.0, dtype=torch.float64),
@@ -1387,7 +1484,7 @@ def test_newton_regularization_and_invariant_line_search_failure(monkeypatch, sr
 
 
 def test_sparse_gibbs_fallback_vectorized_two_phase_and_scalar_paths(
-    monkeypatch, capsys, srk_methane_co2
+    monkeypatch, capsys, srk_methane_co2, srk_invariant_180_k
 ):
     model = srk_methane_co2
     temperatures = torch.tensor([250.0, 260.0], dtype=torch.float64)
@@ -1408,7 +1505,8 @@ def test_sparse_gibbs_fallback_vectorized_two_phase_and_scalar_paths(
             device=feed.device,
         )
 
-    def allocation_quantities(_log_phi, feed, logits):
+    def allocation_quantities(_log_phi, feed, logits, *, first_order_logits_only=False):
+        assert first_order_logits_only == torch.is_grad_enabled()
         state_count, start_count = logits.shape[:2]
         gibbs = logits.square().sum(dim=(-1, -2)) - 1.0
         fractions = torch.softmax(logits.sum(dim=-1), dim=-1)
@@ -1468,6 +1566,25 @@ def test_sparse_gibbs_fallback_vectorized_two_phase_and_scalar_paths(
     )
     assert vectorized[0][0].numel() == 2
     assert "Batched three-phase Newton" in capsys.readouterr().out
+
+    # Reindex the ordinary candidate after removing a prescribed
+    # invariant. The two cells must retain their original global indices.
+    invariant = srk_invariant_180_k
+    mixed = grid_module._gibbs_fallback_grid_states(
+        model,
+        torch.stack((invariant.temperature, temperatures[0])),
+        torch.stack((invariant.pressure, pressures[0])),
+        feeds,
+        [0, 1],
+        one_phase_gibbs,
+        one_phase_gibbs,
+        torch.zeros(2, dtype=torch.bool),
+        GridFlashOptions(random_allocation_starts=0, gibbs_fallback_adam_iterations=1),
+        (invariant,),
+        {0: torch.zeros((3, 2), dtype=torch.float64)},
+    )
+    torch.testing.assert_close(mixed[0][1], invariant.phase_compositions, rtol=0, atol=0)
+    torch.testing.assert_close(mixed[1], vectorized[0], rtol=0, atol=0)
 
     allocation_mode["distinct"] = False
 
@@ -1680,8 +1797,8 @@ def test_flash_grid_runs_and_rejects_topology_audit_replacement(monkeypatch, srk
     monkeypatch.setattr(grid_module, "_batched_stability_in_chunks", _stable_grid)
     monkeypatch.setattr(
         grid_module,
-        "_binary_invariant_split",
-        lambda *_args: (invariant_fractions, invariant_compositions),
+        "_binary_invariant_indices",
+        lambda _invariants, temperatures, *_args: list(range(temperatures.numel())),
     )
     calls = 0
 
@@ -1741,8 +1858,8 @@ def test_flash_grid_advances_only_lower_gibbs_three_phase_boundary(monkeypatch, 
     monkeypatch.setattr(grid_module, "_batched_stability_in_chunks", _stable_grid)
     monkeypatch.setattr(
         grid_module,
-        "_binary_invariant_split",
-        lambda *_args: (three_fractions, three_compositions),
+        "_binary_invariant_indices",
+        lambda _invariants, temperatures, *_args: list(range(temperatures.numel())),
     )
     calls = 0
 

@@ -172,7 +172,38 @@ def test_hydrogen_tailored_gerg_high_level_pxy_isotherm_and_autodiff(nitrogen_hy
     assert torch.all(gradient > 0.0)
 
 
-def test_gerg2008_open_pxy_branch_continues_through_liquid_composition_fold():
+def test_nitrogen_hydrogen_trace_rejects_collapse_and_phase_swaps(nitrogen_hydrogen):
+    # Beckmüller et al. (2021), Fig. 7. A coarse step can give a root with
+    # x ≈ y and small equilibrium residuals before the critical endpoint.
+    liquid_hydrogen = 0.002 + 0.978 * torch.linspace(0.0, 1.0, 31, dtype=DTYPE).pow(2.5)
+    result = trace_binary_helmholtz_pxy_isotherm(
+        nitrogen_hydrogen,
+        torch.tensor(70.4, dtype=DTYPE),
+        torch.stack((1.0 - liquid_hydrogen, liquid_hydrogen), dim=-1),
+        minimum_pressure=1.0e3,
+        maximum_pressure=105.0e6,
+        max_iterations=40,
+        composition_failure_refinement_steps=8,
+        continue_in_pressure_on_failure=True,
+        pressure_continuation_points=4,
+        pressure_failure_refinement_steps=14,
+    )
+    accepted = result.converged
+    pressure = result.pressure[accepted]
+    gap = result.vapor_composition[accepted, 1] - result.liquid_composition[accepted, 1]
+    assert torch.all(result.residual_norm[accepted] <= 1.0e-8)
+    assert torch.all(torch.diff(pressure) > 0.0)
+    assert torch.all(gap > 1.0e-5)
+    assert torch.all(gap[1:] >= 0.1 * gap[:-1])
+    # Solving for a zero eigenvalue of the Helmholtz density Hessian and
+    # zero third derivative in its null direction gives Pc = 31.754335 MPa.
+    # Allow 2 kPa for the finite continuation steps near the singularity.
+    torch.testing.assert_close(
+        pressure[-1], torch.tensor(31.754335e6, dtype=DTYPE), rtol=0.0, atol=2.0e3
+    )
+
+
+def test_gerg2008_open_pxy_branch_continues_through_liquid_composition_fold(num_regression):
     parameter = torch.linspace(0.0, 1.0, 61, dtype=DTYPE)
     liquid_hydrogen = 0.002 + (0.98 - 0.002) * parameter.pow(2.5)
     result = trace_binary_helmholtz_pxy_isotherm(
@@ -198,6 +229,14 @@ def test_gerg2008_open_pxy_branch_continues_through_liquid_composition_fold():
     accepted_liquid = result.liquid_composition[accepted, 1]
     assert accepted_liquid[-1] < accepted_liquid.max()
     assert result.vapor_composition[accepted, 1][-1] > result.vapor_composition[accepted, 1][-10]
+    num_regression.check(
+        {
+            "pressure_Pa": result.pressure[accepted].numpy(),
+            "x_hydrogen": accepted_liquid.numpy(),
+            "y_hydrogen": result.vapor_composition[accepted, 1].numpy(),
+        },
+        default_tolerance={"rtol": 1e-5, "atol": 0},
+    )
 
 
 @pytest.mark.serial
@@ -390,12 +429,51 @@ def test_helmholtz_volume_jacobians_match_residual_autodiff(nitrogen_hydrogen_bu
         model, temperature, initial.liquid_composition, initial_point=initial
     ).converged
     assert sizes == [1, 1, 4, 3]
+    initialized = binary_bubble_point(
+        model,
+        temperature,
+        initial.liquid_composition,
+        initial_pressure=initial.pressure,
+        initial_vapor_composition=initial.vapor_composition,
+    )
+    assert initialized.converged
+    assert sizes[-1] == 2
 
     # User-supplied equations must keep the Jacobian of the actual residual.
     for name in ("pressure", "residual_helmholtz_rt"):
         with monkeypatch.context() as patch:
             patch.setattr(model, name, getattr(model, name))
             assert envelope._helmholtz_volume_jacobian(model, temperature, pressure) is None
+            assert (
+                envelope._helmholtz_bubble_jacobian(model, temperature, initial.liquid_composition)
+                is None
+            )
+
+
+def test_bubble_residual_keeps_fitted_tables_and_retries_unavailable_kernel(
+    nitrogen_hydrogen_bubble, monkeypatch
+):
+    model, temperature, initial = nitrogen_hydrogen_bubble
+    liquid = temperature.new_tensor([0.944, 0.056])
+    fitted = gerg2008(model.names, trainable=True)
+    tracked = binary_helmholtz_bubble_point(fitted, temperature, liquid, initial_point=initial)
+    assert tracked.converged
+    (gradient,) = torch.autograd.grad(tracked.pressure, fitted.gamma_temperature)
+    assert torch.isfinite(gradient).all() and gradient.abs().max() > 0
+
+    # A singular trial can make the scalar evaluator decline the state.
+    # Retry the same iterate with tensor equations, keeping both volumes.
+    unavailable = SimpleNamespace(evaluate=lambda *args: None)
+    monkeypatch.setattr(envelope._helmholtz_cpu, "_kernel", lambda *args, **kwargs: unavailable)
+    plain = binary_helmholtz_bubble_point(model, temperature, liquid, initial_point=initial)
+    assert plain.converged
+    torch.testing.assert_close(plain.pressure, tracked.pressure, rtol=1e-10, atol=0)
+    torch.testing.assert_close(
+        plain.liquid_molar_volume, tracked.liquid_molar_volume, rtol=1e-10, atol=0
+    )
+    torch.testing.assert_close(
+        plain.vapor_molar_volume, tracked.vapor_molar_volume, rtol=1e-10, atol=0
+    )
 
 
 def test_helmholtz_volume_vle_point_matches_pressure_form(nitrogen_hydrogen_bubble):

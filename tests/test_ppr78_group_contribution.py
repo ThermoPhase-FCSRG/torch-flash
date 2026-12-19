@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
+from statistics import fmean
 
 import pytest
 import torch
@@ -16,6 +17,8 @@ from torch_flash import (
     PPR78GroupContributionParameters,
     available_parameter_sets,
     binary_bubble_point,
+    binary_critical_point,
+    binary_vle_point,
     component_set,
     enhanced_predictive_peng_robinson_1978,
     load_model_parameters,
@@ -612,10 +615,8 @@ def test_ppr78_mixing_validates_tensor_contracts():
         mixing.kij(torch.tensor(300.0), torch.tensor([1.0, -1.0]), torch.ones(2))
 
 
-@pytest.mark.serial
-def test_ppr78_improves_all_selected_methane_n_decane_experimental_isotherms(
-    not_cleared_data: Path,
-):
+@pytest.fixture(scope="module")
+def methane_decane_isotherms(not_cleared_data: Path):
     with (not_cleared_data / "jaubert_ppr78_hydrocarbon_vle.csv").open() as stream:
         all_rows = tuple(csv.DictReader(stream))
     rows = tuple(
@@ -623,47 +624,184 @@ def test_ppr78_improves_all_selected_methane_n_decane_experimental_isotherms(
     )
     assert len(all_rows) == 103
     assert len(rows) == 65
-    assert {float(row["temperature_K"]) for row in rows} == {
-        410.93,
-        477.59,
-        510.93,
-        563.25,
-    }
+    assert {float(row["temperature_K"]) for row in rows} == {410.93, 477.59, 510.93, 563.25}
     assert len({row["citation"] for row in all_rows}) == 4
+    assert sum(row["flag"] == "CRIT" for row in rows) == 3
+    states = []
+    for row in rows:
+        x, y = float(row["x1"]), float(row["y1"])
+        critical = row["flag"] == "CRIT"
+        assert 0 < x <= y < 1
+        assert (x == y) == critical
+        states.append(
+            (
+                torch.tensor(float(row["temperature_K"]), dtype=DTYPE),
+                torch.tensor(float(row["pressure_bar"]) * 1e5, dtype=DTYPE),
+                torch.tensor([x, 1.0 - x], dtype=DTYPE),
+                torch.tensor([y, 1.0 - y], dtype=DTYPE),
+                critical,
+            )
+        )
+    return tuple(states)
 
+
+def _methane_decane_models():
     components = component_set(("methane", "n_decane"), dtype=DTYPE)
-    metrics = []
-    for model in (
-        peng_robinson_1978(components),
-        predictive_peng_robinson_1978(components),
-    ):
+    return {
+        "pr78": peng_robinson_1978(components),
+        "ppr78": predictive_peng_robinson_1978(components),
+    }
+
+
+@pytest.mark.serial
+def test_methane_decane_bubbles_match_thermo(methane_decane_isotherms):
+    # Numerical verification at fixed T,x for every row, including the three
+    # critical compositions. Their bubble pressures are not predictions of Pc.
+    with (DATA / "thermo_methane_decane_bubbles.csv").open() as stream:
+        reference = tuple(csv.DictReader(stream))
+    assert len(reference) == 65
+    errors = {}
+    for name, model in _methane_decane_models().items():
         pressure_errors = []
         vapor_errors = []
-        for row in rows:
-            pressure = float(row["pressure_bar"]) * 1.0e5
-            x1 = float(row["x1"])
-            y1 = float(row["y1"])
+        for i, (state, expected) in enumerate(
+            zip(methane_decane_isotherms, reference, strict=True)
+        ):
+            temperature, pressure, x, y, _ = state
             point = binary_bubble_point(
                 model,
-                torch.tensor(float(row["temperature_K"]), dtype=DTYPE),
-                torch.tensor([x1, 1.0 - x1], dtype=DTYPE),
-                initial_pressure=torch.tensor(pressure, dtype=DTYPE),
-                initial_vapor_composition=torch.tensor([y1, 1.0 - y1], dtype=DTYPE),
+                temperature,
+                x,
+                initial_pressure=pressure,
+                initial_vapor_composition=y,
                 minimum_pressure=1.0e3,
                 maximum_pressure=1.0e8,
                 max_iterations=30,
+                tolerance=1e-13,
             )
-            assert point.converged
-            pressure_errors.append(100.0 * abs(float(point.pressure) / pressure - 1.0))
-            vapor_errors.append(abs(float(point.vapor_composition[0]) - y1))
-        metrics.append(
-            (
-                sum(pressure_errors) / len(pressure_errors),
-                sum(vapor_errors) / len(vapor_errors),
+            assert point.converged and point.residual_norm <= 1e-13, (name, i)
+            vapor = point.vapor_composition[0]
+            assert x[0] < vapor < 1.0, (name, i)
+            # Absolute tolerances cover the amplification of the log-fugacity
+            # residual near the shortest tie lines (minimum y1 - x1 > 0.012).
+            assert float(point.pressure) == pytest.approx(
+                float(expected[f"{name}_pressure_Pa"]), abs=2e-4, rel=0
+            ), (name, i)
+            assert float(vapor) == pytest.approx(float(expected[f"{name}_y1"]), abs=1e-10, rel=0), (
+                name,
+                i,
             )
+            pressure_errors.append(100 * abs(float(point.pressure / pressure) - 1))
+            vapor_errors.append(abs(float(vapor - y[0])))
+        errors[name] = (fmean(pressure_errors), fmean(vapor_errors))
+    assert errors["pr78"] == pytest.approx((6.6674450594, 0.00854890834), rel=1e-8)
+    assert errors["ppr78"] == pytest.approx((3.0913553806, 0.00667657416), rel=1e-8)
+    assert errors["ppr78"][0] < errors["pr78"][0]
+    assert errors["ppr78"][1] < errors["pr78"][1]
+    assert errors["ppr78"][1] < 0.007
+
+
+def _critical_at_temperature(model, temperature_k):
+    # binary_critical_point holds x fixed. Invert Tc(x) by a secant iteration
+    # at fixed T. Use the same starting state for both models at every T.
+    temperature = torch.tensor(temperature_k, dtype=DTYPE)
+    previous = None
+    fraction = 0.8
+    for _ in range(10):
+        point = binary_critical_point(
+            model,
+            temperature.new_tensor([fraction, 1 - fraction]),
+            initial_temperature=temperature,
+            initial_pressure=temperature.new_tensor(25e6),
+            tolerance=1e-10,
         )
-    zero_kij, ppr78 = metrics
-    assert ppr78[0] < 0.4 * zero_kij[0]
-    assert ppr78[1] < zero_kij[1]
-    assert ppr78[0] < 2.6
-    assert ppr78[1] < 0.007
+        assert point.converged and point.residual_norm <= 1e-10
+        error = float(point.temperature - temperature)
+        if abs(error) < 1e-9:
+            return point
+        if previous is None:
+            step = 0.003
+        else:
+            last_fraction, last_error = previous
+            step = -error * (fraction - last_fraction) / (error - last_error)
+        previous = fraction, error
+        fraction += step
+    pytest.fail(f"Critical temperature did not reach {temperature} K")
+
+
+@pytest.fixture(scope="module")
+def methane_decane_critical_points():
+    """Share only solved states. These calculations require no experimental file."""
+    return {
+        name: {t: _critical_at_temperature(model, t) for t in (410.93, 477.59, 510.93)}
+        for name, model in _methane_decane_models().items()
+    }
+
+
+@pytest.mark.serial
+def test_methane_decane_critical_points_match_thermo(
+    methane_decane_critical_points, num_regression
+):
+    critical_points = {}
+    for name, states in methane_decane_critical_points.items():
+        critical_points[f"{name}_xc"] = [float(point.composition[0]) for point in states.values()]
+        critical_points[f"{name}_Pc_Pa"] = [float(point.pressure) for point in states.values()]
+    # Halving the independent finite-difference step changes xc by <7e-10
+    # and Pc by <0.004 Pa. Compare each critical point separately.
+    reference = DATA / "thermo_methane_decane_critical.csv"
+    assert reference.is_file()
+    num_regression.check(
+        critical_points,
+        fullpath=reference,
+        default_tolerance={"rtol": 0.0, "atol": 2e-9},
+        tolerances={
+            f"{name}_Pc_Pa": {"rtol": 0.0, "atol": 0.01} for name in methane_decane_critical_points
+        },
+    )
+
+
+def _composition_error_percent(predicted, measured):
+    # Jaubert and Mutelet (2004), Eq. (7): give both components equal weight.
+    return float(100 * torch.mean(torch.abs((predicted - measured) / measured)))
+
+
+@pytest.mark.serial
+def test_methane_decane_jaubert_mutelet_protocol(
+    methane_decane_isotherms, methane_decane_critical_points
+):
+    # Fluid Phase Equilibria 224 (2004), p. 289, doi:10.1016/j.fluid.2004.06.059.
+    # Section 3 fixes T,P for coexistence and only T for a critical point.
+    scores = {}
+    for name, model in _methane_decane_models().items():
+        liquid_errors, vapor_errors = [], []
+        contributions = []
+        for i, (temperature, pressure, x, y, critical) in enumerate(methane_decane_isotherms):
+            if critical:
+                point = methane_decane_critical_points[name][float(temperature)]
+                contributions.append(_composition_error_percent(point.composition, x))
+                contributions.append(100 * abs(float(point.pressure / pressure) - 1))
+                continue
+
+            pair = binary_vle_point(model, temperature, pressure, x, y, tolerance=1e-10)
+            if not pair.converged:
+                # A measured composition near the critical locus can be unstable
+                # for zero-kij PR78. Change only the initial liquid composition.
+                pair = binary_vle_point(
+                    model, temperature, pressure, (x + y) / 2, y, tolerance=1e-10
+                )
+            assert pair.converged and pair.residual_norm <= 1e-10, (name, i)
+            liquid, vapor = pair.liquid_composition, pair.vapor_composition
+            assert 0 < liquid[0] < vapor[0] < 1, (name, i)
+            liquid_errors.append(abs(float(liquid[0] - x[0])))
+            vapor_errors.append(abs(float(vapor[0] - y[0])))
+            contributions.append(_composition_error_percent(liquid, x))
+            contributions.append(_composition_error_percent(vapor, y))
+
+        assert len(liquid_errors) == len(vapor_errors) == 62
+        assert len(contributions) == 2 * 62 + 2 * 3
+        # Eq. (7) counts each phase and each critical quantity once.
+        scores[name] = (fmean(liquid_errors), fmean(vapor_errors), fmean(contributions))
+
+    # Independent thermo/SciPy solutions for this subset, not the global fit statistics.
+    assert scores["pr78"] == pytest.approx((0.02712129368, 0.00848557558, 6.230932147), rel=1e-8)
+    assert scores["ppr78"] == pytest.approx((0.00773113465, 0.00709300003, 3.559496276), rel=1e-8)

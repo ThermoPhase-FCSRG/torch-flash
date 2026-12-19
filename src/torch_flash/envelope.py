@@ -15,6 +15,7 @@ import torch
 from torch import Tensor
 
 from torch_flash.components import ComponentSet
+from torch_flash.eos import _helmholtz_cpu
 from torch_flash.eos.multiparameter import MultiparameterEOS
 from torch_flash.exceptions import InvalidStateError
 from torch_flash.flash._fugacity import (
@@ -22,6 +23,11 @@ from torch_flash.flash._fugacity import (
     _isothermal_phases,
     _log_fugacity_residual,
     _uses_standard_cubic_phases,
+)
+from torch_flash.flash._scalar_cubic import (
+    SHORT_TIE_LINE,
+    cubic_saturation_newton,
+    cubic_saturation_rows,
 )
 from torch_flash.flash.grid import (
     solve_batched_binary_three_phase_invariants,
@@ -133,7 +139,8 @@ class PhaseTransitionBatch:
         Per-state fugacity-residual convergence flags.
     converged
         Per-state flags requiring both fugacity convergence and the requested
-        minimum phase separation.
+        minimum phase separation. Short cubic tie lines must also pass
+        the local stability check at both endpoints.
     residual_norm
         Per-state maximum dimensionless log-fugacity residual.
     phase_separation
@@ -597,6 +604,62 @@ def _components_from_model(model: StateModel) -> ComponentSet:
     return cast(ComponentSet, model)
 
 
+@torch.no_grad()
+def _positive_tie_line_curvature(
+    model: StateModel,
+    temperature: Tensor,
+    pressure: Tensor,
+    parent: Tensor,
+    incipient: Tensor,
+    phase_kinds: tuple[PhaseKind, PhaseKind],
+) -> Tensor:
+    """Test local stability at both ends of each nonzero short tie line."""
+    # Michelsen (1982), Part I, Eqs. (11)-(12). Project the log-fugacity
+    # Jacobian along the tie line. Zero-feed species do not participate.
+    with torch.inference_mode(False):
+        difference = incipient - parent
+        direction = difference / difference.abs().amax(dim=-1, keepdim=True)
+        phases = torch.stack((parent, incipient), dim=-2)
+        log_phi = _isothermal_phases(model, temperature.clone(), phase_kinds)
+
+        def chemical_potentials(x: Tensor) -> Tensor:
+            phi = torch.stack(log_phi(pressure.clone(), (x[..., 0, :], x[..., 1, :])), dim=-2)
+            return torch.where(x > 0, x, 1.0).log() + phi
+
+        tangent = direction.unsqueeze(-2).expand_as(phases)
+        slopes: Tensor = torch.func.jvp(chemical_potentials, (phases,), (tangent,))[1]
+        return ((slopes * tangent).sum(-1) > 0).all(-1)
+
+
+@torch.no_grad()
+def _admissible_phase_pair(
+    model: StateModel,
+    temperature: Tensor,
+    pressure: Tensor,
+    parent: Tensor,
+    incipient: Tensor,
+    phase_kinds: tuple[PhaseKind, PhaseKind] = ("liquid", "vapor"),
+) -> bool:
+    """Screen cubic endpoints without imposing a minimum tie-line length.
+
+    Positive directional curvature is necessary for local stability.
+    Global stability still requires a tangent-plane test.
+    """
+    if not _uses_standard_cubic_phases(model):
+        return True
+    gap = (incipient - parent).abs().max()
+    if bool(gap > SHORT_TIE_LINE):
+        return True
+    if bool(gap <= 64 * torch.finfo(parent.dtype).eps):
+        # Equal compositions can be physical at an azeotrope or for a pure fluid.
+        first = model.select_z(temperature, pressure, parent, phase_kinds[0])
+        second = model.select_z(temperature, pressure, parent, phase_kinds[1])
+        return bool(first != second)
+    return bool(
+        _positive_tie_line_curvature(model, temperature, pressure, parent, incipient, phase_kinds)
+    )
+
+
 def saturation_point(
     model: StateModel,
     temperature: Tensor,
@@ -655,7 +718,15 @@ def saturation_point(
     after a two-point secant predictor is available. Both the initializer and
     Newton iterates are confined to the same finite ``ln(K)`` and pressure
     bounds.
+
+    For standard cubic models a short tie line also requires locally
+    stable endpoints in the direction of separation. Equal compositions
+    require distinct liquid and vapor roots. If the default initialization
+    converges to an inadmissible point, one new Wilson initialization uses
+    its pressure. Explicit seeds are never replaced. See Michelsen (1982),
+    Part I, Eqs. (11)-(12), doi:10.1016/0378-3812(82)85001-2.
     """
+    default_seed = initial_pressure is None and initial_k_values is None
     if kind not in ("bubble", "dew"):
         raise ValueError(f"unknown saturation kind {kind!r}")
     if substitution_iterations is not None and substitution_iterations < 0:
@@ -710,60 +781,91 @@ def saturation_point(
     variables = torch.cat((torch.log(initial_k), torch.log(initial_pressure).reshape(1)))
     variables = project(variables)
 
-    log_phi = _isothermal_phases(model, temperature, ("liquid", "vapor"))
-
-    def residual(current: Tensor) -> Tensor:
-        log_k = current[:-1]
-        pressure = torch.exp(current[-1])
-        k = torch.exp(log_k)
-        unnormalized = z * k if kind == "bubble" else z / k
-        total = unnormalized.sum()
-        incipient = unnormalized / total
-        closure = total - 1.0
-        phases = (z, incipient) if kind == "bubble" else (incipient, z)
-        liquid_phi, vapor_phi = log_phi(pressure, phases)
-        equilibrium = log_k - (liquid_phi - vapor_phi)
-        return torch.cat((equilibrium, closure.reshape(1)))
-
-    # Michelsen-style successive substitution provides a physical starting
-    # branch and avoids Newton's trivial K=1 solution at extreme pressure.
-    # The final full Newton solve retains the fast local convergence and
-    # autodifferentiable residual formulation.
     substitution_count = min(
         20 if substitution_iterations is None else substitution_iterations,
         max_iterations,
     )
-    for _ in range(substitution_count):
-        value = residual(variables)
-        if float(value.detach().abs().max()) <= tolerance:
-            break
-        log_k = variables[:-1] - value[:-1]
-        k = torch.exp(log_k)
-        closure_sum = torch.sum(z * k) if kind == "bubble" else torch.sum(z / k)
-        pressure_update = (
-            variables[-1] + torch.log(closure_sum)
-            if kind == "bubble"
-            else variables[-1] - torch.log(closure_sum)
-        )
-        target = torch.cat((log_k, pressure_update.reshape(1)))
-        candidate = 0.5 * variables + 0.5 * target
-        if not bool(torch.isfinite(candidate).all()):
-            break
-        variables = project(candidate)
-
-    result = damped_newton(
-        residual,
-        variables,
-        tolerance=tolerance,
-        max_iterations=max_iterations,
-        lower_bound=lower,
-        upper_bound=upper,
+    phase_kinds: tuple[PhaseKind, PhaseKind] = (
+        ("liquid", "vapor") if kind == "bubble" else ("vapor", "liquid")
     )
+    result = cubic_saturation_newton(
+        model,
+        z,
+        temperature,
+        variables,
+        lower,
+        upper,
+        phase_kinds,
+        tolerance,
+        max_iterations,
+        substitutions=substitution_count,
+    )
+    if result is None:
+        log_phi = _isothermal_phases(model, temperature, ("liquid", "vapor"))
+
+        def residual(current: Tensor) -> Tensor:
+            log_k = current[:-1]
+            pressure = torch.exp(current[-1])
+            k = torch.exp(log_k)
+            unnormalized = z * k if kind == "bubble" else z / k
+            total = unnormalized.sum()
+            incipient = unnormalized / total
+            closure = total - 1.0
+            phases = (z, incipient) if kind == "bubble" else (incipient, z)
+            liquid_phi, vapor_phi = log_phi(pressure, phases)
+            equilibrium = log_k - (liquid_phi - vapor_phi)
+            return torch.cat((equilibrium, closure.reshape(1)))
+
+        # Michelsen-style successive substitution provides a physical starting
+        # branch and avoids Newton's trivial K=1 solution at extreme pressure.
+        # The final full Newton solve retains the fast local convergence and
+        # autodifferentiable residual formulation.
+        for _ in range(substitution_count):
+            value = residual(variables)
+            if float(value.detach().abs().max()) <= tolerance:
+                break
+            log_k = variables[:-1] - value[:-1]
+            k = torch.exp(log_k)
+            closure_sum = torch.sum(z * k) if kind == "bubble" else torch.sum(z / k)
+            pressure_update = (
+                variables[-1] + torch.log(closure_sum)
+                if kind == "bubble"
+                else variables[-1] - torch.log(closure_sum)
+            )
+            target = torch.cat((log_k, pressure_update.reshape(1)))
+            candidate = 0.5 * variables + 0.5 * target
+            if not bool(torch.isfinite(candidate).all()):
+                break
+            variables = project(candidate)
+
+        result = damped_newton(
+            residual,
+            variables,
+            tolerance=tolerance,
+            max_iterations=max_iterations,
+            lower_bound=lower,
+            upper_bound=upper,
+        )
     variables = result.solution
     k = torch.exp(variables[:-1])
     pressure = torch.exp(variables[-1])
     incipient = z * k if kind == "bubble" else z / k
     incipient = incipient / incipient.sum()
+    converged = result.converged and _admissible_phase_pair(
+        model, temperature, pressure, z, incipient, phase_kinds
+    )
+    if default_seed and result.converged and not converged:
+        # Retry once from the pressure estimate, discarding the collapsed K.
+        return saturation_point(
+            model,
+            temperature,
+            composition,
+            kind,
+            initial_pressure=pressure.detach(),
+            tolerance=tolerance,
+            max_iterations=max_iterations,
+            substitution_iterations=substitution_iterations,
+        )
     return SaturationPoint(
         temperature,
         pressure,
@@ -771,7 +873,7 @@ def saturation_point(
         k,
         kind,
         result.iterations,
-        result.converged,
+        converged,
         result.residual_norm,
     )
 
@@ -848,6 +950,9 @@ def phase_transition_pressure(
     phase-topology search. Initial estimates and pressure bounds select among
     disconnected roots. A residual-converged homogeneous solution is returned
     with ``converged=False`` when it fails ``minimum_phase_separation``.
+    Short cubic tie lines must also pass the local stability checks of
+    :func:`saturation_point`. A failed local solve retains the requested
+    branch and does not restart with a different composition.
     """
     if temperature.ndim != 0 or not bool(torch.isfinite(temperature) & (temperature > 0.0)):
         raise ValueError("phase-transition temperature must be one finite positive scalar")
@@ -958,31 +1063,46 @@ def phase_transition_pressure(
         )
     )
 
-    log_phi = _isothermal_phases(model, temperature, phase_kinds)
-
-    def residual(current: Tensor) -> Tensor:
-        incipient = composition_from_logits(current[:-1])
-        pressure = torch.exp(current[-1])
-        return _log_fugacity_residual(log_phi, pressure, parent, incipient)
-
-    result = damped_newton(
-        residual,
+    result = cubic_saturation_newton(
+        model,
+        parent,
+        temperature,
         variables,
-        tolerance=tolerance,
-        max_iterations=max_iterations,
-        lower_bound=lower_bound,
-        upper_bound=upper_bound,
+        lower_bound,
+        upper_bound,
+        phase_kinds,
+        tolerance,
+        max_iterations,
     )
+    if result is None:
+        log_phi = _isothermal_phases(model, temperature, phase_kinds)
+
+        def residual(current: Tensor) -> Tensor:
+            incipient = composition_from_logits(current[:-1])
+            pressure = torch.exp(current[-1])
+            return _log_fugacity_residual(log_phi, pressure, parent, incipient)
+
+        result = damped_newton(
+            residual,
+            variables,
+            tolerance=tolerance,
+            max_iterations=max_iterations,
+            lower_bound=lower_bound,
+            upper_bound=upper_bound,
+        )
     incipient = composition_from_logits(result.solution[:-1])
     separation = torch.max(torch.abs(incipient - parent))
+    pressure = torch.exp(result.solution[-1])
     return PhaseTransitionPoint(
         temperature,
-        torch.exp(result.solution[-1]),
+        pressure,
         parent,
         incipient,
         phase_kinds,
         result.iterations,
-        result.converged and bool(separation.detach() > minimum_phase_separation),
+        result.converged
+        and bool(separation.detach() > minimum_phase_separation)
+        and _admissible_phase_pair(model, temperature, pressure, parent, incipient, phase_kinds),
         result.residual_norm,
         separation,
     )
@@ -1164,9 +1284,21 @@ def solve_batched_phase_transition_pressures(
     )
     separation = torch.abs(incipient - parent).amax(dim=-1)
     physical = result.converged & (separation > minimum_phase_separation)
+    pressure = torch.exp(result.solution[:, -1])
+    if _uses_standard_cubic_phases(model):
+        short = physical & (separation <= SHORT_TIE_LINE)
+        if bool(short.any()):
+            physical[short] = _positive_tie_line_curvature(
+                model,
+                temperature[short],
+                pressure[short],
+                parent[short],
+                incipient[short],
+                phase_kinds,
+            )
     return PhaseTransitionBatch(
         temperature,
-        torch.exp(result.solution[:, -1]),
+        pressure,
         parent,
         incipient,
         phase_kinds,
@@ -1998,6 +2130,50 @@ def continue_phase_transition_branch(
     return tuple(points)
 
 
+def _cubic_branch(
+    model: StateModel,
+    parent: Tensor,
+    kind: SaturationKind,
+    coordinates: Tensor,
+    initial: Tensor,
+    lower: Tensor,
+    upper: Tensor,
+    tolerance: float,
+    limit: int,
+    controlled: int = -1,
+) -> tuple[SaturationPoint, ...] | None:
+    """Correct a regular branch in one call. Retry ambiguous points individually."""
+    phases = ("liquid", "vapor") if kind == "bubble" else ("vapor", "liquid")
+    rows = cubic_saturation_rows(
+        model,
+        parent,
+        coordinates,
+        initial,
+        lower,
+        upper,
+        phases,
+        tolerance,
+        limit,
+        controlled=controlled,
+        substitutions=20 if controlled < 0 else 0,
+    )
+    if rows is None:
+        return None
+    solution, residual = rows[:, :-1].chunk(2, dim=1)
+    n = parent.numel()
+    k = solution[:, :n].exp()
+    p = solution[:, n].exp()
+    t = coordinates[1:] if controlled < 0 else solution[:, n + 1].exp()
+    incipient = parent * k if kind == "bubble" else parent / k
+    incipient = incipient / incipient.sum(dim=1, keepdim=True)
+    return tuple(
+        SaturationPoint(temp, pressure, x, ratios, kind, int(steps), True, norm)
+        for temp, pressure, x, ratios, steps, norm in zip(
+            t, p, incipient, k, rows[:, -1].tolist(), residual.abs().amax(dim=1), strict=True
+        )
+    )
+
+
 def phase_envelope(
     model: StateModel,
     temperatures: Tensor,
@@ -2038,6 +2214,13 @@ def phase_envelope(
     algebraic ``K=1`` solution, is retried with the original robust
     initializer. Set ``accelerated=False`` to reproduce the former previous-
     point/full-initializer algorithm for numerical comparison.
+
+    On CPU, fixed-parameter quadratic cubics in float64 can correct a
+    whole branch in one native call. The solver uses the same closure
+    and log-fugacity equations as the tensor implementation. Ambiguous
+    branches return to individual solves. Differentiable inputs retain
+    PyTorch operations. See Michelsen (1980), Eq. (18),
+    doi:10.1016/0378-3812(80)80001-X.
     """
     branches: dict[SaturationKind, tuple[SaturationPoint, ...]] = {}
     pressure_ceiling_log = torch.log(
@@ -2109,6 +2292,25 @@ def phase_envelope(
                 )
                 history.append((temperature.detach(), solution))
                 history = history[-2:]
+                if accelerated and len(points) == 1 and temperatures.numel() > 1:
+                    lower = torch.full_like(solution, -50.0)
+                    lower[-1] = 0
+                    upper = torch.full_like(solution, 50.0)
+                    upper[-1] = pressure_ceiling_log
+                    tail = _cubic_branch(
+                        model,
+                        normalize_composition(composition),
+                        kind,
+                        temperatures,
+                        solution,
+                        lower,
+                        upper,
+                        1e-8,
+                        40,
+                    )
+                    if tail is not None:
+                        points.extend(tail)
+                        break
         branches[kind] = tuple(points)
     return branches
 
@@ -2446,6 +2648,22 @@ def continue_saturation_branch(
             ),
         )
     )
+    if accelerated and target_log_k_values.numel():
+        coordinates = torch.cat((variables[controlled_component].reshape(1), target_log_k_values))
+        branch = _cubic_branch(
+            model,
+            z,
+            initial_point.kind,
+            coordinates,
+            variables,
+            lower,
+            upper,
+            tolerance,
+            max_iterations,
+            controlled_component,
+        )
+        if branch is not None:
+            return branch
     points: list[SaturationPoint] = []
     history: list[tuple[Tensor, Tensor]] = [
         (
@@ -2489,14 +2707,30 @@ def continue_saturation_branch(
                 )
             )
 
-        result = damped_newton(
-            residual,
-            variables,
-            tolerance=tolerance,
-            max_iterations=max_iterations,
-            lower_bound=lower,
-            upper_bound=upper,
+        phase_kinds: tuple[PhaseKind, PhaseKind] = (
+            ("liquid", "vapor") if initial_point.kind == "bubble" else ("vapor", "liquid")
         )
+        result = cubic_saturation_newton(
+            model,
+            z,
+            target,
+            variables,
+            lower,
+            upper,
+            phase_kinds,
+            tolerance,
+            max_iterations,
+            controlled=controlled_component,
+        )
+        if result is None:
+            result = damped_newton(
+                residual,
+                variables,
+                tolerance=tolerance,
+                max_iterations=max_iterations,
+                lower_bound=lower,
+                upper_bound=upper,
+            )
         if accelerated and used_predictor and not result.converged:
             result = damped_newton(
                 residual,
@@ -2511,12 +2745,15 @@ def continue_saturation_branch(
         k_values = torch.exp(result.solution[:ncomponents])
         pressure = torch.exp(result.solution[-2])
         temperature = torch.exp(result.solution[-1])
-        variables = result.solution.detach()
         incipient = (
             normalize_composition(z * k_values)
             if initial_point.kind == "bubble"
             else normalize_composition(z / k_values)
         )
+        converged = result.converged and _admissible_phase_pair(
+            model, temperature, pressure, z, incipient, phase_kinds
+        )
+        variables = result.solution.detach() if converged else previous_variables
         points.append(
             SaturationPoint(
                 temperature,
@@ -2525,11 +2762,11 @@ def continue_saturation_branch(
                 k_values,
                 initial_point.kind,
                 result.iterations,
-                result.converged,
+                converged,
                 result.residual_norm,
             )
         )
-        if result.converged:
+        if converged:
             history.append((target.detach(), variables))
             history = history[-2:]
     return tuple(points)
@@ -2752,7 +2989,10 @@ def binary_phase_equilibrium_point(
                 phase2,
                 phase_kinds,
                 iteration,
-                bool(float(phase_separation.detach()) > minimum_phase_separation),
+                bool(float(phase_separation.detach()) > minimum_phase_separation)
+                and _admissible_phase_pair(
+                    model, temperature, pressure, phase1, phase2, phase_kinds
+                ),
                 residual_norm,
             )
         k_values = torch.exp(value) * phase2 / phase1
@@ -2790,7 +3030,9 @@ def binary_phase_equilibrium_point(
         phase2,
         phase_kinds,
         result.iterations,
-        result.converged and bool(float(phase_separation.detach()) > minimum_phase_separation),
+        result.converged
+        and bool(float(phase_separation.detach()) > minimum_phase_separation)
+        and _admissible_phase_pair(model, temperature, pressure, phase1, phase2, phase_kinds),
         result.residual_norm,
     )
 
@@ -3040,7 +3282,11 @@ def fixed_vapor_ratio_vle_point(
         vapor,
         variable_vapor_component,
         result.iterations,
-        result.converged and bool(float(phase_separation.detach()) > minimum_phase_separation),
+        result.converged
+        and bool(float(phase_separation.detach()) > minimum_phase_separation)
+        and _admissible_phase_pair(
+            model, solve_temperature, solve_pressure, liquid, vapor, phase_kinds
+        ),
         result.residual_norm,
         phase_separation,
     )
@@ -3117,6 +3363,136 @@ def _binary_composition_from_logit(logit: Tensor) -> Tensor:
     return torch.stack((first, 1.0 - first))
 
 
+def _helmholtz_phase_slopes(
+    model: MultiparameterEOS,
+    temperature: Tensor,
+    composition: Tensor,
+    density: Tensor,
+    pressure_scale: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Binary log-fugacity and scaled pressure slopes in logit(x1), ln(rho)."""
+    # At fixed T, d ln(f) = d ln(c) + Hessian(A^r/V) dc / (RT).
+    rt = model.gas_constant * temperature
+    concentrations = composition * density
+    curvature = model.residual_helmholtz_density_hessian(temperature, concentrations)
+    logit_slope = torch.stack((composition[1], -composition[0]))
+    log_slopes = torch.stack((logit_slope, torch.ones_like(composition)), dim=-1)
+    slopes = log_slopes + curvature @ (concentrations[:, None] * log_slopes) / rt
+    # Isothermal Gibbs-Duhem relation, dP = sum_i c_i d(mu_i).
+    pressure_slopes = rt * (concentrations @ slopes) / pressure_scale
+    return slopes, pressure_slopes
+
+
+def _helmholtz_bubble_jacobian(
+    model: StateModel, temperature: Tensor, liquid: Tensor
+) -> Callable[[Tensor], Tensor] | None:
+    """Eliminate the density increments on the two selected pressure roots."""
+    if type(model) is not MultiparameterEOS or not vars(MultiparameterEOS).keys().isdisjoint(
+        vars(model)
+    ):
+        return None
+
+    def jacobian(current: Tensor) -> Tensor:
+        vapor = _binary_composition_from_logit(current[0])
+        pressure = torch.exp(current[1])
+        vl = model.molar_volume(temperature, pressure, liquid, "liquid")
+        vv = model.molar_volume(temperature, pressure, vapor, "vapor")
+        liquid_f, liquid_p = _helmholtz_phase_slopes(
+            model, temperature, liquid, vl.reciprocal(), pressure
+        )
+        vapor_f, vapor_p = _helmholtz_phase_slopes(
+            model, temperature, vapor, vv.reciprocal(), pressure
+        )
+        # At fixed T, d ln P = p[0] d logit(x1) + p[1] d ln rho.
+        # Only the vapor composition varies. Both phases share d ln P.
+        vapor_response = vapor_f[:, 1] / vapor_p[1]
+        composition_column = -vapor_f[:, 0] + vapor_response * vapor_p[0]
+        pressure_column = liquid_f[:, 1] / liquid_p[1] - vapor_response
+        return torch.stack((composition_column, pressure_column), dim=1)
+
+    return jacobian
+
+
+def _helmholtz_volume_residual(
+    model: HelmholtzStateModel,
+    temperature: Tensor,
+    scale: Tensor,
+    variables: Tensor,
+    pressure_function: Callable[[Tensor, Tensor, Tensor], Tensor],
+    *,
+    liquid: Tensor | None = None,
+    pressure: Tensor | None = None,
+) -> Callable[[Tensor], Tensor]:
+    """Enforce binary coexistence at fixed liquid composition or fixed pressure."""
+
+    def tensor_residual(current: Tensor) -> Tensor:
+        x = _binary_composition_from_logit(current[0]) if liquid is None else liquid
+        y = _binary_composition_from_logit(current[-3])
+        vl, vv = torch.exp(-current[-2]), torch.exp(-current[-1])
+        liquid_mu = _reduced_residual_chemical_potentials(model, temperature, vl, x)
+        vapor_mu = _reduced_residual_chemical_potentials(model, temperature, vv, y)
+        # Kunz et al. (2007), Sec. 5.4.3. The common reference at fixed
+        # temperature cancels from the difference of chemical potentials.
+        log_ratio = torch.log(x / vl) + liquid_mu - torch.log(y / vv) - vapor_mu
+        pl = pressure_function(temperature, vl, x)
+        pv = pressure_function(temperature, vv, y)
+        if pressure is None:
+            closure = ((pl - pv) / scale).reshape(1)
+        else:
+            closure = torch.stack((pl - pressure, pv - pressure)) / scale
+        return torch.cat((log_ratio, closure))
+
+    # An entire Newton solve uses fixed tables. Avoid dispatching each scalar
+    # field separately through ATen. Tracked solves use the tensor equations.
+    if (
+        type(model) is not MultiparameterEOS
+        or torch.compiler.is_compiling()
+        or _helmholtz_cpu.Kernel is None
+        or _helmholtz_cpu._transformed()
+        or torch.autograd.forward_ad._current_level >= 0
+        or not vars(MultiparameterEOS).keys().isdisjoint(vars(model))
+        or any(
+            a.requires_grad or a.dtype != torch.float64 or not a.is_cpu
+            for a in (temperature, variables, liquid, pressure)
+            if a is not None
+        )
+    ):
+        return tensor_residual
+    kernel = _helmholtz_cpu._kernel(model)
+    if kernel is None:
+        return tensor_residual
+    t = float(temperature)
+    fixed_liquid = liquid.tolist() if liquid is not None else None
+    fixed_pressure = float(pressure) if pressure is not None else None
+    pressure_scale = float(scale)
+
+    def scalar_residual(current: Tensor) -> Tensor:
+        # Keep the tensor exponential, logistic and logarithm, and preserve
+        # the order of subtraction close to coalescing phases.
+        first = torch.sigmoid(current[:-2]).tolist()
+        x = fixed_liquid if fixed_liquid is not None else [first[0], 1.0 - first[0]]
+        y = [first[-1], 1.0 - first[-1]]
+        vl, vv = torch.exp(-current[-2:]).tolist()
+        liquid_mu = kernel.evaluate("mu", t, vl, x, False)
+        vapor_mu = kernel.evaluate("mu", t, vv, y, False)
+        pl = kernel.evaluate("pressure", t, vl, x, False)
+        pv = kernel.evaluate("pressure", t, vv, y, False)
+        if None in (liquid_mu, vapor_mu, pl, pv):
+            return tensor_residual(current)
+        c = current.new_tensor([x[0] / vl, x[1] / vl, y[0] / vv, y[1] / vv])
+        log_c = c.log().tolist()
+        result = [log_c[i] + liquid_mu[i] - log_c[i + 2] - vapor_mu[i] for i in range(2)]
+        if fixed_pressure is None:
+            result.append((pl - pv) / pressure_scale)
+        else:
+            result.extend(
+                ((pl - fixed_pressure) / pressure_scale, (pv - fixed_pressure) / pressure_scale)
+            )
+        return current.new_tensor(result)
+
+    return scalar_residual
+
+
 def _helmholtz_volume_jacobian(
     model: HelmholtzStateModel,
     temperature: Tensor,
@@ -3142,27 +3518,17 @@ def _helmholtz_volume_jacobian(
 
         return pressure_jacobian
 
-    rt = model.gas_constant * temperature
-
-    def phase_slopes(composition: Tensor, log_density: Tensor) -> tuple[Tensor, Tensor]:
-        # At fixed T, d ln(f) = d ln(c) + Hessian(A^r/V) dc / (RT).
-        # With c = rho*x the columns below are derivatives in logit(x1), ln(rho).
-        concentrations = composition * torch.exp(log_density)
-        curvature = model.residual_helmholtz_density_hessian(temperature, concentrations)
-        logit_slope = torch.stack((composition[1], -composition[0]))
-        log_slopes = torch.stack((logit_slope, torch.ones_like(composition)), dim=-1)
-        slopes = log_slopes + curvature @ (concentrations[:, None] * log_slopes) / rt
-        # Isothermal Gibbs-Duhem relation, dP = sum_i c_i d(mu_i).
-        pressure_slopes = rt * (concentrations @ slopes) / pressure_scale
-        return slopes, pressure_slopes
-
     def jacobian(current: Tensor) -> Tensor:
         liquid = (
             _binary_composition_from_logit(current[0]) if fixed_liquid is None else fixed_liquid
         )
         vapor = _binary_composition_from_logit(current[-3])
-        liquid_f, liquid_p = phase_slopes(liquid, current[-2])
-        vapor_f, vapor_p = phase_slopes(vapor, current[-1])
+        liquid_f, liquid_p = _helmholtz_phase_slopes(
+            model, temperature, liquid, current[-2].exp(), pressure_scale
+        )
+        vapor_f, vapor_p = _helmholtz_phase_slopes(
+            model, temperature, vapor, current[-1].exp(), pressure_scale
+        )
         # Composition logits precede the two log densities in both Newton systems.
         if fixed_liquid is not None:
             fugacity = torch.stack((-vapor_f[:, 0], liquid_f[:, 1], -vapor_f[:, 1]), dim=1)
@@ -3352,49 +3718,15 @@ def binary_helmholtz_vle_point(
         )
     )
 
-    def residual(current: Tensor) -> Tensor:
-        liquid = _binary_composition_from_logit(current[0])
-        vapor = _binary_composition_from_logit(current[1])
-        current_liquid_volume = torch.exp(-current[2])
-        current_vapor_volume = torch.exp(-current[3])
-        liquid_mu_residual = _reduced_residual_chemical_potentials(
-            model, specified_temperature, current_liquid_volume, liquid
-        )
-        vapor_mu_residual = _reduced_residual_chemical_potentials(
-            model, specified_temperature, current_vapor_volume, vapor
-        )
-        log_fugacity_difference = (
-            torch.log(liquid / current_liquid_volume)
-            + liquid_mu_residual
-            - torch.log(vapor / current_vapor_volume)
-            - vapor_mu_residual
-        )
-        liquid_pressure_residual = (
-            pressure_function(
-                specified_temperature,
-                current_liquid_volume,
-                liquid,
-            )
-            - specified_pressure
-        ) / pressure_scale
-        vapor_pressure_residual = (
-            pressure_function(
-                specified_temperature,
-                current_vapor_volume,
-                vapor,
-            )
-            - specified_pressure
-        ) / pressure_scale
-        return torch.cat(
-            (
-                log_fugacity_difference,
-                liquid_pressure_residual.reshape(1),
-                vapor_pressure_residual.reshape(1),
-            )
-        )
-
     result = damped_newton(
-        residual,
+        _helmholtz_volume_residual(
+            model,
+            specified_temperature,
+            pressure_scale,
+            variables,
+            pressure_function,
+            pressure=specified_pressure,
+        ),
         variables,
         tolerance=tolerance,
         max_iterations=max_iterations,
@@ -3484,8 +3816,12 @@ def binary_bubble_point(
     -----
     The two unknowns are the log pressure and the logit of the first vapor
     mole fraction.  Unlike a fixed-``T,P`` coexistence calculation, this
-    formulation remains well posed at a homogeneous azeotrope where
-    ``x == y``. Optional pressure bounds can exclude disconnected,
+    formulation permits ``x == y`` at an azeotrope with distinct volumes.
+    Standard cubic models apply the local checks of :func:`saturation_point`.
+    If an algebraic solution fails those checks, a single Wilson restart
+    uses the original pressure estimate. The returned solution must still
+    satisfy the pressure bounds and the component log-fugacity tolerance.
+    Optional pressure bounds can exclude disconnected,
     physically irrelevant roots in highly non-ideal systems.
     """
     x = normalize_composition(liquid_composition)
@@ -3540,37 +3876,69 @@ def binary_bubble_point(
 
     variables = torch.stack((logit(initial_y[0]), torch.log(initial_pressure)))
 
-    log_phi = _isothermal_phases(model, temperature, ("liquid", "vapor"))
-
-    def residual(current: Tensor) -> Tensor:
-        y1 = torch.sigmoid(current[0])
-        y = torch.stack((y1, 1.0 - y1))
-        pressure = torch.exp(current[1])
-        return _log_fugacity_residual(log_phi, pressure, x, y)
-
     lower_pressure_log = variables.new_tensor(-torch.inf) if minimum is None else torch.log(minimum)
     upper_pressure_log = variables.new_tensor(torch.inf) if maximum is None else torch.log(maximum)
     lower_bound = torch.stack((variables.new_tensor(-30.0), lower_pressure_log))
     upper_bound = torch.stack((variables.new_tensor(30.0), upper_pressure_log))
-    result = damped_newton(
-        residual,
+    result = cubic_saturation_newton(
+        model,
+        x,
+        temperature,
         variables,
-        tolerance=tolerance,
-        max_iterations=max_iterations,
-        lower_bound=lower_bound,
-        upper_bound=upper_bound,
+        lower_bound,
+        upper_bound,
+        ("liquid", "vapor"),
+        tolerance,
+        max_iterations,
     )
+    if result is None:
+        log_phi = _isothermal_phases(model, temperature, ("liquid", "vapor"))
+
+        def residual(current: Tensor) -> Tensor:
+            y1 = torch.sigmoid(current[0])
+            y = torch.stack((y1, 1.0 - y1))
+            pressure = torch.exp(current[1])
+            return _log_fugacity_residual(log_phi, pressure, x, y)
+
+        result = damped_newton(
+            residual,
+            variables,
+            tolerance=tolerance,
+            max_iterations=max_iterations,
+            lower_bound=lower_bound,
+            upper_bound=upper_bound,
+            jacobian_function=_helmholtz_bubble_jacobian(model, temperature, x),
+        )
     vapor_first = torch.sigmoid(result.solution[0])
     vapor = torch.stack((vapor_first, 1.0 - vapor_first))
-    return BinaryBubblePoint(
-        temperature,
-        torch.exp(result.solution[1]),
-        x,
-        vapor,
-        result.iterations,
-        result.converged,
-        result.residual_norm,
-    )
+    pressure = torch.exp(result.solution[1])
+    converged = result.converged
+    norm = result.residual_norm
+    iterations = result.iterations
+    if converged and not _admissible_phase_pair(model, temperature, pressure, x, vapor):
+        # An experimental critical composition may seed the algebraic
+        # x=y solution at any pressure on a single root. Reinitialize K
+        # independently and recheck the original log-fugacity equations.
+        retry = saturation_point(
+            model,
+            temperature,
+            x,
+            "bubble",
+            initial_pressure=initial_pressure,
+            tolerance=0.25 * tolerance,
+            max_iterations=max_iterations,
+        )
+        converged = False
+        if retry.converged and bool(
+            lower_pressure_log <= retry.pressure.log() <= upper_pressure_log
+        ):
+            pressure = retry.pressure
+            vapor = retry.incipient_composition
+            iterations = retry.iterations
+            evaluate = _isothermal_phases(model, temperature, ("liquid", "vapor"))
+            norm = _log_fugacity_residual(evaluate, pressure, x, vapor).abs().max()
+            converged = bool(norm <= tolerance)
+    return BinaryBubblePoint(temperature, pressure, x, vapor, iterations, converged, norm)
 
 
 def binary_bubble_temperature(
@@ -3738,13 +4106,16 @@ def binary_bubble_temperature(
     vapor_first = torch.sigmoid(result.solution[0])
     vapor = torch.stack((vapor_first, 1.0 - vapor_first))
     phase_separation = torch.max(torch.abs(vapor - x))
+    temperature = torch.exp(result.solution[1])
     return BinaryBubbleTemperature(
-        torch.exp(result.solution[1]),
+        temperature,
         solve_pressure,
         x,
         vapor,
         result.iterations,
-        result.converged and bool(float(phase_separation.detach()) > minimum_phase_separation),
+        result.converged
+        and bool(float(phase_separation.detach()) > minimum_phase_separation)
+        and _admissible_phase_pair(model, temperature, solve_pressure, x, vapor),
         result.residual_norm,
         phase_separation,
     )
@@ -4150,27 +4521,6 @@ def binary_helmholtz_bubble_point(
         variables.new_tensor(1.0),
     )
 
-    def residual(current: Tensor) -> Tensor:
-        vapor = _binary_composition_from_logit(current[0])
-        liquid_volume = torch.exp(-current[1])
-        vapor_volume = torch.exp(-current[2])
-        liquid_mu_residual = _reduced_residual_chemical_potentials(
-            model, temperature, liquid_volume, x
-        )
-        vapor_mu_residual = _reduced_residual_chemical_potentials(
-            model, temperature, vapor_volume, vapor
-        )
-        log_fugacity_difference = (
-            torch.log(x / liquid_volume)
-            + liquid_mu_residual
-            - torch.log(vapor / vapor_volume)
-            - vapor_mu_residual
-        )
-        liquid_pressure = pressure_function(temperature, liquid_volume, x)
-        vapor_pressure = pressure_function(temperature, vapor_volume, vapor)
-        pressure_difference = (liquid_pressure - vapor_pressure) / pressure_scale
-        return torch.cat((log_fugacity_difference, pressure_difference.reshape(1)))
-
     lower_bound = torch.stack(
         (
             variables.new_tensor(-30.0),
@@ -4186,7 +4536,9 @@ def binary_helmholtz_bubble_point(
         )
     )
     result = damped_newton(
-        residual,
+        _helmholtz_volume_residual(
+            model, temperature, pressure_scale, variables, pressure_function, liquid=x
+        ),
         variables,
         tolerance=tolerance,
         max_iterations=max_iterations,
@@ -4268,10 +4620,11 @@ def trace_binary_helmholtz_pxy_isotherm(
         convergence.
     minimum_pressure_step_separation_ratio
         Positive ratio, no greater than one, between a candidate phase
-        separation and the preceding accepted separation during fixed-pressure
-        continuation. A larger contraction is treated as a branch jump and
-        triggers pressure refinement instead of accepting a nearly homogeneous
-        algebraic root.
+        separation and the preceding accepted separation when
+        ``continue_in_pressure_on_failure=True``. This also guards the initial
+        composition sweep against collapse onto a nearly homogeneous root.
+        Once pressure continuation starts, a reversal of the signed composition
+        gap signals a branch switch and triggers refinement if requested.
     stop_on_failure
         Stop after the first rejected point once a physical branch has begun.
     composition_failure_refinement_steps
@@ -4324,10 +4677,11 @@ def trace_binary_helmholtz_pxy_isotherm(
     requested pressure bound; a closed branch is refined toward its critical
     endpoint after the first rejected pressure. Fixed-pressure initial states
     use a bounded secant extrapolation of both composition logits and both
-    logarithmic phase volumes. A candidate whose phase split contracts by more
-    than ``minimum_pressure_step_separation_ratio`` is rejected as a possible
-    jump to the algebraic homogeneous root and causes pressure refinement. The
-    routine never forces a physically open branch to close. Bisection and the
+    logarithmic phase volumes. Both continuation stages reject a phase split
+    below ``minimum_pressure_step_separation_ratio`` times the previous split
+    as a possible jump to the algebraic homogeneous root. Only the pressure
+    stage requires the signed composition gap to retain its orientation.
+    The routine never forces a physically open branch to close. Bisection and the
     discrete accept/stop/coordinate-switch decisions are not differentiable,
     but accepted equilibrium tensors preserve their PyTorch graphs.
     """
@@ -4393,20 +4747,21 @@ def trace_binary_helmholtz_pxy_isotherm(
             and bool(point.residual_norm <= tolerance)
             and bool(separation > minimum_phase_separation)
         )
+        if physical and continue_in_pressure_on_failure and physical_volume_points:
+            preceding = physical_volume_points[-1]
+            old_gap = preceding.vapor_composition[0] - preceding.liquid_composition[0]
+            new_gap = point.vapor_composition[0] - point.liquid_composition[0]
+            # A near-homogeneous solution can satisfy both equilibrium residuals.
+            # Keep the two branch labels in pressure continuation, but permit
+            # composition sweeps to cross an azeotrope.
+            if isinstance(point, BinaryVLEPointWithVolumes):
+                separation_along_branch = new_gap * torch.sign(old_gap)
+            else:
+                separation_along_branch = separation
+            physical = bool(
+                separation_along_branch >= minimum_pressure_step_separation_ratio * old_gap.abs()
+            )
         return physical, separation
-
-    def pressure_continuation_diagnostics(
-        point: BinaryVLEPointWithVolumes,
-        preceding_point: BinaryBubblePointWithVolumes | BinaryVLEPointWithVolumes,
-    ) -> tuple[bool, Tensor]:
-        physical, separation = physical_diagnostics(point)
-        preceding_separation = torch.max(
-            torch.abs(preceding_point.vapor_composition - preceding_point.liquid_composition)
-        )
-        branch_continuous = bool(
-            separation >= minimum_pressure_step_separation_ratio * preceding_separation
-        )
-        return physical and branch_continuous, separation
 
     def pressure_predictor(
         target_pressure: Tensor,
@@ -4563,10 +4918,7 @@ def trace_binary_helmholtz_pxy_isotherm(
                 max_iterations=max_iterations,
                 minimum_phase_separation=minimum_phase_separation,
             )
-            physical, separation = pressure_continuation_diagnostics(
-                vle_point,
-                pressure_initial_point,
-            )
+            physical, separation = physical_diagnostics(vle_point)
             points.append(vle_point)
             accepted.append(pressure.new_tensor(physical, dtype=torch.bool))
             separations.append(separation)
@@ -4595,10 +4947,7 @@ def trace_binary_helmholtz_pxy_isotherm(
                     max_iterations=max_iterations,
                     minimum_phase_separation=minimum_phase_separation,
                 )
-                physical, separation = pressure_continuation_diagnostics(
-                    vle_point,
-                    pressure_initial_point,
-                )
+                physical, separation = physical_diagnostics(vle_point)
                 points.append(vle_point)
                 accepted.append(candidate_pressure.new_tensor(physical, dtype=torch.bool))
                 separations.append(separation)

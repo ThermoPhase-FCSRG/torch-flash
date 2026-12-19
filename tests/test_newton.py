@@ -85,6 +85,16 @@ def test_damped_newton_solution_bounds_and_failure_paths(monkeypatch):
             jacobian_refresh_interval=0,
         )
 
+    # The full Newton step for log(x) enters x < 0 and x = 0 in the
+    # two coordinates, respectively. Reject NaN and -inf, then halve.
+    start = torch.tensor([4.0, torch.e], dtype=torch.float64)
+    trial = damped_newton(torch.log, start, max_iterations=1)
+    assert not trial.converged
+    torch.testing.assert_close(trial.solution, start * (1 - start.log() / 2), rtol=1e-14, atol=0)
+    torch.testing.assert_close(
+        trial.residual_norm, trial.solution.log().abs().max(), rtol=0, atol=0
+    )
+
     final_iteration = damped_newton(
         lambda value: value - 2.0,
         torch.tensor([0.0], dtype=torch.float64),

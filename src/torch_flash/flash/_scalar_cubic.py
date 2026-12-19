@@ -13,7 +13,7 @@ Michelsen (1982), Part II, doi:10.1016/0378-3812(82)85002-4, Eq. (5).
 from __future__ import annotations
 
 from math import exp, log, log1p
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 import numpy as np
 import torch
@@ -21,12 +21,14 @@ from torch import Tensor
 
 from torch_flash.constants import STANDARD_PRESSURE, R
 from torch_flash.eos.cubic import CubicEOS
+from torch_flash.material_balance.rachford_rice import _native
 from torch_flash.mixing import PPR78Mixing, QuadraticMixing, TemperatureDependentQuadraticMixing
 from torch_flash.properties.phase_identification import (
     DEFAULT_AMBIGUITY_RELATIVE_TOLERANCE,
     DEFAULT_VOLUME_TO_COVOLUME_THRESHOLD,
 )
 from torch_flash.properties.state import phase_properties
+from torch_flash.solvers import NewtonResult
 from torch_flash.types import (
     ChemicalState,
     FlashResult,
@@ -53,6 +55,7 @@ _CUSTOM_METHODS = frozenset(
         "component_volume_translation",
     }
 )
+SHORT_TIE_LINE = 1.0e-3
 _LINEAR = torch.empty((0, 0), dtype=torch.float64, device="cpu")
 
 
@@ -279,6 +282,156 @@ def _phases(
     return tuple(phases)
 
 
+def _interaction_matrices(model: CubicEOS, temperature: Tensor) -> tuple[Tensor, Tensor] | None:
+    # At fixed T, group contributions and A+B/T are ordinary pair energies.
+    # Keep this evaluation in PyTorch so AD includes their temperature dependence.
+    mixing = model.mixing
+    kij: Tensor
+    if type(mixing) is QuadraticMixing:
+        kij = mixing.raw_kij
+        lij = _LINEAR if mixing._linear_covolume else mixing.raw_lij
+    elif type(mixing) is TemperatureDependentQuadraticMixing:
+        kij = mixing.kij(temperature)
+        lij = _LINEAR if mixing._linear_covolume else mixing.raw_lij
+    elif type(mixing) is PPR78Mixing:
+        kij = mixing.kij(temperature, *model.pure_parameters(temperature))
+        lij = _LINEAR
+    else:
+        return None
+    return kij, lij
+
+
+def _can_use_native_cubic(model: object, *inputs: Tensor) -> TypeGuard[CubicEOS]:
+    """Exclude customized models, transformed views and differentiable inputs."""
+    if (
+        type(model) is not CubicEOS
+        or torch.compiler.is_compiling()
+        or _transforms_active()
+        or _CUSTOM_METHODS.intersection(vars(model))
+        or {
+            "_kappa",
+            "_root_and_log_phi",
+            "_isothermal_log_phi",
+            "_fixed_tp_log_phi",
+            "_z_factors_from_dimensionless",
+            "_select_z_from_dimensionless",
+            "_select_admissible_root",
+            "_dimensionless_from_mixture",
+            "_phase_values",
+        }.intersection(vars(model))
+        or {"cross_a", "cross_b", "_attraction_rows", "_covolume_terms", "kij"}.intersection(
+            vars(model.mixing)
+        )
+    ):
+        return False
+    # Integer group-pair indices stay inside PPR78's PyTorch calculation
+    # of kij(T). Only floating-point tables enter the native solve.
+    indices = getattr(model.mixing, "pair_indices", None)
+    tables = (t for t in model.buffers() if t is not indices)
+    return all(
+        t.device.type == "cpu"
+        and t.dtype == torch.float64
+        and not t.requires_grad
+        and torch.autograd.forward_ad.unpack_dual(t).tangent is None
+        for t in (*inputs, *tables, *model.parameters())
+    )
+
+
+def cubic_saturation_rows(
+    model: object,
+    parent: Tensor,
+    specification: Tensor,
+    initial: Tensor,
+    lower: Tensor,
+    upper: Tensor,
+    phase_kinds: tuple[str, str],
+    tolerance: float,
+    limit: int,
+    *,
+    controlled: int = -1,
+    substitutions: int = 0,
+) -> Tensor | None:
+    """Correct a single CPU float64 point or continue a branch from its seed.
+
+    The specification is T in kelvin, or ln(K[controlled]) when T is
+    unknown. A vector includes the seed coordinate, then one specification
+    per output row. Each row stores the solution, residual and iteration count.
+    Volume translations cancel between phases. A transformed
+    input, fitted table or override must keep the full PyTorch equations.
+    """
+    if (
+        not hasattr(_native, "saturation")
+        or not _can_use_native_cubic(model, parent, specification, initial, lower, upper)
+        or parent.shape != (model.ncomponents,)
+        or ((controlled >= 0 or specification.ndim) and type(model.mixing) is not QuadraticMixing)
+    ):
+        return None
+    interactions = _interaction_matrices(model, specification)
+    if interactions is None:
+        return None
+    tables = (
+        parent,
+        model.critical_temperature,
+        model.critical_pressure,
+        model.acentric_factor,
+        *interactions,
+    )
+    try:
+        output = _native.saturation(
+            *(t.numpy() for t in tables),
+            coefficients(model.constants),
+            initial.numpy(),
+            lower.numpy(),
+            upper.numpy(),
+            specification.numpy(),
+            controlled,
+            phase_kinds[0] == "liquid",
+            substitutions,
+            tolerance,
+            limit,
+            *phase_kinds,
+            SHORT_TIE_LINE,
+        )
+    except ValueError:
+        # Coalescing cubic roots or an unsuccessful corrector.
+        return None
+    return torch.from_numpy(output)
+
+
+def cubic_saturation_newton(
+    model: object,
+    parent: Tensor,
+    specification: Tensor,
+    initial: Tensor,
+    lower: Tensor,
+    upper: Tensor,
+    phase_kinds: tuple[str, str],
+    tolerance: float,
+    limit: int,
+    *,
+    controlled: int = -1,
+    substitutions: int = 0,
+) -> NewtonResult | None:
+    """Adapt one native correction to the same result as damped_newton."""
+    rows = cubic_saturation_rows(
+        model,
+        parent,
+        specification,
+        initial,
+        lower,
+        upper,
+        phase_kinds,
+        tolerance,
+        limit,
+        controlled=controlled,
+        substitutions=substitutions,
+    )
+    if rows is None:
+        return None
+    solution, residual = rows[0, :-1].chunk(2)
+    return NewtonResult(solution, residual, residual.abs().max(), int(rows[0, -1]), True)
+
+
 def scalar_equilibrium(
     model: object, state: ChemicalState, mode: str, tolerance: float, limit: int
 ) -> FlashResult | StabilityResult | bool | None:
@@ -303,21 +456,10 @@ def scalar_equilibrium(
     )
     if any(t.dtype != torch.float64 or t.device.type != "cpu" for t in inputs):
         return None
-    # At fixed T, group contributions and A+B/T are ordinary pair energies.
-    # Keep this evaluation in PyTorch so AD includes their temperature dependence.
-    mixing = model.mixing
-    kij: Tensor
-    if type(mixing) is QuadraticMixing:
-        kij = mixing.raw_kij
-        lij = _LINEAR if mixing._linear_covolume else mixing.raw_lij
-    elif type(mixing) is TemperatureDependentQuadraticMixing:
-        kij = mixing.kij(state.temperature)
-        lij = _LINEAR if mixing._linear_covolume else mixing.raw_lij
-    elif type(mixing) is PPR78Mixing:
-        kij = mixing.kij(state.temperature, *model.pure_parameters(state.temperature))
-        lij = _LINEAR
-    else:
+    interactions = _interaction_matrices(model, state.temperature)
+    if interactions is None:
         return None
+    kij, lij = interactions
     if any(t.dtype != torch.float64 or t.device.type != "cpu" for t in (kij, lij)):
         return None
     # A shift cancels from the equilibrium conditions, but a transformed
@@ -375,7 +517,7 @@ def scalar_equilibrium(
         # The caloric departure must include dkij/dT for varying interactions.
         phases = (
             (phase_properties(model, state),)
-            if translated or type(mixing) is not QuadraticMixing
+            if translated or type(model.mixing) is not QuadraticMixing
             else _phases(state, rows, False, track)
         )
         return FlashResult(
