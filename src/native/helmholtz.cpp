@@ -14,6 +14,10 @@
 namespace py = pybind11;
 namespace helmholtz {
 
+// Keep Eigen and the large LibTorch headers in separate translation units.
+py::tuple equilibrium_search(const HelmholtzTables&, const Ideal&, double, double, const Vector&,
+                             Vector, const std::string&, double, int);
+
 // Keep both extension ABIs on the same numerical code. The portable
 // module returns numbers. LibTorch writes tensors with one shared node
 // for every requested field, in the same order as the public tuple.
@@ -665,6 +669,13 @@ PYBIND11_MODULE(_torch_flash_helmholtz_v1, module) {
     cls.def(py::init<const py::dict&, size_t, bool, bool>())
         .def("current", &Kernel::current)
         .def("isotherm", &Kernel::isotherm)
+        .def("equilibrium", [](const Kernel& kernel, double t, double p, const Vector& feed,
+                               Vector wilson, const std::string& mode, double tol, int limit) {
+            if (feed.size() != kernel.count || wilson.size() != kernel.count)
+                throw py::value_error("Inconsistent component count");
+            return helmholtz::equilibrium_search(kernel, kernel.ideal, t, p, feed,
+                                                  std::move(wilson), mode, tol, limit);
+        })
         .def("curvature_action", &Kernel::curvature_action, py::arg("task"), py::arg("temperature"),
              py::arg("coordinate"), py::arg("amounts"), py::arg("direction"),
              py::arg("amounts_only") = false)

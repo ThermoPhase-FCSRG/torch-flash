@@ -18,7 +18,7 @@ def _helmholtz_options():
     # The portable build stays independent of PyTorch. The linked build
     # uses the installed headers and autograd ABI.
     if "--with-torch" not in sys.argv:
-        return {}
+        return {"include_dirs": [str(eigen)]}
     sys.argv.remove("--with-torch")
     import torch
     from torch.utils.cpp_extension import include_paths, library_paths
@@ -30,7 +30,7 @@ def _helmholtz_options():
     if sys.platform == "win32":
         prefix /= "Library"
     return dict(
-        include_dirs=include_paths(),
+        include_dirs=[str(eigen), *include_paths()],
         library_dirs=[*library_paths(), str(prefix / "lib")],
         libraries=["torch_python", "torch_cpu", "c10"],
         define_macros=[
@@ -52,11 +52,11 @@ def main() -> None:
     extensions = [
         Pybind11Extension(
             f"_torch_flash_{kernel}_v1",
-            [f"{kernel}.cpp"],
+            ["cubic.cpp"] if kernel == "cubic" else ["helmholtz.cpp", "helmholtz_equilibrium.cpp"],
             cxx_std=17,
             depends=sorted(p.name for p in Path(".").glob("*.hpp"))
             if kernel == "helmholtz"
-            else ["rachford_rice.hpp"],
+            else ["equilibrium.hpp", "rachford_rice.hpp"],
             **(dict(include_dirs=[str(eigen)]) if kernel == "cubic" else _helmholtz_options()),
             extra_compile_args=flags.copy(),
         )
