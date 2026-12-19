@@ -15,7 +15,7 @@ using Array = py::array_t<double, py::array::c_style | py::array::forcecast>;
 
 struct Root {
     double vapor;
-    int evaluations; // Zero means the bracket or convergence check failed.
+    int evaluations; // Zero tells the caller to use the tensor or extended solver.
 };
 
 // Rachford & Rice (1952), Eq. (6), doi:10.2118/952327-G.
@@ -27,8 +27,18 @@ inline Root solve(const double* feed, const double* k, py::ssize_t size, double 
     if (!(*smallest < 1. && *largest > 1.)) {
         return {};
     }
-    double lower = 1. / (1. - *largest), upper = 1. / (1. - *smallest);
+    const double left_pole = 1. / (1. - *largest), right_pole = 1. / (1. - *smallest);
+    double lower = left_pole, upper = right_pole;
     double vapor = initial ? std::clamp(*initial, 0., 1.) : (lower + upper) / 2.;
+    // Clearing the two denominators of Eq. (6) gives the binary root.
+    // At a rounded pole keep the midpoint, as in the tensor iteration.
+    const bool binary = !initial && size == 2 && !polish;
+    if (binary) {
+        const double estimate = -(feed[1] / (k[0] - 1.) + feed[0] / (k[1] - 1.));
+        if (lower < estimate && estimate < upper) {
+            vapor = estimate;
+        }
+    }
     for (int count = 0; count < limit; ++count) {
         double residual = 0., magnitude = 0.;
         for (py::ssize_t i = 0; i < size; ++i) {
@@ -43,7 +53,7 @@ inline Root solve(const double* feed, const double* k, py::ssize_t size, double 
         }
         if (residual > 0.) {
             lower = vapor;
-        } else {
+        } else if (residual < 0.) {
             upper = vapor;
         }
         const double proposal = vapor + residual / magnitude;
@@ -53,16 +63,70 @@ inline Root solve(const double* feed, const double* k, py::ssize_t size, double 
         if (polish && (vapor == proposal || vapor == next)) {
             return {vapor, count + 1};
         }
-        vapor = next;
+        // A final bisection can round onto a pole for a trace species.
+        // Preserve the last interior iterate and report its actual residual.
+        if (!binary || (left_pole < next && next < right_pole)) {
+            vapor = next;
+        }
     }
-    return {};
+    // The binary caller checks the residual once more after the final update.
+    return binary ? Root{vapor, limit} : Root{};
 }
 
-// The tensor API validates the inputs and rechecks the residual in PyTorch.
-// Defer the entire batch if any row needs the last update or an AD replay.
+inline bool matching_shapes(const Array& feed, const Array& k) {
+    return feed.ndim() > 0 && feed.ndim() == k.ndim() &&
+           std::equal(feed.shape(), feed.shape() + feed.ndim(), k.shape());
+}
+
+// Fuse normalization, search and both phase compositions for binary CPU
+// tensors without gradients. Defer invalid inputs to the public validator,
+// including small negative amounts that require its roundoff clipping rule.
+inline py::object binary_split(const Array& feed, const Array& k, double tolerance, int limit) {
+    if (!matching_shapes(feed, k) || feed.shape(feed.ndim() - 1) != 2 || limit < 1) {
+        return py::none();
+    }
+    std::vector<py::ssize_t> shape(feed.shape(), feed.shape() + feed.ndim());
+    Array x(shape), y(shape);
+    shape.pop_back();
+    Array vapor(shape), liquid(shape), residual(shape);
+    py::array_t<bool> converged(shape);
+    int iterations = 1;
+    for (py::ssize_t row = 0; row < vapor.size(); ++row) {
+        const auto* amounts = feed.data() + 2 * row;
+        const auto* ratios = k.data() + 2 * row;
+        const double total = amounts[0] + amounts[1];
+        if (!(amounts[0] >= 0. && amounts[1] >= 0. && total > 0. && std::isfinite(total)) ||
+            !(ratios[0] > 0. && ratios[1] > 0. && std::isfinite(ratios[0]) &&
+              std::isfinite(ratios[1]))) {
+            return py::none();
+        }
+        const double z[] = {amounts[0] / total, amounts[1] / total};
+        const auto root = solve(z, ratios, 2, tolerance, limit);
+        if (!root.evaluations) {
+            return py::none();
+        }
+        iterations = std::max(iterations, root.evaluations);
+        vapor.mutable_data()[row] = root.vapor;
+        liquid.mutable_data()[row] = 1. - root.vapor;
+        double balance = 0.;
+        for (int i = 0; i < 2; ++i) {
+            const double delta = ratios[i] - 1.;
+            const double d = 1. + root.vapor * delta;
+            const double xi = z[i] / d;
+            x.mutable_data()[2 * row + i] = xi;
+            y.mutable_data()[2 * row + i] = ratios[i] * xi;
+            balance += z[i] * (delta / d);
+        }
+        residual.mutable_data()[row] = balance;
+        converged.mutable_data()[row] = std::abs(balance) <= tolerance;
+    }
+    return py::make_tuple(vapor, liquid, x, y, converged, residual, iterations);
+}
+
+// PyTorch checks the residual in its own reduction order. A missing root
+// fails that check, so only the corresponding row needs another search.
 inline py::object fractions(const Array& feed, const Array& k, double tolerance, int limit) {
-    if (feed.ndim() == 0 || feed.ndim() != k.ndim() ||
-        !std::equal(feed.shape(), feed.shape() + feed.ndim(), k.shape())) {
+    if (!matching_shapes(feed, k)) {
         return py::none();
     }
     const auto n = feed.shape(feed.ndim() - 1);
@@ -74,10 +138,8 @@ inline py::object fractions(const Array& feed, const Array& k, double tolerance,
     int iterations = 1;
     for (py::ssize_t row = 0; row < vapor.size(); ++row) {
         const auto root = solve(feed.data() + row * n, k.data() + row * n, n, tolerance, limit);
-        if (!root.evaluations) {
-            return py::none();
-        }
-        vapor.mutable_data()[row] = root.vapor;
+        vapor.mutable_data()[row] = root.evaluations ? root.vapor
+                                                     : std::numeric_limits<double>::quiet_NaN();
         iterations = std::max(iterations, root.evaluations);
     }
     return py::make_tuple(vapor, iterations);

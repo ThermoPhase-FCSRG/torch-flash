@@ -143,7 +143,28 @@ def test_native_balance_rejects_incompatible_buffers_and_unsafe_roots():
     for feed, ratios in ((z[0], k), (z, k[None]), (z[:1], k[:1]), (z, k[:2])):
         assert native.rachford_rice_numpy(feed, ratios) is None
         assert native.rachford_rice(feed, ratios, 1e-13, 100) is None
+        assert native.rachford_rice_binary(feed, ratios, 1e-13, 100) is None
     assert native.rachford_rice(z, k, 1e-13, 0) is None
+    # With no volatile component, bisection approaches a singular 0/0 term.
+    # Keep the regular row and mark only the missing root for a tensor retry.
+    values, _ = native.rachford_rice([z, [0, 0.5, 0.5]], [k, k], 1e-13, 100)
+    assert np.isfinite(values[0]) and np.isnan(values[1])
+    assert native.rachford_rice_binary(z, k, 1e-13, 100) is None
+    assert native.rachford_rice_binary(z[:2], k[::2], 1e-13, 0) is None
+
+    # Binary inputs reach the fused kernel before public validation. A bad
+    # row after a valid one must decline the entire buffer for a tensor check.
+    for invalid in (
+        [-1.0, 2.0],
+        [2.0, -1.0],
+        [0.0, 0.0],
+        [np.nan, 1.0],
+        [1.0, np.inf],
+        [1e308, 1e308],
+    ):
+        assert native.rachford_rice_binary([[1, 1], invalid], [[2, 0.5]] * 2, 1e-13, 3) is None
+    for invalid in ([0, 2], [2, 0], [np.inf, 0.5], [0.5, np.inf], [0.5, np.nan], [1, 2], [0.5, 1]):
+        assert native.rachford_rice_binary([[1, 1]] * 2, [[2, 0.5], invalid], 1e-13, 3) is None
 
     # Unbracketed splits, missing components, a root indistinguishable from
     # either pole, an overflowing slope, and subnormal phase compositions.
@@ -271,6 +292,10 @@ def test_native_search_preserves_implicit_derivatives_and_rechecks_residuals(
     # A stale binary, an unresolved search, or a different summation order
     # cannot prevent an independent PyTorch solve on the original data.
     kernel.rachford_rice = lambda *_: None
+    torch.testing.assert_close(evaluated(), expected, rtol=0, atol=0)
+    # Every native row can exhaust its budget. Restart the whole tensor
+    # search when there are no accepted proposals to retain.
+    kernel.rachford_rice = lambda *_: (np.full_like(fractions, np.nan), 1)
     torch.testing.assert_close(evaluated(), expected, rtol=0, atol=0)
     kernel.rachford_rice = lambda *_: (np.full_like(fractions, 0.5), iterations)
     torch.testing.assert_close(evaluated(), expected, rtol=0, atol=0)
@@ -426,6 +451,66 @@ def test_binary_rachford_rice_fractions_and_permutation():
         torch.testing.assert_close(balance, feed, atol=3e-16, rtol=0.0)
 
 
+def test_binary_native_dispatch_preserves_every_reported_value(monkeypatch):
+    solver = import_module("torch_flash.material_balance.rachford_rice")
+    native = solver._native
+    # Negative flashes on either side, one Newton correction after the
+    # explicit estimate, and trace feeds at both ends of the bracket.
+    feed = torch.tensor(
+        [[[1, 4], [4, 1]], [[987, 13], [2, 3]], [[1e-25, 1], [1, 1e-25]]], dtype=DTYPE
+    )
+    ratios = feed.new_tensor([2.0, 0.5]).expand_as(feed).contiguous()
+    ratios[1, 0, 1] = 0.25
+    monkeypatch.setattr(solver, "_native", None)
+    expected = rachford_rice(feed, ratios, max_iterations=3)
+    assert expected.converged.tolist() == [[True, True], [True, True], [False, False]]
+    assert expected.vapor_fraction[0, 0] < 0 and expected.vapor_fraction[0, 1] > 1
+    assert expected.vapor_fraction[2].tolist() == [-0.8125, 1.8125]
+    calls = []
+
+    def binary(z, k, tolerance, limit):
+        calls.append(limit)
+        np.testing.assert_array_equal(z, feed.numpy())
+        np.testing.assert_array_equal(k, ratios.numpy())
+        if native is not None:
+            result = native.rachford_rice_binary(z, k, tolerance, limit)
+            assert result is not None
+            return result
+        return (
+            expected.vapor_fraction.numpy(),
+            expected.liquid_fraction.numpy(),
+            expected.liquid_composition.numpy(),
+            expected.vapor_composition.numpy(),
+            expected.converged.numpy(),
+            expected.residual.numpy(),
+            expected.iterations,
+        )
+
+    kernel = SimpleNamespace(rachford_rice_binary=binary)
+    monkeypatch.setattr(solver, "_native", kernel)
+    actual = rachford_rice(feed, ratios, max_iterations=3)
+    torch.testing.assert_close(vars(actual), vars(expected), rtol=0, atol=0)
+    # A dual tensor need not require gradients or run under a torch.func transform.
+    # At fixed total moles, this transfer has dV = 3 / (1 + 4).
+    direction = feed.new_tensor([1.0, -1.0])
+    with torch.no_grad(), torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(feed[0, 0], direction)
+        split = rachford_rice(dual, ratios[0, 0])
+        tangent = torch.autograd.forward_ad.unpack_dual(split.vapor_fraction).tangent
+        torch.testing.assert_close(tangent, feed.new_tensor(3.0 / 5.0), atol=1e-15, rtol=0)
+    assert calls == [3]
+
+    kernel.rachford_rice_binary = lambda *_: None
+    clipped = rachford_rice(feed.new_tensor([-1e-15, 1]), ratios[0, 0], max_iterations=1)
+    assert clipped.liquid_composition[0] == 0 and not clipped.converged
+    with pytest.raises(ValueError, match="negative mole fractions"):
+        rachford_rice(feed.new_tensor([-1e-12, 1]), ratios[0, 0])
+    # Older cubic extensions still need the same public validation.
+    del kernel.rachford_rice_binary
+    with pytest.raises(ValueError, match="finite"):
+        rachford_rice(feed[0, 0], ratios.new_tensor([np.inf, 0.5]))
+
+
 def test_binary_rachford_rice_midpoint_preserves_feed_sensitivity():
     # The midpoint is the exact root at an equimolar feed. Its composition
     # derivative still follows the lever rule, dV/dz1 = 1 / (y1 - x1).
@@ -441,7 +526,7 @@ def test_binary_rachford_rice_midpoint_preserves_feed_sensitivity():
     assert torch.autograd.gradgradcheck(vapor_fraction, (composition, ratios))
 
 
-def test_binary_rachford_rice_trace_feed_starts_away_from_pole():
+def test_binary_rachford_rice_trace_feed_starts_away_from_pole(monkeypatch):
     # The closed-form estimate rounds to the lower denominator pole.
     composition = torch.tensor([1e-25, 1.0], dtype=torch.float64)
     ratios = composition.new_tensor([2.0, 0.5])
@@ -449,6 +534,22 @@ def test_binary_rachford_rice_trace_feed_starts_away_from_pole():
     assert not bool(result.converged)
     assert -1.0 < result.vapor_fraction < 2.0
     assert torch.isfinite(result.residual)
+
+    # Even the last representable interior point misses the residual tolerance.
+    # Rounding a bisection onto either pole would divide by zero for a trace
+    # component and produce 0/0 if that component is entirely absent.
+    feed = composition.new_tensor([[1e-25, 1], [1, 1e-25], [0, 1], [1, 0]])
+    k = ratios.expand_as(feed).contiguous()
+    actual = rachford_rice(feed, k, max_iterations=100)
+    solver = import_module("torch_flash.material_balance.rachford_rice")
+    monkeypatch.setattr(solver, "_native", None)
+    expected = rachford_rice(feed, k, max_iterations=100)
+    assert not expected.converged.any()
+    assert ((-1.0 < expected.vapor_fraction) & (expected.vapor_fraction < 2.0)).all()
+    assert torch.isfinite(expected.residual).all()
+    assert torch.isfinite(expected.liquid_composition).all()
+    assert torch.isfinite(expected.vapor_composition).all()
+    torch.testing.assert_close(vars(actual), vars(expected), rtol=0, atol=0)
 
 
 def test_whitson_appendix_b_problem_15_rachford_rice():
@@ -472,3 +573,48 @@ def test_whitson_appendix_b_problem_15_rachford_rice():
         atol=4.5e-4,
         rtol=0.0,
     )
+
+
+def test_mixed_batch_retries_only_rejected_rows_and_preserves_derivatives(monkeypatch):
+    solver = import_module("torch_flash.material_balance.rachford_rice")
+    native = solver._native
+    # Exact initial root, regular root, singular root and a trace at the pole.
+    feed = torch.tensor(
+        [[2, 2, 1], [0.3, 0.5, 0.2], [0, 0, 1], [1e-25, 1, 0]],
+        dtype=DTYPE,
+        requires_grad=True,
+    )
+    k = feed.new_tensor([[2, 0.5, 1], [3, 0.1, 0.8], [2, 0.5, 1], [2, 0.5, 1]], requires_grad=True)
+
+    def evaluate():
+        split = rachford_rice(feed, k, max_iterations=8)
+        assert split.iterations == 8 and split.converged.tolist() == [True, True, True, False]
+        value = split.vapor_fraction.sum()
+        derivatives = []
+        for _ in range(3):
+            dz, dk = torch.autograd.grad(value, (feed, k), create_graph=True)
+            derivatives.extend((dz, dk))
+            value = dz.sum() + dk.sum()
+        return vars(split), derivatives
+
+    monkeypatch.setattr(solver, "_native", None)
+    expected = evaluate()
+
+    # The fourth row cannot be resolved in the native iteration budget.
+    def search(z, ratios, tol, limit):
+        if native is not None:
+            result = native.rachford_rice(z, ratios, tol, limit)
+            assert result is not None and np.isnan(result[0][-1])
+            return result
+        proposal = expected[0]["vapor_fraction"].detach().numpy().copy()
+        proposal[-1] = np.nan
+        return proposal, 8
+
+    kernel = SimpleNamespace(rachford_rice=search)
+    monkeypatch.setattr(solver, "_native", kernel)
+    torch.testing.assert_close(evaluate(), expected, atol=2e-14, rtol=2e-13)
+    # A zero residual tolerance and a collapsed bracket still require an
+    # explicit failure. No AD graph is requested for this search.
+    result = rachford_rice(feed.detach(), k.detach(), tolerance=0, max_iterations=100)
+    assert result.iterations == 100 and not result.converged[-1]
+    assert torch.isfinite(result.residual).all()

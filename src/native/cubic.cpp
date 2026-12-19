@@ -443,6 +443,7 @@ py::tuple solve(double t, double p, const Array& composition, const Array& tc, c
 } // namespace
 
 PYBIND11_MODULE(_torch_flash_cubic_v1, module) {
+    module.def("rachford_rice_binary", &material_balance::binary_split);
     module.def("rachford_rice_numpy", &material_balance::precise_split);
     module.def("rachford_rice", &material_balance::fractions);
     module.def("solve", &solve, "Solve a regular multicomponent scalar equilibrium in float64.");

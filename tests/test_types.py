@@ -34,6 +34,8 @@ def test_normalize_composition(value, expected):
         (torch.tensor([float("nan"), 1.0]), "finite"),
         (torch.tensor([-0.1, 1.1]), "negative"),
         (torch.tensor([0.0, 0.0]), "positive sum"),
+        # Each amount is finite, but the second row overflows on summation.
+        (torch.tensor([[1.0, 2.0], [1e308, 1e308]], dtype=torch.float64), "positive sum"),
     ],
 )
 def test_normalize_composition_errors(value, message):
