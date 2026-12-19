@@ -30,6 +30,36 @@ def test_damped_newton_solution_bounds_and_failure_paths(monkeypatch):
         torch.tensor([2.0], dtype=torch.float64),
     )
 
+    # Supplying the exact derivative keeps Broyden's refresh schedule and
+    # differentiability through the accepted iterates.
+    target = torch.tensor([4.0], dtype=torch.float64, requires_grad=True)
+    evaluations = []
+
+    def derivative(value):
+        evaluations.append(value)
+        return torch.diag(2.0 * value)
+
+    explicit = damped_newton(
+        lambda value: value.square() - target,
+        target.new_tensor([3.0]),
+        tolerance=1e-14,
+        jacobian_refresh_interval=4,
+        jacobian_function=derivative,
+    )
+    reference = damped_newton(
+        lambda value: value.square() - target,
+        target.new_tensor([3.0]),
+        tolerance=1e-14,
+        jacobian_refresh_interval=4,
+    )
+    assert explicit.converged and explicit.iterations == reference.iterations
+    assert len(evaluations) == (explicit.iterations - 1 + 3) // 4
+    torch.testing.assert_close(explicit.solution, reference.solution, atol=0.0, rtol=0.0)
+    slope = torch.autograd.grad(explicit.solution, target, create_graph=True)[0]
+    curvature = torch.autograd.grad(slope, target)[0]
+    torch.testing.assert_close(slope, target.new_tensor([0.25]), rtol=1e-10, atol=0)
+    torch.testing.assert_close(curvature, target.new_tensor([-1.0 / 32.0]), rtol=1e-9, atol=0)
+
     original_dot = torch.dot
     monkeypatch.setattr(
         torch,
@@ -142,3 +172,47 @@ def test_batched_damped_newton_preserves_solution_gradients_and_diagnostics():
             lambda values: values[:, 0],
             torch.ones((2, 1)),
         )
+
+    # A residual that drops an equation after initialization has an invalid
+    # Jacobian even if the initial residual passed the shape check.
+    calls = 0
+
+    def changing_shape(values):
+        nonlocal calls
+        calls += 1
+        return values if calls == 1 else values[:, :1]
+
+    with pytest.raises(ValueError, match="Jacobian shape"):
+        batched_damped_newton(changing_shape, torch.ones(3, 2))
+
+
+def test_batched_newton_linearizes_all_equations_together():
+    """Distinct nonsymmetric blocks expose both axis swaps and cross-row coupling."""
+    parameter = torch.tensor([1.0, 2.0, 4.0], dtype=torch.float64, requires_grad=True)
+    calls = 0
+
+    def equations(values, p):
+        nonlocal calls
+        calls += 1
+        x, y = values.unbind(-1)
+        return torch.stack((p * x + y - 1, y - p.square()), dim=-1)
+
+    result = batched_damped_newton(
+        equations, parameter.new_zeros((3, 2)), parameter, max_iterations=1, tolerance=1e-13
+    )
+    assert result.converged.all()
+    # Initial residual, one Jacobian and one accepted trial for every equation.
+    assert calls == 3
+    expected = torch.stack((parameter.reciprocal() - parameter, parameter.square()), dim=-1)
+    torch.testing.assert_close(result.solution, expected, atol=1e-14, rtol=0)
+    slope = torch.autograd.grad(result.solution[:, 0].sum(), parameter, create_graph=True)[0]
+    curvature = torch.autograd.grad(slope.sum(), parameter)[0]
+    torch.testing.assert_close(slope, -parameter.pow(-2) - 1, atol=1e-14, rtol=0)
+    torch.testing.assert_close(curvature, 2 * parameter.pow(-3), atol=1e-14, rtol=0)
+
+    # The second row needs a shorter first step. A residual from a single
+    # common damping factor would misreport at least one accepted solution.
+    initial = parameter.new_tensor([[2.0], [0.25]])
+    mixed = batched_damped_newton(lambda x: x.square() - 1, initial, max_iterations=1)
+    torch.testing.assert_close(mixed.solution, initial.new_tensor([[1.25], [1.1875]]))
+    torch.testing.assert_close(mixed.residual, mixed.solution.square() - 1, rtol=0, atol=0)

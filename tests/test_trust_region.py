@@ -166,6 +166,48 @@ def test_batched_dense_trust_region_vectorizes_independent_objectives():
     )
 
 
+def test_trust_region_quadratic_model_reuse_and_derivatives(subtests):
+    calls = 0
+
+    def objective(x):
+        nonlocal calls
+        calls += 1
+        return (0.25 * x.pow(4) + 0.5 * x.square()).sum(dim=-1)
+
+    # The bound rejects every step. Shrinking the radius leaves the
+    # expansion point fixed, so only the value and one gradient are needed.
+    initial = torch.tensor([0.75], dtype=torch.float64)
+    rejected = minimize_dense_trust_region(
+        objective, initial, is_feasible=lambda x: bool((x >= initial).all()), max_iterations=4
+    )
+    assert rejected.rejected_steps == 4 and not rejected.converged
+    assert calls <= 2
+    torch.testing.assert_close(rejected.solution, initial, rtol=0, atol=0)
+
+    # Inside this radius the first step is exactly Newton's. Check the
+    # diagnostics at the accepted point even when the iteration budget ends.
+    for solver, data in (
+        (minimize_dense_trust_region, [0.75]),
+        (minimize_batched_dense_trust_region, [[0.75], [1.25]]),
+    ):
+        with subtests.test(solver=solver.__name__):
+            x = torch.tensor(data, dtype=torch.float64, requires_grad=True)
+            result = solver(objective, x, initial_radius=2.0, max_iterations=1)
+            expected = 2 * x.pow(3) / (3 * x.square() + 1)
+            y = expected.squeeze(-1)
+            torch.testing.assert_close(result.objective, objective(expected), rtol=1e-13, atol=0)
+            torch.testing.assert_close(result.gradient_norm, y.pow(3) + y, rtol=1e-13, atol=0)
+            torch.testing.assert_close(
+                result.minimum_hessian_eigenvalue, 3 * y.square() + 1, rtol=1e-13, atol=0
+            )
+            actual = result.solution
+            torch.testing.assert_close(actual, expected, rtol=1e-13, atol=0)
+            for _ in range(3):
+                actual = torch.autograd.grad(actual.sum(), x, create_graph=True)[0]
+                expected = torch.autograd.grad(expected.sum(), x, create_graph=True)[0]
+                torch.testing.assert_close(actual, expected, rtol=1e-13, atol=2e-14)
+
+
 def test_dense_trust_region_subproblem_covers_hard_and_shifted_cases():
     radius = torch.tensor(1.0, dtype=torch.float64)
     zero_gradient = torch.zeros(2, dtype=torch.float64)
@@ -187,6 +229,19 @@ def test_dense_trust_region_subproblem_covers_hard_and_shifted_cases():
         max_subproblem_iterations=80,
     )
     assert torch.linalg.vector_norm(shifted_step) <= 0.25000001
+
+    # A single expansion doubles the upper shift from 1 to 2. One
+    # bisection then gives 1.5, hence a feasible step of -2.25 / 2.5.
+    gradient = radius.new_tensor([2.25, 0.0])
+    capped = trust_region_module._dense_trust_region_step(
+        gradient,
+        torch.eye(2, dtype=radius.dtype),
+        radius,
+        subproblem_tolerance=1.0e-12,
+        max_subproblem_iterations=1,
+    )
+    torch.testing.assert_close(capped, radius.new_tensor([-0.9, 0.0]), rtol=0, atol=1e-14)
+    assert torch.linalg.vector_norm(capped) < radius and gradient @ capped < 0
 
 
 def test_trust_region_retains_minimum_norm_solution_along_a_flat_direction():
