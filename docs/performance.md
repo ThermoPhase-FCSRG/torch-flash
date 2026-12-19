@@ -863,13 +863,6 @@ This can occur in cold, carbon-dioxide-rich mixtures with several density
 roots. Inspect the phase volumes and stability diagnostics before using
 such a split.
 
-On a smooth branch, PyTorch differentiates the pressure equations together
-with either the stationary tangent-plane conditions or the two-phase
-balances and fugacity equalities. Higher derivatives include the motion
-of both density roots. A change of phase count, root or local minimum can
-make these derivatives discontinuous. Trainable coefficients, custom
-initial estimates and unsupported states retain the tensor solver.
-
 For a reproducible two-phase check, use carbon dioxide, nitrogen and
 methane in that order, with mole fractions (0.95, 0.01, 0.04) at 295 K
 and 7 MPa. With the packaged parameters, the vapor mole fraction is
@@ -880,6 +873,112 @@ checks pressure, fugacity equality and component balances. These are
 numerical verification cases. When timing them, measure the full TPD
 minimum separately from the flash. A flash can start the phase split
 as soon as a negative trial establishes instability.
+
+#### Differentiating the selected roots
+
+On a smooth branch, the C++ kernel evaluates the gradient and Hessian of
+the extensive residual Helmholtz energy divided by \(RT\) at each saved root.
+It uses those derivatives to assemble the Jacobian of pressure, fugacity,
+enthalpy and either phase balance or tangent-plane equations. For
+equations \(F(q,s)=0\) with solution \(q\) and inputs \(s=(T,P,z)\), the
+reverse pass solves \(F_q^T u=-\partial L/\partial q\) and returns
+\(F_s^T u\). The forward tangent uses the same matrix. Both calculations
+require a nonsingular Jacobian.
+
+When differentiating the Jacobian itself, PyTorch evaluates the smooth
+equations at the saved solution, including the motion of both roots.
+Nested forward differentiation uses centered residual corrections to
+recover mixed derivatives without changing the converged state.
+Neither derivative follows the discrete search. A change of phase count,
+root or local minimum can make these derivatives discontinuous.
+Trainable coefficients, custom initial estimates and unsupported states
+retain the tensor solver.
+
+The `adjoints` section in `scripts/benchmark_multifluid.py` measures
+gradients of the vapor fraction and minimum TPD with respect to
+temperature (K), pressure (Pa) and feed amounts before normalization.
+The three-, four- and five-component mixtures use 295 K and 7 MPa.
+A backward measurement reuses the forward graph. A combined measurement
+constructs a new state, solves the equilibrium problem and differentiates
+its output. The first call of each operation is recorded separately
+from the warmed samples. Model construction is outside both timings.
+
+```bash
+pixi run -e default python scripts/benchmark_multifluid.py \
+  --section adjoints --model GERG --repeats 15 --save-values gerg.npz
+```
+
+Use `--model EOSCG` for EOS-CG-2021. To compare builds, run the same
+script against the second build with `--check-values` and the file saved
+for that model. The comparison checks the scalar and every derivative.
+The report also records the stationarity residual for the minimum TPD
+or the material and fugacity residuals for the split.
+
+On an Intel Xeon Silver 4216 with one pinned CPU thread, Python 3.13.14,
+PyTorch 2.12.1 and float64, the median speedup over the tensor Jacobian
+in revision `061bcaa` was 46.1× for the backward pass alone and 2.31×
+including the equilibrium calculation. These are medians of 12 paired
+ratios across the two models, two operations and three mixture sizes.
+Each ratio compares medians of 15 calls after two warmups. The table
+shows the ternary results in milliseconds. The first backward call in
+each process also includes initialization and is excluded from the
+warmed medians.
+
+| Model | Output | First backward, tensor / analytic | Warm backward, tensor / analytic | Warm solve and backward, tensor / analytic |
+| --- | --- | ---: | ---: | ---: |
+| GERG-2008 | Vapor fraction | 843.89 / 1.070 | 17.32 / 0.357 | 25.09 / 5.60 |
+| GERG-2008 | Minimum TPD | 19.88 / 0.548 | 17.23 / 0.332 | 34.37 / 16.00 |
+| EOS-CG-2021 | Vapor fraction | 818.91 / 1.154 | 19.09 / 0.360 | 26.88 / 6.48 |
+| EOS-CG-2021 | Minimum TPD | 19.62 / 1.649 | 18.71 / 0.437 | 44.65 / 23.71 |
+
+The scalar outputs agreed exactly. All gradient entries agreed
+within an absolute difference of 1.17 × 10⁻¹². All splits closed
+the component balances within 1.12 × 10⁻¹⁶ and the log fugacities within
+8.84 × 10⁻¹³. The largest deviation from stationarity for the minimum
+TPD was below 8.90 × 10⁻¹⁰. Timings cover first derivatives on smooth
+branches. They do not measure Hessians or density-root conflicts.
+
+#### Competing density roots at low temperature
+
+For the multicomponent flash with positive feed fractions and ideal
+terms, the general solver compares each explicit phase root with the
+homogeneous Gibbs choice. A discrepancy sets
+`diagnostics["density_root_conflict"]`. If the comparison fails, the
+diagnostics include `density_root_check_failed`. Either condition sets
+`stable=False` while preserving the phase compositions, volumes and
+numerical convergence flag. Code that needs a stability check should
+inspect both `converged` and `stable`.
+
+For example, take carbon dioxide, hydrogen and nitrogen in mole
+fractions (0.94, 0.05, 0.01) at 260 K and 4 MPa. The following densities
+refer to the **liquid composition returned by the flash**, which differs
+from the feed. The last two columns give the lowest eigenvalue of the
+Hessian of molar Gibbs energy divided by \(RT\) at fixed temperature and
+pressure, in the simplex basis \(e_i-e_n\).
+
+| Model | Liquid (mol/m³) | Gibbs choice (mol/m³) | Liquid curvature | Gibbs choice curvature |
+| --- | ---: | ---: | ---: | ---: |
+| GERG-2008 | 22,564.88 | 10,682.33 | 46.22 | −150.15 |
+| EOS-CG-2021 | 22,734.12 | 11,084.69 | 58.45 | −162,501.38 |
+
+Both candidates have positive isothermal pressure slope and total
+isochoric heat capacity. The interior root has lower homogeneous Gibbs
+energy but negative curvature along a composition direction. The
+diagnostics report its density (`liquid_gibbs_root_density`), the liquid
+minus interior Gibbs energy divided by \(RT\) (`liquid_reduced_gibbs_gap`)
+and both curvatures (`liquid_branch_curvature`,
+`liquid_gibbs_root_curvature`). The same fields use the `vapor_` prefix
+when the vapor root differs.
+
+The regression samples 60 densities along each branch following
+[Gernert, Jäger and Span (2014), Section 5, Eqs. (51)–(52)](https://doi.org/10.1016/j.fluid.2014.05.012).
+It checks positive pressure slope and positive second density derivative
+from the liquid root to three times the reducing density. For vapor it
+checks positive slope and negative second derivative from 0.001 mol/m³
+to the vapor root. The two outer branches pass these checks. The interior
+root fails along the path toward higher density. This finite sample
+does not establish global stability or validate the model against
+experimental data.
 
 ### Scalar stability and TP flash across cubic models
 

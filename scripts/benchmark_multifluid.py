@@ -2,6 +2,8 @@
 
 Run with --save-values on the original checkout and --check-values on the
 new one, using the same device, section and model. Each run prints JSON.
+The adjoints section compares the scalar output and derivatives with respect
+to T in K, P in Pa and feed amounts before mole-fraction normalization.
 """
 
 from __future__ import annotations
@@ -47,6 +49,67 @@ def _equilibrium(cfg, factory):
                 states=1,
             )
             yield row, partial(function, model, state), model
+
+
+def _adjoint_cases(cfg, model, feed, operation):
+    """Time the same scalar derivative with and without the forward search."""
+    t, p, z = inputs = tuple(cfg.tensor(v).requires_grad_() for v in (295.0, 7e6, feed))
+    flash = operation == "vapor_fraction"
+
+    def solve():
+        state = tf.ChemicalState(t, p, z)
+        if flash:
+            result = tf.two_phase_flash(model, state)
+            return result.phase_fractions[1], result
+        result = tf.tangent_plane_stability(model, state)
+        return result.minimum_tpd, result
+
+    retained, solution = solve()
+
+    def differentiate(reuse):
+        output = retained if reuse else solve()[0]
+        return output, *torch.autograd.grad(output, inputs, retain_graph=reuse)
+
+    with torch.no_grad():
+        if not solution.converged:
+            raise ArithmeticError("Unresolved equilibrium")
+        if flash:
+            liquid, vapor = solution.phases
+            mismatch = (liquid.log_fugacities - vapor.log_fugacities).abs().max()
+            balance = solution.phase_fractions @ torch.stack(
+                (liquid.composition, vapor.composition)
+            )
+            errors = dict(log_fugacity=float(mismatch), balance=float((balance - z).abs().max()))
+            if not (0 < retained < 1 and mismatch <= 1e-12 and errors["balance"] <= 1e-13):
+                raise ArithmeticError("Invalid split")
+        else:
+
+            def potentials(x):
+                return x.log() + model.log_fugacity_coefficients(t, p, x, "stable")
+
+            delta = potentials(solution.trial_composition) - potentials(z) - retained
+            errors = dict(stationarity=float(delta.abs().max()))
+            if not (retained < 0 and errors["stationarity"] <= 1e-9):
+                raise ArithmeticError("Invalid TPD stationary point")
+    for label, reuse in (("backward", True), ("forward_backward", False)):
+        row = dict(
+            operation=f"{operation}_{label}",
+            components=model.names,
+            T_K=295.0,
+            P_Pa=7e6,
+            composition=feed,
+            states=1,
+            equilibrium_errors=errors,
+        )
+        yield row, partial(differentiate, reuse), model
+
+
+def _adjoints(cfg, factory):
+    names = ("carbon_dioxide", "nitrogen", "methane", "oxygen", "hydrogen")
+    for feed in ([0.95, 0.01, 0.04], [0.95, 0.01, 0.03, 0.01], [0.95, 0.01, 0.025, 0.01, 0.005]):
+        model = factory(names[: len(feed)])
+        for operation in ("vapor_fraction", "minimum_tpd"):
+            yield from _adjoint_cases(cfg, model, feed, operation)
 
 
 def _properties(cfg, factory):
@@ -114,6 +177,9 @@ def _properties(cfg, factory):
 def _verify(row, result, model, cfg):
     op = row["operation"]
     checks = {}
+    if op.endswith("_backward"):
+        value, dt, dp, dz = result
+        return checks, dict(value=value, dT=dt, dP=dp, dz=dz)
     if op == "construct":
         # EOS-CG lacks an acentric factor for some species. Compare every
         # serialized bit, including the NaN placeholders in this metadata.
@@ -167,13 +233,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=MODELS, required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--section", choices=("properties", "equilibrium"), default="properties")
+    sections = {"properties": _properties, "equilibrium": _equilibrium, "adjoints": _adjoints}
+    parser.add_argument("--section", choices=sections, default="properties")
     parser.add_argument("--repeats", type=int, default=7)
     files = parser.add_mutually_exclusive_group(required=True)
     files.add_argument("--save-values", type=Path)
     files.add_argument("--check-values", type=Path)
     args = parser.parse_args()
-    if args.repeats < 5 or (args.section == "equilibrium" and args.device != "cpu"):
+    if args.repeats < 5 or (args.section != "properties" and args.device != "cpu"):
         parser.error("Use at least five repeats and CPU for scalar equilibrium")
     cfg = tf.configure(
         device=args.device, dtype=torch.float64, num_threads=1, num_interop_threads=1
@@ -184,7 +251,7 @@ def main():
     if args.check_values:
         with np.load(args.check_values, allow_pickle=False) as archive:
             baseline = dict(archive)
-    cases = _equilibrium if args.section == "equilibrium" else _properties
+    cases = sections[args.section]
     for row, call, model in cases(cfg, MODELS[args.model]):
         samples = []
         for index in range(args.repeats + 2):
