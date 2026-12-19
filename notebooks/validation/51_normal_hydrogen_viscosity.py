@@ -276,38 +276,44 @@ print(f"Within reported U = {comparison.within_U.sum()}/{len(comparison)}")
 
 # %%
 components = tf.component_set(("hydrogen",))
-z = torch.ones_like(temperature)[:, None]
 vc = eos.critical_density.reciprocal().reshape(1)
-models = {"Muzny": eta}
-for name, factory in (
-    ("Friction (PR76)", tf.peng_robinson_1976),
-    ("Friction (SRK)", tf.soave_redlich_kwong),
+keys = [("owuna2024", 283), ("betken2025", 373)]
+rows = [isotherms.index.get_loc(key) for key in keys]
+at_measurements = {"Muzny": eta}
+lines = {"Muzny": curve_eta[rows]}
+# Evaluate each model at the measured states and on two plotting grids.
+for t, p, molar_volume, models in (
+    (temperature, pressure, volume, at_measurements),
+    (curve_t[rows], curve_p[rows], curve_v[rows], lines),
 ):
-    cubic = factory(components)
-    v = cubic.molar_volume(temperature, pressure, z, phase="stable")
+    z = torch.ones_like(p)[..., None]
+    for name, factory in (
+        ("Friction (PR76)", tf.peng_robinson_1976),
+        ("Friction (SRK)", tf.soave_redlich_kwong),
+    ):
+        cubic = factory(components)
+        v = cubic.molar_volume(t, p, z, phase="stable")
+        torch.testing.assert_close(cubic.pressure(t, v, z), p, rtol=1e-10, atol=0)
+        models[name] = tf.friction_theory_viscosity(
+            t, p, z, cubic, phase="stable", critical_volume=vc
+        )
+    models["LBC"] = tf.lbc_viscosity(
+        t, molar_volume.reciprocal(), z, components, critical_volume=vc
+    )
+    models["Pedersen"] = tf.corresponding_states_viscosity(
+        t, p, z, components, phase="vapor"
+    )
+    models["Lee"] = tf.lee_gas_viscosity(
+        t, eos.molar_mass / molar_volume, eos.molar_mass
+    )
     torch.testing.assert_close(
-        cubic.pressure(temperature, v, z), pressure, rtol=1e-10, atol=0
+        tf.heavy_oil_corresponding_states_viscosity(t, p, z, components, phase="vapor"),
+        models["Pedersen"],
+        atol=0,
+        rtol=0,
     )
-    models[name] = tf.friction_theory_viscosity(
-        temperature, pressure, z, cubic, phase="stable", critical_volume=vc
-    )
-models["LBC"] = tf.lbc_viscosity(
-    temperature, volume.reciprocal(), z, components, critical_volume=vc
-)
-models["Pedersen"] = tf.corresponding_states_viscosity(
-    temperature, pressure, z, components, phase="vapor"
-)
-models["Lee"] = tf.lee_gas_viscosity(temperature, rho, eos.molar_mass)
-torch.testing.assert_close(
-    tf.heavy_oil_corresponding_states_viscosity(
-        temperature, pressure, z, components, phase="vapor"
-    ),
-    models["Pedersen"],
-    atol=0,
-    rtol=0,
-)
-native = pd.DataFrame({name: mu.numpy() for name, mu in models.items()})
-assert np.isfinite(native).all().all() and (native > 0).all().all()
+    assert all(torch.isfinite(mu).all() and (mu > 0).all() for mu in models.values())
+native = pd.DataFrame({name: mu.numpy() for name, mu in at_measurements.items()})
 
 # %%
 all_mu = pd.concat([native, predictions.iloc[:, 1:]], axis=1)
@@ -326,27 +332,40 @@ by_study = deviations.abs().groupby(measurements.source).mean().reindex(labels)
 display(by_study.rename(index=labels).T.rename_axis("AARD (%)").round(4))
 
 # %% [markdown]
-# Lines connect predictions at the individual measured states along two
-# nominal isotherms. The lower panels enlarge the region around the
-# experimental values and omit the Lee curve. The tables above include
-# every isotherm.
+# The curves use the mean temperature of each isotherm. Filled symbols
+# identify the models. The triangles alternate along the two friction
+# curves so that both remain visible where they overlap. Open circles and
+# error bars show measurements and expanded uncertainties. The lower panels
+# enlarge the same isotherms with the Lee curve outside the vertical range.
 
 # %%
-fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.4), layout="constrained", dpi=140)
-styles = ["-", "-", "--", "-.", ":", "-"]
-for column, key in enumerate([("owuna2024", 283), ("betken2025", 373)]):
+fig, axes = plt.subplots(2, 2, figsize=(12, 7.6), layout="constrained", dpi=150)
+styles = {
+    "Muzny": ("D", "-", 3),
+    "Friction (PR76)": ("^", "-", 1),
+    "Friction (SRK)": ("v", "--", 7),
+    "LBC": ("s", "-.", 4),
+    "Pedersen": ("P", ":", 9),
+    "Lee": ("X", "-", 5),
+}
+for column, key in enumerate(keys):
     series = groups.get_group(key).sort_values("pressure_Pa")
     x = series.pressure_Pa / 1e6
     y = series.viscosity_Pa_s * 1e6
     u = series.expanded_uncertainty_Pa_s * 1e6
     for ax in axes[:, column]:
-        for j, name in enumerate(native.columns):
+        for j, (name, (symbol, style, offset)) in enumerate(styles.items()):
             ax.plot(
-                x,
-                1e6 * native.loc[series.index, name],
+                curve_p[rows[column]].numpy() / 1e6,
+                1e6 * lines[name][column].numpy(),
                 color=colors[j],
-                ls=styles[j],
-                lw=2,
+                ls=style,
+                lw=1.8,
+                marker=symbol,
+                ms=7.8 if symbol in "^vPX" else 6.4,
+                mec="white",
+                mew=0.75,
+                markevery=(offset, 12),
                 label=name,
             )
         ax.errorbar(
@@ -373,7 +392,15 @@ for column, key in enumerate([("owuna2024", 283), ("betken2025", 373)]):
     )
 handles, names = axes[0, 0].get_legend_handles_labels()
 fig.legend(
-    handles, names, loc="outside upper center", ncols=7, frameon=False, fontsize=9
+    handles,
+    names,
+    loc="outside upper center",
+    ncols=7,
+    frameon=False,
+    fontsize=10,
+    columnspacing=1.3,
+    handlelength=2.6,
+    handletextpad=0.55,
 )
 plt.show()
 
@@ -381,8 +408,8 @@ plt.show()
 # ## Interpretation
 #
 # Among the six torch-flash predictions, Muzny had the lowest AARD in each
-# series. Friction theory with PR76 had
-# the next lowest pooled AARD (6.4511%) and fell within $U$ for 27 of 195
+# series. Friction theory with PR76 had the next lowest pooled AARD
+# (6.4511%) and fell within $U$ for 27 of 195
 # measurements. The corresponding count for Muzny was 191. Lee predicted
 # higher viscosities than measured at every state. LBC and Pedersen predicted
 # lower values throughout. These results concern pure hydrogen only.
