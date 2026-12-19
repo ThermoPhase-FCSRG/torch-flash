@@ -26,9 +26,9 @@ def _blocks(residual: Callable[[Tensor], Tensor], points: Tensor) -> tuple[Tenso
 
 
 def _attach_roots(
-    residual: Callable[[Tensor], Tensor], points: Tensor, converged: Tensor
+    residual: Callable[[Tensor], Tensor], points: Tensor, converged: Tensor, *, order: int = 2
 ) -> Tensor:
-    """Recover first and second derivatives at simple roots, keeping all primals.
+    """Recover local derivatives at simple roots, keeping all primals.
 
     For F(q, θ) = 0, J = F_q at the solution, the map q - J⁻¹ F has
     zero q-derivative there. One application recovers dq/dθ and the
@@ -56,6 +56,7 @@ def _attach_roots(
         correction: Tensor = torch.linalg.lu_solve(factors, pivots, centered[..., None])
         return correction.squeeze(-1)
 
-    first = points - increment(value)
-    result = first - increment(residual(first))
+    result = points - increment(value)
+    for _ in range(1, order):
+        result = result - increment(residual(result))
     return result if all_regular else torch.where(regular[..., None], result, original)

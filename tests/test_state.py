@@ -10,6 +10,8 @@ import torch
 from torch_flash import (
     ChemicalState,
     component_set,
+    eoscg2021,
+    gerg2008,
     peng_robinson_1978,
     phase_properties,
     poling_ideal_gas,
@@ -203,6 +205,36 @@ def test_direct_properties_and_derivatives(binary_model, binary_vapor_state):
         rtol=2.0e-10,
         atol=1.0e-12,
     )
+
+
+@pytest.mark.parametrize("constructor", (gerg2008, eoscg2021))
+def test_multifluid_residual_enthalpy_third_derivative(constructor):
+    model = constructor(("carbon_dioxide", "hydrogen"))
+    center = torch.tensor([260.0, 4e6, 0.94, 0.06], dtype=DTYPE)
+    # Vary T, P and composition on the same dense branch at fixed total moles.
+    direction = center.new_tensor([1.0, 1e4, 1e-3, -1e-3])
+
+    def derivative(offset, order):
+        step = center.new_tensor(offset, requires_grad=True)
+        point = center + step * direction
+        state = ChemicalState(point[0], point[1], point[2:])
+        properties = phase_properties(model, state, "liquid")
+        value = properties.residual_enthalpy
+        # Gibbs-Helmholtz at fixed P and x checks the enthalpy itself.
+        (dg_dt,) = torch.autograd.grad(
+            properties.reduced_residual_gibbs_energy, state.temperature, retain_graph=True
+        )
+        expected = -model.gas_constant * state.temperature.square() * dg_dt
+        torch.testing.assert_close(value, expected, rtol=1e-12, atol=0.0)
+        for i in range(order):
+            (value,) = torch.autograd.grad(value, step, create_graph=i < order - 1)
+        return value
+
+    # Center the second derivative to check the third without differentiating
+    # through a separate implicit root a fourth time.
+    h = 5e-4
+    centered = (derivative(h, 2) - derivative(-h, 2)) / (2 * h)
+    torch.testing.assert_close(derivative(0.0, 3), centered, rtol=2e-7, atol=1e-10)
 
 
 def test_fugacity_and_chemical_potential_derivatives_match_finite_differences(
@@ -429,7 +461,7 @@ def test_generic_state_model_evaluates_each_property_once():
 
 def test_broadcast_composition_gives_separate_chemical_potentials(binary_components):
     from torch_flash.activity import Wilson
-    from torch_flash.eos import PR78, gerg2008
+    from torch_flash.eos import PR78
     from torch_flash.mixing import HuronVidalMixing
 
     temperature = torch.tensor(310.0, dtype=DTYPE)

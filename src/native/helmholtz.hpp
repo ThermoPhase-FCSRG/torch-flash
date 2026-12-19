@@ -22,10 +22,19 @@ struct ReducedPowers {
     // on an eighth-power grid. Reuse only exact matches at this state.
     std::array<double, 11> damping{};
     std::array<double, 129> thermal{};
-    double tau;
+    const double tau;
     ReducedPowers(double delta, double tau) : tau(tau) {
-        damping[0] = thermal[0] = 1;
+        thermal[0] = 1;
         thermal[8] = tau;
+        set_density(delta);
+    }
+    double density() const { return powers[1]; }
+
+    // A pressure search varies only density. Keep the powers of the
+    // fixed inverse temperature, but invalidate every decay factor.
+    void set_density(double delta) {
+        damping.fill(0.);
+        damping[0] = 1;
         powers[0] = 1;
         powers[1] = delta;
         for (size_t k = 2; k < powers.size(); ++k) {
@@ -66,7 +75,9 @@ struct Regular {
     // Kunz & Wagner (2012), Eqs. (14)-(15), Tables B7-B8.
     // Neumann et al. (2023), Eq. (9). Differentiate the log of the
     // density and temperature factors separately. The mixed log slope is zero.
-    template <int order>
+    // Pressure root searches use only density derivatives and the
+    // temperature curvature for the constant-volume heat capacity.
+    template <int order, bool isotherm = false>
     Jet evaluate(size_t row, double delta, double tau, ReducedPowers& powers) const {
         Jet sum;
         const auto end = (row + 1) * width;
@@ -92,7 +103,8 @@ struct Regular {
                 const double lt =
                     simple ? thermal_power_slope : thermal_power_slope - 2 * beta[k] * v;
                 sum.delta += term * ld;
-                sum.tau += term * lt;
+                if constexpr (!isotherm)
+                    sum.tau += term * lt;
                 if constexpr (order > 1) {
                     // Group d(d-1) before division to avoid cancellation for
                     // linear density powers in the dilute limit.
@@ -103,7 +115,8 @@ struct Regular {
                         t[k] * (t[k] - 1) / (tau * tau) -
                         2 * beta[k] * (1 + v * (2 * thermal_power_slope - 2 * beta[k] * v));
                     sum.dd += term * dd;
-                    sum.dt += term * ld * lt;
+                    if constexpr (!isotherm)
+                        sum.dt += term * ld * lt;
                     sum.tt += term * tt;
                     if constexpr (order > 2) {
                         // The damping exponent has a quadratic Gaussian part,
@@ -113,11 +126,13 @@ struct Regular {
                         const double damping_ddd = -decay_dd * (decay[k] - 2) / delta;
                         sum.ddd += term * density_third_ratio(delta, d[k], damping, damping_dd,
                                                               damping_ddd);
-                        sum.ddt += term * dd * lt;
-                        sum.dtt += term * ld * tt;
-                        // The same power times Gaussian rule applies along tau.
-                        sum.ttt += term * density_third_ratio(tau, t[k], -2 * beta[k] * v,
-                                                              -2 * beta[k], 0.);
+                        if constexpr (!isotherm) {
+                            sum.ddt += term * dd * lt;
+                            sum.dtt += term * ld * tt;
+                            // The same power times Gaussian rule applies along tau.
+                            sum.ttt += term * density_third_ratio(tau, t[k], -2 * beta[k] * v,
+                                                                  -2 * beta[k], 0.);
+                        }
                     }
                 }
             }
@@ -298,9 +313,9 @@ struct Residual {
     GaoTerms gao;
     const double* scale;
 
-    template <int order>
+    template <int order, bool isotherm = false>
     Jet component(size_t i, double delta, double tau, ReducedPowers& powers) const {
-        Jet a = pure.evaluate<order>(i, delta, tau, powers);
+        Jet a = pure.evaluate<order, isotherm>(i, delta, tau, powers);
         critical.add_terms<order>(a, i, delta, tau);
         gao.add_terms<order>(a, i, delta, tau);
         return a;
@@ -310,13 +325,21 @@ struct Residual {
     Jet evaluate(const Vector& x, double delta, double tau, Vector* dx = nullptr,
                  bool density_derivative = false, WeightSlopes* mixed = nullptr,
                  CompositionCurvature* second = nullptr) const {
+        ReducedPowers powers(delta, tau);
+        return evaluate<order>(x, powers, dx, density_derivative, mixed, second);
+    }
+
+    template <int order, bool isotherm = false>
+    Jet evaluate(const Vector& x, ReducedPowers& powers, Vector* dx = nullptr,
+                 bool density_derivative = false, WeightSlopes* mixed = nullptr,
+                 CompositionCurvature* second = nullptr) const {
         // Kunz & Wagner (2012), Eq. (10), and Neumann et al. (2023),
         // Eqs. (3) and (8). dx here holds only the explicit derivatives
         // of the mixture weights at fixed delta and tau.
         Jet sum;
-        ReducedPowers powers(delta, tau);
+        const double delta = powers.density(), tau = powers.tau;
         for (size_t i = 0; i < x.size(); ++i) {
-            const Jet a = component<order>(i, delta, tau, powers);
+            const Jet a = component<order, isotherm>(i, delta, tau, powers);
             add<order>(sum, x[i], a);
             if (dx) {
                 (*dx)[i] = density_derivative ? a.delta : a.value;
@@ -332,7 +355,7 @@ struct Residual {
                 if (scale[k] == 0) {
                     continue;
                 }
-                const auto a = departure.evaluate<order>(k, delta, tau, powers);
+                const auto a = departure.evaluate<order, isotherm>(k, delta, tau, powers);
                 add<order>(sum, x[i] * x[j] * scale[k], a);
                 if (dx) {
                     const double contribution = scale[k] * (density_derivative ? a.delta : a.value);

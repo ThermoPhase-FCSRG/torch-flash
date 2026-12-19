@@ -28,7 +28,12 @@ from torch_flash.types import ChemicalState, FlashResult, PhaseKind
 from ._binary_split import binary_split
 from ._fugacity import _equilibrium_residual, _isothermal_phases
 from ._implicit import _attach_roots, _tracked
-from ._multifluid import binary_model, phase_evaluator
+from ._multifluid import (
+    binary_model,
+    density_root_conflicts,
+    multicomponent_equilibrium,
+    phase_evaluator,
+)
 from ._scalar_cubic import scalar_equilibrium
 from .stability import _trial_proves_instability, tangent_plane_stability
 
@@ -80,11 +85,12 @@ def _multifluid_split(
                 return residual, residual
 
             # At a simple root the fixed-Jacobian update has zero derivative
-            # in the two endpoints. Reuse the same matrix for both corrections.
+            # in the two endpoints. Each correction restores one derivative.
             matrix, value = torch.func.jacrev(conditions, has_aux=True)(ends)
             matrix = matrix.detach()
             ends = ends - torch.linalg.solve(matrix, value)
-            ends = ends - torch.linalg.solve(matrix, conditions(ends)[0])
+            for _ in range(2):
+                ends = ends - torch.linalg.solve(matrix, conditions(ends)[0])
 
         if not bool(
             ((ends > 1e-10) & (ends < 1 - 1e-10)).all() & ((ends[1] - ends[0]).abs() > 1e-6)
@@ -106,14 +112,20 @@ def _multifluid_split(
         (mismatch <= tolerance) & (balance <= 1e-13) & (liquid.molar_volume < vapor.molar_volume)
     ):
         return None
+    conflicts = density_root_conflicts(model, state, (liquid, vapor))
     return FlashResult(
         fractions,
         identify_flash_phases((liquid, vapor)),
         True,
         iterations,
         mismatch,
-        True,
-        {"solver": "binary-multifluid", "rachford_rice_iterations": 0},
+        not conflicts,
+        {
+            "solver": "binary-multifluid",
+            "rachford_rice_iterations": 0,
+            "density_root_policy": model.density_root_policy,
+            **conflicts,
+        },
     )
 
 
@@ -205,11 +217,24 @@ def two_phase_flash(
     Set TORCH_FLASH_NUMBA to 0 for NumPy or 1 for the optional Numba
     search before the first solve. All three share implicit derivatives.
 
-    For binary multiparameter models on CPU in float64 with Wilson
-    initialization and the default iteration budget, the solver first tries
-    up to 14 secant iterations on the liquid and vapor branches. It reports
-    ``"binary-multifluid"`` on success. Two Newton corrections recover
-    derivatives through second order on a smooth, separated branch.
+    For multiparameter models with two or more components, fixed tables
+    and ideal terms, the default CPU float64 search can solve the stability,
+    pressure and equilibrium equations together in C++. The solver name is
+    ``"binary-multifluid"`` or ``"multicomponent-multifluid"``. Binary states
+    can also use a scalar secant search with up to 14 iterations. Explicit
+    K values and unresolved splits use the general solver.
+
+    All three searches use the outer density branches by default
+    (Gernert, Jäger and Span, 2014, Sec. 5, Eqs. (46)-(52),
+    doi:10.1016/j.fluid.2014.05.012). The flash reports the policy in
+    ``diagnostics["density_root_policy"]``. For a converged split with
+    positive feed fractions and ideal terms the general solver checks each
+    phase against the preferred homogeneous root. A conflict or a failed
+    comparison sets ``stable=False`` without changing ``converged``. In a
+    conflict the diagnostics include the competing density in mol/m³,
+    the Gibbs energy difference divided by RT and the two minimum
+    projected curvatures. Implicit derivatives through third order apply
+    locally to a smooth, isolated split.
 
     The reported equilibrium residual is
     ``max_i |log(K_i) - (log(phi_i^L) - log(phi_i^V))|``. A converged
@@ -222,8 +247,13 @@ def two_phase_flash(
     if initial_k_values is None and max_iterations == 100:
         mode = "flash" if check_stability else "split"
         result = scalar_equilibrium(model, state, mode, tolerance, max_iterations)
+        if result is None:
+            result = multicomponent_equilibrium(model, state, mode, tolerance, max_iterations)
         if isinstance(result, FlashResult):
             return result
+    diagnostics: dict[str, float | int | bool | str] = {}
+    if isinstance(model, MultiparameterEOS):
+        diagnostics["density_root_policy"] = model.density_root_policy
     if check_stability and not _trial_proves_instability(model, state):
         stability = tangent_plane_stability(model, state)
         if stability.stable:
@@ -235,7 +265,7 @@ def two_phase_flash(
                 stability.iterations,
                 torch.clamp_min(stability.minimum_tpd, 0.0),
                 True,
-                {"minimum_tpd": float(stability.minimum_tpd)},
+                {**diagnostics, "minimum_tpd": float(stability.minimum_tpd)},
             )
 
     if initial_k_values is None:
@@ -312,7 +342,12 @@ def two_phase_flash(
         residual_norm = accepted_residual.abs().max()
     elif _tracked(residual_norm, log_k):
         # The general solver also handles custom mixing and user-supplied starts.
-        log_k = _attach_roots(equilibrium_residual, log_k, residual_norm <= tolerance)
+        log_k = _attach_roots(
+            equilibrium_residual,
+            log_k,
+            residual_norm <= tolerance,
+            order=3 if isinstance(model, MultiparameterEOS) else 2,
+        )
         log_k = log_k + 0.0 * initial_k_values
         rr = rachford_rice(z, torch.exp(log_k), tolerance=1.0e-13)
         residual_norm = equilibrium_residual(log_k, rr).abs().max()
@@ -330,14 +365,27 @@ def two_phase_flash(
         warnings.warn(message, ConvergenceWarning, stacklevel=2)
     fractions = torch.stack((rr.liquid_fraction, rr.vapor_fraction))
     identified_phases = identify_flash_phases((liquid, vapor))
+    diagnostics["rachford_rice_iterations"] = rr.iterations
+    stable = converged
+    if (
+        converged
+        and type(model) is MultiparameterEOS
+        and len(model.names) >= 2
+        and state.temperature.ndim == state.pressure.ndim == 0
+        and model.has_ideal_terms
+        and bool((z > 0).all())
+    ):
+        conflicts = density_root_conflicts(model, state, (liquid, vapor))
+        diagnostics.update(conflicts)
+        stable = not conflicts
     return FlashResult(
         fractions,
         identified_phases,
         converged,
         iteration,
         residual_norm,
-        converged,
-        {"rachford_rice_iterations": rr.iterations},
+        stable,
+        diagnostics,
     )
 
 
@@ -429,6 +477,9 @@ def two_phase_trust_region_flash(
         raise ValueError(
             "two-phase trust-region flash requires finite strictly positive feed fractions"
         )
+    diagnostics: dict[str, float | int | bool | str] = {}
+    if isinstance(model, MultiparameterEOS):
+        diagnostics["density_root_policy"] = model.density_root_policy
     if check_stability:
         stability = tangent_plane_stability(
             model,
@@ -449,6 +500,7 @@ def two_phase_trust_region_flash(
                 {
                     "minimum_tpd": float(stability.minimum_tpd),
                     "trust_region_stability": True,
+                    **diagnostics,
                 },
             )
 
@@ -538,14 +590,19 @@ def two_phase_trust_region_flash(
         if raise_on_failure:
             raise RuntimeError(message)
         warnings.warn(message, ConvergenceWarning, stacklevel=2)
+    conflicts = {}
+    if converged and isinstance(model, MultiparameterEOS) and model.has_ideal_terms:
+        conflicts = density_root_conflicts(model, state, phases)
     return FlashResult(
         fractions,
         identify_flash_phases(phases),
         converged,
         result.iterations,
         residual_norm,
-        converged,
+        converged and not conflicts,
         {
+            **diagnostics,
+            **conflicts,
             "trust_region_accepted_steps": result.accepted_steps,
             "trust_region_rejected_steps": result.rejected_steps,
             "trust_region_gradient_norm": float(result.gradient_norm),

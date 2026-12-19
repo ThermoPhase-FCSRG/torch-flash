@@ -773,22 +773,10 @@ starts. For a separate unstable feed (94 mol% carbon dioxide in hydrogen
 at 260 K and 4 MPa), the default flash including the stability decision
 took 353 and 528 ms. The earlier medians were 1,165 and 1,399 ms.
 
-The density solver reuses reduced temperature, powers of temperature
-and composition weights within a call. The scalar solver brackets
-roots on 96 log-spaced points. If the first scan yields no accepted
-root, a second scan uses 191 points. The batch solver shares ten
-restart seeds across the liquid and vapor branches. It compares the
-outer roots it finds and retries failed states with the scalar solver.
-The scalar Gibbs comparison can select an interior root in regions
-where a Helmholtz model produces additional crossings.
-
-For binary CPU float64 states, the default stationary-point and phase
-split searches use the same safeguarded secant methods as the cubic
-solvers. The callbacks still evaluate the multiparameter equation of
-state. The general solver handles unresolved searches and explicit
-initialization. The current solver reuses the local slope for density
-derivatives and the endpoint Jacobian for the binary equilibrium.
-These derivatives assume an isolated solution on the selected branch.
+Study 36 used a logarithmic density scan for scalar states and shared
+restart seeds for batches. Its scalar Gibbs comparison could select an
+interior crossing. For the current branch policy and a reproducible
+comparison, see [Competing density roots at low temperature](#competing-density-roots-at-low-temperature).
 
 Study 38 in `38_gerg_eoscg_verification.ipynb` revisits the two
 negative heat capacities in study 36. At 250 K with 98 mol% CO₂ in
@@ -797,14 +785,14 @@ crossings. Both implementations of the residual energy reproduce the
 anomaly at those densities. Selection of a `stable` root now requires
 positive isothermal pressure slope at fixed mole fractions and, when
 the ideal term is available, positive total isochoric heat capacity.
-The solver compares Gibbs energies among admissible candidates.
-Explicit `liquid` and `vapor` requests retain their branch semantics.
-At 4 and 15 MPa the selected heat capacities are now 41.67 and
-42.15 J/(mol K). The other 158 stress cases retained their volumes.
+The study compared Gibbs energies among locally admissible candidates.
+At 4 and 15 MPa the selected heat capacities were 41.67 and
+42.15 J/(mol K). In study 38, adding the local response checks alone
+left the other 158 volumes unchanged.
 These are local checks. They do not establish phase stability against
 composition changes or rule out solids.
 
-The checks have a measurable cost. At 320 K and 4 MPa for methane
+Study 38 measured the cost of these checks. At 320 K and 4 MPa for methane
 and CO₂ the median stable volume call went from 4.15 to 13.43 ms
 for GERG and from 6.18 to 17.86 ms for EOS-CG in a separate run.
 For the CO₂ and hydrogen flash the same runs gave 279 and 284 ms
@@ -825,8 +813,9 @@ and N₂ + CO₂. The local TPD ratios were 99 and 78. At 260 K and 4 MPa
 the CO₂ + H₂ public search and the seeded calculation selected different
 feed densities. At the liquid composition of the VLE solution, a competing
 intermediate root had lower Gibbs energy and positive local responses.
-The physical status of this intermediate root is unresolved. The two
-local solutions cannot certify global equilibrium.
+The outer-branch criterion excludes intermediate crossings separated
+from both density limits by spinodals. Neither local calculation
+certifies global equilibrium.
 
 For equimolar pressure at 1,024 states, one GPU reduced the time for
 the full GERG inventory from 15.7 to 2.79 ms and for the full EOS-CG
@@ -836,6 +825,274 @@ temperature-dependent tensors and grouping slope evaluations also
 increased peak live storage for some binary calls. The notebook shows
 these costs alongside the gains. The two-GPU measurements cover
 independent states with inputs already on each device.
+
+### Scalar stability and TP flash for multicomponent Helmholtz models
+
+For a single CPU float64 state with at least two components, GERG-2008
+and EOS-CG-2021 can use the same C++ search as the cubic models. This
+requires fixed coefficients, ideal terms and positive feed fractions
+above \(10^{-12}\). Both the portable and LibTorch builds provide it.
+Use `is_stable_tp`, `tangent_plane_stability` or `two_phase_flash` with the
+default initialization. A flash reports `"binary-multifluid"` for two
+components and `"multicomponent-multifluid"` for larger mixtures in
+`result.diagnostics["solver"]`. The binary label also covers the
+secant solver used when the Eigen search is unavailable.
+
+The homogeneous API and both equilibrium solvers apply the density
+criteria of
+[Gernert, Jäger and Span (2014), Sec. 5, Eqs. (46)–(52)](https://doi.org/10.1016/j.fluid.2014.05.012)
+to the feed, the stability trials and the two phases. A flash using this
+policy reports `result.diagnostics["density_root_policy"] == "outer-branches"`.
+On an isotherm at fixed composition the vapor branch extends from the
+dilute limit toward the first pressure maximum. The liquid branch
+extends from high density toward the last pressure minimum. Along
+each sampled interval, the pressure slope must be positive. The second
+density derivative must be negative for vapor and positive for liquid.
+A candidate must also have positive total isochoric heat capacity
+when the model includes the ideal terms.
+If both candidates pass, the lower molar Gibbs energy determines the
+reference for stability analysis.
+
+The implementation reuses powers of reduced inverse temperature across
+a density search at fixed temperature and composition. For the regular
+Helmholtz terms it computes the energy, the first three density derivatives
+and the temperature curvature needed for the heat capacity. It evaluates
+composition derivatives at the selected root.
+
+The native solver samples reduced density \(\rho/\rho_r\) in steps of
+\(1/12\). The upper bound is 3. The solver extends it to 4 when the pressure
+at three times the reducing density is below the specified pressure,
+as can occur in water-rich mixtures. The search uses analytical
+pressure derivatives and bracketed Newton steps with
+bisection. A change in curvature can reveal a minimum of the pressure
+slope between samples, even when the two spinodals are too close to
+resolve by pressure sign changes. The solver refines such minima with
+bracketed secant steps. If the search finds no admissible branch,
+the solver can accept a single root on an isotherm with positive slope over the
+sampled range, including the refined slope minima. A single pressure
+crossing alone does not establish monotonicity. Finite sampling can
+miss closely spaced extrema.
+
+For the stability test the solver eliminates volume from the Helmholtz
+Hessian at constant temperature and pressure and projects the result
+onto the composition simplex. Eigen solves the Newton equations and
+computes the lowest eigenvalue of this projected Hessian. The flash
+checks phase separation, component balances, equality of log fugacities
+and agreement of the phase roots with the admissible Gibbs choices.
+A positive minimum eigenvalue establishes local stability only. Unresolved
+searches return to the general solver.
+
+For a reproducible two-phase check, use carbon dioxide, nitrogen and
+methane in that order, with mole fractions (0.95, 0.01, 0.04) at 295 K
+and 7 MPa. With the packaged parameters, the vapor mole fraction is
+approximately 0.31625 for GERG-2008 and 0.31736 for EOS-CG-2021.
+The regression in `tests/test_flash_multifluid.py` checks both phases
+against a tensor solve initialized with explicit Wilson ratios. It also
+checks pressure, fugacity equality and component balances. These are
+numerical verification cases. When timing them, measure the full TPD
+minimum separately from the flash. A flash can start the phase split
+as soon as a negative trial establishes instability.
+
+#### Differentiating the selected roots
+
+On a smooth branch, the C++ kernel evaluates the gradient and Hessian of
+the extensive residual Helmholtz energy divided by \(RT\) at each saved root.
+It uses those derivatives to assemble the Jacobian of pressure, fugacity,
+enthalpy and either phase balance or tangent-plane equations. For
+equations \(F(q,s)=0\) with solution \(q\) and inputs \(s=(T,P,z)\), the
+reverse pass solves \(F_q^T u=-\partial L/\partial q\) and returns
+\(F_s^T u\). The forward tangent uses the same matrix. Both calculations
+require a nonsingular Jacobian.
+
+When differentiating the Jacobian itself, PyTorch evaluates the smooth
+equations at the saved solution, including the motion of both roots.
+Nested forward differentiation uses centered residual corrections to
+recover mixed derivatives without changing the converged state.
+Neither derivative follows the discrete search. A change of phase count,
+root or local minimum can make these derivatives discontinuous.
+Trainable coefficients, custom initial estimates and unsupported states
+retain the tensor solver.
+
+The `adjoints` section in `scripts/benchmark_multifluid.py` measures
+gradients of the vapor fraction and minimum TPD with respect to
+temperature (K), pressure (Pa) and feed amounts before normalization.
+The three-, four- and five-component mixtures use 295 K and 7 MPa.
+A backward measurement reuses the forward graph. A combined measurement
+constructs a new state, solves the equilibrium problem and differentiates
+its output. The first call of each operation is recorded separately
+from the warmed samples. Model construction is outside both timings.
+
+```bash
+pixi run -e default python scripts/benchmark_multifluid.py \
+  --section adjoints --model GERG --repeats 15 --save-values gerg.npz
+```
+
+Use `--model EOSCG` for EOS-CG-2021. To compare builds, run the same
+script against the second build with `--check-values` and the file saved
+for that model. The comparison checks the scalar and every derivative.
+The report also records the stationarity residual for the minimum TPD
+or the material and fugacity residuals for the split.
+
+On an Intel Xeon Silver 4216 with one pinned CPU thread, Python 3.13.14,
+PyTorch 2.12.1 and float64, the median speedup over the tensor Jacobian
+in revision `061bcaa` was 46.1× for the backward pass alone and 2.31×
+including the equilibrium calculation. These are medians of 12 paired
+ratios across the two models, two operations and three mixture sizes.
+Each ratio compares medians of 15 calls after two warmups. The table
+shows the ternary results in milliseconds. The first backward call in
+each process also includes initialization and is excluded from the
+warmed medians.
+
+| Model | Output | First backward, tensor / analytic | Warm backward, tensor / analytic | Warm solve and backward, tensor / analytic |
+| --- | --- | ---: | ---: | ---: |
+| GERG-2008 | Vapor fraction | 843.89 / 1.070 | 17.32 / 0.357 | 25.09 / 5.60 |
+| GERG-2008 | Minimum TPD | 19.88 / 0.548 | 17.23 / 0.332 | 34.37 / 16.00 |
+| EOS-CG-2021 | Vapor fraction | 818.91 / 1.154 | 19.09 / 0.360 | 26.88 / 6.48 |
+| EOS-CG-2021 | Minimum TPD | 19.62 / 1.649 | 18.71 / 0.437 | 44.65 / 23.71 |
+
+The scalar outputs agreed exactly. All gradient entries agreed
+within an absolute difference of 1.17 × 10⁻¹². All splits closed
+the component balances within 1.12 × 10⁻¹⁶ and the log fugacities within
+8.84 × 10⁻¹³. The largest deviation from stationarity for the minimum
+TPD was below 8.90 × 10⁻¹⁰. Timings cover first derivatives on smooth
+branches. They do not measure Hessians or density-root conflicts.
+
+#### Competing density roots at low temperature
+
+For the feed CO₂/H₂/N₂ with mole fractions (0.94, 0.05, 0.01) at 260 K
+and 4 MPa, the native solver selects a dense feed root and finds a
+negative minimum of the dimensionless tangent-plane distance (TPD).
+Both models predict two phases with positive local curvature.
+
+| Model | Feed density (mol/m³) | Minimum TPD | Vapor mole fraction |
+| --- | ---: | ---: | ---: |
+| GERG-2008 | 21,165.46 | −0.708501132 | 0.157500137 |
+| EOS-CG-2021 | 21,676.72 | −0.805857983 | 0.174147368 |
+
+The homogeneous API and both equilibrium solvers use the same outer
+branches by default. Explicit trial compositions or initial K values
+change the starting point of the search. They retain the density policy.
+Different starts can still converge to different local minima.
+
+For a homogeneous state, `"vapor"` and `"liquid"` indicate a preference.
+When only one admissible branch exists, both requests return its volume.
+A homogeneous state can also have just one crossing outside all detected
+loops on a nonmonotone isotherm. The homogeneous solver accepts that
+crossing if its local responses are positive. This extension of the
+monotone case in Section 5, step 3(b), does not assign a phase label.
+A crossing separated from **both** density limits by spinodals cannot
+serve as the sole outer root.
+
+The tensor implementation refines intervals around the outer pressure
+extrema in up to five rounds of 16 subdivisions. It checks the pressure
+slope and curvature using the regular Helmholtz terms and, for CO₂
+and water in EOS-CG, the nonanalytic form in
+[Span and Wagner (1996), Eq. (6.5), Table 32](https://doi.org/10.1063/1.555991).
+The CPU float64 extension processes each row independently. Only rows
+with unresolved roots require a tensor retry. If no admissible root
+remains, `molar_volume` raises `ConvergenceError`.
+
+To reproduce the interior Gibbs comparison in the table below, set
+`model.density_root_policy = "homogeneous-gibbs"` before evaluating
+the state. This option retains the scalar Gibbs scan and batched
+restarts used in the earlier studies. Its explicit phase requests can
+return a root with negative heat capacity. Restore `"outer-branches"`
+to apply the physical screening again. The selection leaves calculations
+at a prescribed density unchanged.
+
+The following command compares the two policies in 160 prescribed
+states of GERG-2008, its 2021 hydrogen extension and EOS-CG-2021.
+
+```bash
+pixi run -e default python scripts/verify_multifluid.py --compare-policies
+```
+
+The two policies agreed within a relative volume difference of
+3 × 10⁻¹³ in 105 states. For the remaining 55 states, the script
+sampled the pressure slope at 2,049 equally spaced densities along
+each isotherm. All 55 previous roots had a negative slope interval
+on each side. The outer policy selected the dense branch in 43 cases
+and the dilute branch in 12. All 160 selected roots had positive
+pressure slope and heat capacity. The largest relative pressure
+residual was below 1.08 × 10⁻¹². This comparison verifies the root
+selection on the sampled isotherms. It does not test the models
+against measurements.
+
+For a split with positive feed fractions and ideal terms, the general
+solver compares each phase root with the preferred homogeneous root
+under the selected policy. A discrepancy sets `diagnostics["density_root_conflict"]`. If the comparison
+fails, the diagnostics include `density_root_check_failed`. Either condition
+sets `stable=False` while preserving the phase compositions, volumes and
+numerical convergence flag. Inspect both `converged` and `stable`.
+
+The densities in the next table refer to the **liquid composition
+returned by the flash**, which differs from the feed. The last two columns give the lowest eigenvalue of the
+Hessian of molar Gibbs energy divided by \(RT\) at fixed temperature and
+pressure, in the simplex basis \(e_i-e_n\).
+
+| Model | Liquid (mol/m³) | Gibbs choice (mol/m³) | Liquid curvature | Gibbs choice curvature |
+| --- | ---: | ---: | ---: | ---: |
+| GERG-2008 | 22,564.88 | 10,682.33 | 46.22 | −150.15 |
+| EOS-CG-2021 | 22,734.12 | 11,084.69 | 58.45 | −162,501.38 |
+
+Both candidates have positive isothermal pressure slope and total
+isochoric heat capacity. The interior root has lower homogeneous Gibbs
+energy but negative curvature along a composition direction. The
+diagnostics report its density (`liquid_gibbs_root_density`), the liquid
+minus interior Gibbs energy divided by \(RT\) (`liquid_reduced_gibbs_gap`)
+and both curvatures (`liquid_branch_curvature`,
+`liquid_gibbs_root_curvature`). The same fields use the `vapor_` prefix
+when the vapor root differs.
+
+As a separate check, the regression samples 60 densities along each
+branch following
+[Gernert, Jäger and Span (2014), Section 5, Eqs. (51)–(52)](https://doi.org/10.1016/j.fluid.2014.05.012).
+It checks positive pressure slope and positive second density derivative
+from the liquid root to three times the reducing density. For vapor it
+checks positive slope and negative second derivative from 0.001 mol/m³
+to the vapor root. The two outer branches pass these checks. The interior
+root fails along the path toward higher density. This finite sample
+does not establish global stability or validate the model against
+experimental data.
+
+To measure the stability decision, the full TPD minimization and the flash
+separately, run the following command for `GERG` and `EOSCG`. The
+four feeds have two to five components at 260 K and 4 MPa.
+The JSON output includes each composition, the first call, warmed
+samples and residuals. Repeat with `--check-values` in place of
+`--save-values` to compare calculations using the same root policy.
+
+```bash
+pixi run -e default python scripts/benchmark_multifluid.py \
+  --section outer --model GERG --repeats 11 --save-values gerg-outer.npz
+```
+
+Each pair below gives the first call and the median of 11 calls after
+two warmups, in milliseconds. The measurements used the LibTorch build
+on one pinned Intel Xeon Silver 4216 CPU thread with Python 3.13.14,
+PyTorch 2.12.1 and float64. Each call used one state. The first call
+of each operation excludes model construction and can reuse tables
+from the preceding operation.
+
+| Model | Components | Stability decision | Minimum TPD | TP flash |
+| --- | ---: | ---: | ---: | ---: |
+| GERG-2008 | 2 | 1.09 / 0.32 | 1.80 / 1.68 | 1.92 / 1.51 |
+| GERG-2008 | 3 | 0.66 / 0.39 | 4.47 / 3.44 | 3.35 / 2.38 |
+| GERG-2008 | 4 | 0.92 / 0.52 | 6.75 / 7.52 | 3.96 / 3.63 |
+| GERG-2008 | 5 | 0.75 / 0.51 | 9.29 / 9.25 | 5.31 / 3.87 |
+| EOS-CG-2021 | 2 | 1.17 / 0.41 | 4.27 / 3.69 | 2.79 / 2.34 |
+| EOS-CG-2021 | 3 | 0.81 / 0.55 | 6.38 / 6.41 | 3.39 / 3.43 |
+| EOS-CG-2021 | 4 | 0.92 / 0.74 | 11.41 / 11.91 | 4.95 / 5.10 |
+| EOS-CG-2021 | 5 | 1.03 / 0.80 | 15.78 / 15.55 | 6.62 / 5.37 |
+
+Across these eight splits, the largest absolute log fugacity mismatch
+was below 7.43 × 10⁻¹³, the largest absolute mole-fraction balance
+error was below 1.12 × 10⁻¹⁶ and the largest relative pressure error
+was below 3.18 × 10⁻¹⁴. Recomputing the TPD with separate liquid and
+vapor density solves gave a maximum stationarity residual below
+1.40 × 10⁻¹³. These comparisons verify the equations on the selected
+branches. They do not test the predicted phases against experimental
+observations.
 
 ### Scalar stability and TP flash across cubic models
 

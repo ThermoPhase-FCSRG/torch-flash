@@ -195,7 +195,10 @@ def _check_vapor_inverse(model, row):
     # The TP solve also incurs density-inversion error at the EOS pressure.
     torch.testing.assert_close(density, row["rho_mol_m3"], rtol=1e-10, atol=0)
     torch.testing.assert_close(drho_dp, row["dp_drho_Pa_m3_mol"].reciprocal(), rtol=2e-10, atol=0)
-    torch.testing.assert_close(ln_phi, row["log_phi"], rtol=2e-10, atol=1e-10)
+    if model.density_root_policy == "outer-branches":
+        torch.testing.assert_close(ln_phi, row["log_phi"], rtol=2e-12, atol=5e-14)
+    else:
+        torch.testing.assert_close(ln_phi, row["log_phi"], rtol=2e-10, atol=1e-10)
     return torch.stack((density.detach(), drho_dp, ln_phi[0], ln_phi[-1]))
 
 
@@ -228,7 +231,12 @@ def test_gerg_teqp_state_bank(num_regression):
         torch.testing.assert_close(mu - Z.log(), row["log_phi"], rtol=2e-12, atol=5e-14)
 
         if T == 320 and x[0] == 0.65:
+            # Check the physical selector directly against the teqp data.
+            # Keep the previous TP inversion snapshot for the legacy selector.
+            _check_vapor_inverse(model, row)
+            model.density_root_policy = "homogeneous-gibbs"
             bank.append(_check_vapor_inverse(model, row))
+            model.density_root_policy = "outer-branches"
         T.requires_grad_()
         rho.requires_grad_()
         pressure = model.pressure(T, rho.reciprocal(), x)

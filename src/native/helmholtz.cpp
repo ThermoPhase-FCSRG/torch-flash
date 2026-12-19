@@ -14,6 +14,16 @@
 namespace py = pybind11;
 namespace helmholtz {
 
+// Keep Eigen and the large LibTorch headers in separate translation units.
+py::array_t<double> outer_volumes(const HelmholtzTables&, const Ideal&, size_t,
+                                  const py::array_t<double>&, const std::string&);
+
+py::tuple equilibrium_search(const HelmholtzTables&, const Ideal&, double, double, const Vector&,
+                             Vector, const std::string&, double, int);
+
+py::array_t<double> equilibrium_jacobian(const HelmholtzTables&, int, const py::array_t<double>&,
+                                         const py::array_t<double>&, bool);
+
 // Keep both extension ABIs on the same numerical code. The portable
 // module returns numbers. LibTorch writes tensors with one shared node
 // for every requested field, in the same order as the public tuple.
@@ -662,9 +672,26 @@ PYBIND11_MODULE(_torch_flash_helmholtz_v1, module) {
     cls.attr("supports_properties") = py::bool_(true);
     cls.attr("supports_molar") = py::bool_(true);
     cls.attr("supports_hessians") = py::bool_(true);
+    cls.attr("equilibrium_density_policy") = py::str("outer-branches");
     cls.def(py::init<const py::dict&, size_t, bool, bool>())
         .def("current", &Kernel::current)
         .def("isotherm", &Kernel::isotherm)
+        .def("outer_volumes", [](const Kernel& kernel, const py::array_t<double>& states,
+                                 const std::string& phase) {
+            return helmholtz::outer_volumes(kernel, kernel.ideal, kernel.count, states, phase);
+        })
+        .def("equilibrium", [](const Kernel& kernel, double t, double p, const Vector& feed,
+                               Vector wilson, const std::string& mode, double tol, int limit) {
+            if (feed.size() != kernel.count || wilson.size() != kernel.count)
+                throw py::value_error("Inconsistent component count");
+            return helmholtz::equilibrium_search(kernel, kernel.ideal, t, p, feed,
+                                                  std::move(wilson), mode, tol, limit);
+        })
+        .def("equilibrium_jacobian", [](const Kernel& kernel, const py::array_t<double>& rows,
+                                         const py::array_t<double>& state, bool split) {
+            return helmholtz::equilibrium_jacobian(kernel, static_cast<int>(kernel.count), rows,
+                                                    state, split);
+        })
         .def("curvature_action", &Kernel::curvature_action, py::arg("task"), py::arg("temperature"),
              py::arg("coordinate"), py::arg("amounts"), py::arg("direction"),
              py::arg("amounts_only") = false)

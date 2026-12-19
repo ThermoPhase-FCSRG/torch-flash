@@ -25,7 +25,7 @@ from torch_flash.constants import R
 from torch_flash.exceptions import ConvergenceError
 from torch_flash.types import PhaseKind, normalize_composition
 
-from . import _helmholtz_cpu
+from . import _density, _helmholtz_cpu
 
 
 class HelmholtzProperties(NamedTuple):
@@ -319,30 +319,51 @@ class _ResidualSeries:
     linear_density: Tensor
     linear_shift: Tensor
 
-    def evaluate(self, delta: Tensor, derivative: bool) -> Tensor:
-        """Sum over the final term axis, keeping the component or pair axis."""
-        delta = delta[..., None, None]
+    def _terms(self, delta: Tensor) -> tuple[Tensor, Tensor]:
+        """Return the individual terms and their density damping powers."""
         # Kunz and Wagner (2012), Eqs. (14)-(15) and Tables B7-B8.
         # Neumann et al. (2023), Eq. (9) adds Gaussian departure terms.
-        active_decay = self.decay != 0.0
+        damping = delta.pow(self.decay) * (self.decay != 0.0)
         offset = delta - self.epsilon
         exponent = (
-            -delta.pow(self.decay) * active_decay
+            -damping
             - self.eta * offset.square()
             - self.thermal_exponent
             - self.linear_density * (delta - self.linear_shift)
         )
         terms = self.n * delta.pow(self.d) * self.temperature_power * torch.exp(exponent)
-        del exponent  # Release this state-by-term temporary before allocating the slope.
+        return terms, damping
+
+    def evaluate(self, delta: Tensor, derivative: bool) -> Tensor:
+        """Sum over the final term axis, keeping the component or pair axis."""
+        delta = delta[..., None, None]
+        terms, damping = self._terms(delta)
         if derivative:
-            logarithmic_derivative = (
-                self.d / delta
-                - self.decay * delta.pow(self.decay - 1.0) * active_decay
-                - 2.0 * self.eta * offset
-                - self.linear_density
-            )
-            terms = terms * logarithmic_derivative
+            terms = terms * self._log_slope(delta, damping)
         return torch.sum(terms, dim=-1)
+
+    def _log_slope(self, delta: Tensor, damping: Tensor) -> Tensor:
+        return (
+            (self.d - self.decay * damping) / delta
+            - 2.0 * self.eta * (delta - self.epsilon)
+            - self.linear_density
+        )
+
+    def density_derivatives(self, delta: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """First three density derivatives of each regular pure or pair series."""
+        delta = delta[..., None, None]
+        terms, damping = self._terms(delta)
+        # Kunz and Wagner (2012), Eqs. (14)-(15). For f = n exp(L),
+        # f''' / f = L''' + 3 L' L'' + (L')³, also valid when n < 0.
+        first = self._log_slope(delta, damping)
+        damped = self.decay * (self.decay - 1) * damping
+        second = -(self.d + damped) / delta.square() - 2 * self.eta
+        third = (2 * self.d - (self.decay - 2) * damped) / delta.pow(3)
+        return (
+            (terms * first).sum(-1),
+            (terms * (second + first.square())).sum(-1),
+            (terms * (third + first * (3 * second + first.square()))).sum(-1),
+        )
 
 
 _Aux = TypeVar("_Aux")
@@ -460,11 +481,13 @@ class MultiparameterEOS(nn.Module):
     Notes
     -----
     Property kernels preserve leading batches and gradients. Density inversion
-    and root selection are iterative; failure raises
+    uses the outer branches by default. See :meth:`molar_volume` for the
+    alternative Gibbs policy and its limitations. Failed inversion raises
     :class:`~torch_flash.exceptions.ConvergenceError`. Float64 is the
     reference precision, especially near critical or coalescing roots.
     """
 
+    density_root_policy: Literal["outer-branches", "homogeneous-gibbs"] = "outer-branches"
     critical_temperature: Tensor
     critical_density: Tensor
     critical_pressure: Tensor
@@ -798,10 +821,10 @@ class MultiparameterEOS(nn.Module):
         i, j = torch.nonzero(active, as_tuple=True)
         return i, j
 
-    def _prepare_residual(
-        self, tau: Tensor, x: Tensor, *, derivative: bool
-    ) -> Callable[[Tensor], Tensor]:
-        """Reuse temperature powers and pair weights across a density solve."""
+    def _residual_series(
+        self, tau: Tensor, x: Tensor
+    ) -> tuple[_ResidualSeries, _ResidualSeries, Tensor]:
+        """Prepare the common temperature factors and binary pair weights."""
         scaled_tau = tau[..., None, None]
         pure = _ResidualSeries(
             self.pure_n,
@@ -836,6 +859,14 @@ class MultiparameterEOS(nn.Module):
             self.departure_linear_density[rows],
             self.departure_linear_shift[rows],
         )
+
+        return pure, departure, weights
+
+    def _prepare_residual(
+        self, tau: Tensor, x: Tensor, *, derivative: bool
+    ) -> Callable[[Tensor], Tensor]:
+        """Reuse temperature powers and pair weights across a density solve."""
+        pure, departure, weights = self._residual_series(tau, x)
 
         def evaluate(delta: Tensor) -> Tensor:
             pure_values = pure.evaluate(delta, derivative)
@@ -883,6 +914,15 @@ class MultiparameterEOS(nn.Module):
         )
         return torch.sum(terms * logarithmic_derivative, dim=-1)
 
+    def _distance_power(self, distance: Tensor) -> Tensor:
+        """Evaluate Delta^b without singular higher derivatives of Delta^1."""
+        # Span and Wagner (1996), Eq. (6.5). Padded entries have b = 1
+        # and Delta = 0 at tau = 1 even away from the critical point.
+        # Use the identity rather than differentiating general powers at 0.
+        linear = self.pure_nonanalytic_b == 1
+        base = torch.where(linear, 1.0, distance)
+        return torch.where(linear, distance, base.pow(self.pure_nonanalytic_b))
+
     def _evaluate_nonanalytic(self, delta: Tensor, tau: Tensor) -> Tensor:
         delta = delta[(..., None, None)]
         tau = tau[(..., None, None)]
@@ -900,7 +940,7 @@ class MultiparameterEOS(nn.Module):
             self.pure_nonanalytic_a
         )
         return torch.sum(
-            self.pure_nonanalytic_n * delta * psi * capital_delta.pow(self.pure_nonanalytic_b),
+            self.pure_nonanalytic_n * delta * psi * self._distance_power(capital_delta),
             dim=-1,
         )
 
@@ -940,8 +980,10 @@ class MultiparameterEOS(nn.Module):
             * delta_squared.pow(self.pure_nonanalytic_a - 1.0)
             * delta_squared_derivative
         )
-        capital_delta_safe = capital_delta.clamp_min(tiny)
-        capital_delta_power = capital_delta_safe.pow(self.pure_nonanalytic_b)
+        capital_delta_safe = torch.where(
+            self.pure_nonanalytic_b == 1, 1.0, capital_delta.clamp_min(tiny)
+        )
+        capital_delta_power = self._distance_power(capital_delta)
         psi_log_derivative = -self.pure_nonanalytic_capital_c * delta_squared_derivative
         derivative = (
             self.pure_nonanalytic_n
@@ -2292,14 +2334,47 @@ class MultiparameterEOS(nn.Module):
     ) -> Tensor:
         """Solve and select a homogeneous density root.
 
-        Scalar phase requests first try a safeguarded secant iteration.
-        Stable states and unresolved phase requests use a logarithmic scan
-        and simultaneous bracket refinement. The stable scalar branch compares
-        residual Gibbs energies at crossings with positive isothermal pressure
-        slope and, when ideal terms are available, positive total Cv. Batched
-        states check the two outer branches before falling back to the scalar
-        scan. These local checks do not establish stability against demixing.
-        Derivatives apply locally to the selected simple root.
+        Parameters
+        ----------
+        temperature, pressure
+            Temperature in K and pressure in Pa. Broadcast the leading
+            dimensions against the composition batch.
+        composition
+            Nonnegative mole amounts with components along the last axis.
+        phase
+            ``"stable"`` minimizes Gibbs energy over the accepted branches.
+            ``"vapor"`` and ``"liquid"`` prefer the dilute and dense branches.
+            When only one branch is available all three return that root.
+
+        Returns
+        -------
+        Tensor
+            Molar volume in m³/mol with the broadcast state shape.
+
+        Raises
+        ------
+        ConvergenceError
+            If a state has no admissible pressure crossing.
+        ValueError
+            If the root policy, phase or composition is invalid.
+
+        Notes
+        -----
+        The default ``density_root_policy="outer-branches"`` screens the
+        pressure slope and curvature along each outer interval following
+        Gernert, Jäger and Span, Calculation of phase equilibria for
+        multi-component mixtures (2014), Sec. 5, Eqs. (46)-(52),
+        doi:10.1016/j.fluid.2014.05.012. Total Cv must be positive when
+        ideal terms are present. A unique crossing outside all resolved
+        pressure loops is also accepted without a phase assignment.
+        Finite sampling can miss closely spaced extrema. A homogeneous
+        root does not establish stability against changes in composition.
+
+        Set ``model.density_root_policy = "homogeneous-gibbs"`` to reproduce
+        the previous scalar Gibbs scan and batched restarts, including
+        interior crossings. Explicit phase requests under this policy
+        can return thermally unstable roots. Implicit derivatives through
+        third order are local to a simple root on a fixed branch.
         """
         x = normalize_composition(composition)
         if x.shape[-1] != len(self.names):
@@ -2315,6 +2390,43 @@ class MultiparameterEOS(nn.Module):
             temperature = torch.broadcast_to(temperature, batch_shape)
             pressure = torch.broadcast_to(pressure, batch_shape)
             x = torch.broadcast_to(x, (*batch_shape, len(self.names)))
+
+        if self.density_root_policy not in ("outer-branches", "homogeneous-gibbs"):
+            raise ValueError(f"unknown density root policy {self.density_root_policy!r}")
+        if (
+            self.density_root_policy == "outer-branches"
+            and type(self) is MultiparameterEOS
+            and not {
+                "pressure",
+                "reducing_functions",
+                "_density_residual",
+                "molar_heat_capacity_cv",
+            }.intersection(vars(self))
+        ):
+            volume = _helmholtz_cpu.outer_volumes(self, temperature, pressure, x, phase)
+            if volume is None:
+                volume = _density.outer_volumes(self, temperature, pressure, x, phase)
+            else:
+                missing = ~torch.isfinite(volume)
+                if bool(missing.any()):
+                    recovered = _density.outer_volumes(
+                        self, temperature[missing], pressure[missing], x[missing], phase
+                    )
+                    volume = volume.masked_scatter(missing, recovered)
+            # The search fixes only the branch. Restore derivatives
+            # of the pressure identity, including those of fitted tables.
+            if not any(
+                v.requires_grad or torch.autograd.forward_ad.unpack_dual(v).tangent is not None
+                for v in (temperature, pressure, x, *self.parameters())
+            ):
+                return volume
+            residual = self._density_residual(temperature, pressure, x)
+            log_density = self._restore_density_derivatives(
+                -volume.log(), residual, temperature, pressure, x
+            )
+            return torch.exp(-log_density)
+
+        if batch_shape:
             if phase in ("vapor", "liquid"):
                 return self._batched_phase_volume(temperature, pressure, x, phase)
             if phase == "stable":
