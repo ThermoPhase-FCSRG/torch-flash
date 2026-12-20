@@ -8,6 +8,7 @@ import tarfile
 import tomllib
 import zipfile
 from collections.abc import Iterable
+from email.parser import BytesHeaderParser
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
@@ -55,6 +56,7 @@ PORTABLE_MODULES = {
 BRIDGE = "_torch_flash_libtorch_v1/_torch_flash_helmholtz_v1"
 GUARD = PurePosixPath("_torch_flash_libtorch_v1/__init__.py")
 LINUX = "manylinux_2_28_x86_64"
+PYTHON_VERSIONS = ("3.11", "3.12", "3.13", "3.14", "3.15")
 
 
 class ArchiveReader(Protocol):
@@ -126,6 +128,19 @@ def audit_distribution(path: Path, *, release: bool = False) -> tuple[str, ...]:
     relatives = tuple(
         _relative_member(name, source_distribution=source_distribution) for name in names
     )
+    if release:
+        pattern = "PKG-INFO" if source_distribution else "*.dist-info/METADATA"
+        metadata = [
+            name for name, relative in zip(names, relatives, strict=True) if relative.match(pattern)
+        ]
+        if len(metadata) != 1:
+            violations.append(f"{path}: expected exactly one {pattern}")
+        else:
+            headers = BytesHeaderParser().parsebytes(archive.read(metadata[0]))
+            classifiers = headers.get_all("Classifier", [])
+            for version in PYTHON_VERSIONS:
+                if f"Programming Language :: Python :: {version}" not in classifiers:
+                    violations.append(f"{path}: missing Python {version} classifier")
 
     extension = ".pyd" if path.name.endswith("win_amd64.whl") else ".so"
     modules: set[str] = set()
@@ -186,8 +201,8 @@ def audit_distribution(path: Path, *, release: bool = False) -> tuple[str, ...]:
 def audit_release(paths: Iterable[Path], version: str) -> tuple[str, ...]:
     """Require exactly one source archive and one wheel per supported target."""
     missing = {"sdist"} | {
-        f"{python}-{platform}"
-        for python in ("cp311", "cp312", "cp313")
+        f"cp{version_tag.replace('.', '')}-{platform}"
+        for version_tag in PYTHON_VERSIONS
         for platform in (LINUX, "macosx_arm64", "win_amd64")
     }
     prefix = f"torch_flash-{version}"

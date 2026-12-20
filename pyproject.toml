@@ -2,14 +2,14 @@
 requires = [
   "hatchling>=1.27",
   "setuptools>=77",
-  "pybind11==3.0.3",
+  "pybind11==3.1.0",
   "cmeel-eigen==3.4.1",
 ]
 build-backend = "hatchling.build"
 
 [project]
 name = "torch-flash"
-version = "0.3.0"
+version = "0.3.1"
 description = "Differentiable phase-equilibrium flash calculations built on PyTorch"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -36,6 +36,8 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Scientific/Engineering :: Chemistry",
   "Topic :: Scientific/Engineering :: Physics",
   "Typing :: Typed",

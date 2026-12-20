@@ -8,7 +8,7 @@ comparison results are not bundled.
 
 ## CPU extensions
 
-The native build uses pybind11 3.0.3 and the MPL-2.0 subset of
+The native build uses pybind11 3.1.0 and the MPL-2.0 subset of
 [Eigen 3.4.1](https://gitlab.com/libeigen/eigen/-/tree/3.4.1).
 The build retrieves unmodified headers through cmeel-eigen. The
 main distribution includes `src/native/PYBIND11-LICENSE` and

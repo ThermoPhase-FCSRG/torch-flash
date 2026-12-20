@@ -75,11 +75,13 @@ matching wheel requires no compiler or extra package.
 
 | CPython | Platform | CPU modules | Version-matched LibTorch bridge |
 | --- | --- | --- | --- |
-| 3.11–3.13 | Linux x86-64 (manylinux 2.28) | Cubic and Helmholtz | Yes |
-| 3.11–3.13 | macOS arm64 | Cubic and Helmholtz | Yes |
-| 3.11–3.13 | Windows x64 | Cubic and Helmholtz | Yes |
+| 3.11–3.15 | Linux x86-64 (manylinux 2.28) | Cubic and Helmholtz | Yes |
+| 3.11–3.15 | macOS arm64 | Cubic and Helmholtz | Yes |
+| 3.11–3.15 | Windows x64 | Cubic and Helmholtz | Yes |
 
-Release wheels include both the portable modules and the LibTorch bridge.
+Release wheels target standard CPython builds with the GIL. They include
+the portable modules and a LibTorch bridge built against PyTorch 2.15.0
+(`2.15.0+cpu` on Linux).
 The loader selects the bridge automatically when the PyTorch version
 (including its build suffix) and C++ ABI match. With a different build,
 the portable Helmholtz kernel supplies the derivatives to Python autograd.
