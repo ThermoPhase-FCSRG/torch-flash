@@ -13,17 +13,36 @@
 #include <ATen/ops/from_blob.h>
 #include <ATen/ops/tensor.h>
 #include <c10/core/SafePyObject.h>
+#include <c10/util/intrusive_ptr.h>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <torch/csrc/PyInterpreter.h>
+#include <torch/csrc/autograd/edge.h>
 #include <torch/csrc/autograd/functions/utils.h>
 #include <torch/csrc/autograd/saved_variable.h>
+#include <type_traits>
+#include <utility>
 
 namespace helmholtz {
 namespace py = pybind11;
 using at::Tensor;
 using torch::autograd::SavedVariable;
 using torch::autograd::variable_list;
+
+// Match the installed LibTorch edge ownership model. Older shared-pointer
+// builds require their own deleter to release deep graphs iteratively.
+using NodeHandle = decltype(torch::autograd::Edge::function);
+
+template <class Pullback, class... Args> NodeHandle make_pullback(Args&&... args) {
+    if constexpr (std::is_base_of_v<c10::intrusive_ptr_target, Pullback>) {
+        return c10::make_intrusive<Pullback>(std::forward<Args>(args)...);
+    } else {
+        // Argument-dependent lookup finds deleteNode only in the legacy API.
+        return std::shared_ptr<Pullback>(new Pullback(std::forward<Args>(args)...),
+                                         [](Pullback* node) { deleteNode(node); });
+    }
+}
 
 // The tracked scalar bridge already checks device, precision and shape.
 // Allocate an ordinary result once, then attach the explicit autograd
@@ -501,8 +520,7 @@ class ScalarPullback final : public StateNode {
                 result[1] = scalar_result(scale * dy);
             if (needs(2))
                 result.back() = fold ? amount_gradient(scale) : wrapped_gradient(x);
-            std::shared_ptr<HessianPullback> node(new HessianPullback(*this, scale),
-                                                  torch::autograd::deleteNode);
+            auto node = make_pullback<HessianPullback>(*this, scale);
             torch::autograd::set_history(result, node);
             if (!fold) {
                 for (auto& part : result) {
@@ -620,8 +638,7 @@ class BatchEnergyPullback final : public StateNode {
         Tensor gradient =
             fold ? at::mul(rows->gradient, weight.unsqueeze(-1)) : rows->gradient.clone();
         auto scale = fold ? weight.clone(at::MemoryFormat::Contiguous) : Tensor();
-        std::shared_ptr<BatchHessianPullback> node(
-            new BatchHessianPullback(*this, rows, std::move(scale)), torch::autograd::deleteNode);
+        auto node = make_pullback<BatchHessianPullback>(*this, rows, std::move(scale));
         torch::autograd::set_history(gradient, node);
         return {fold ? gradient : at::mul(gradient, weight.unsqueeze(-1))};
     }
@@ -651,10 +668,9 @@ struct TrackedState {
             return py::bool_(true);
         }
         auto output = scalar_result(value);
-        std::shared_ptr<ScalarPullback> node(
-            new ScalarPullback(t, y, x, dt, dy, std::move(dx), fixed, std::move(saved),
-                               std::move(kernel), std::move(replay)),
-            torch::autograd::deleteNode);
+        auto node = make_pullback<ScalarPullback>(t, y, x, dt, dy, std::move(dx), fixed,
+                                                  std::move(saved), std::move(kernel),
+                                                  std::move(replay));
         torch::autograd::set_history(output, node);
         return py::cast(output);
     }

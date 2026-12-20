@@ -27,6 +27,16 @@ def test_normalize_composition(value, expected):
     torch.testing.assert_close(actual, torch.tensor(expected, dtype=actual.dtype))
 
 
+def test_normalize_composition_preserves_the_right_derivative_at_zero():
+    amounts = torch.tensor([2.0, 0.0, -1e-16], dtype=torch.float64)
+    # Adding the absent component gives (2, h, 0) / (2 + h) for h > 0.
+    # The clipped negative amount has zero derivative until it reaches zero.
+    expected = amounts.new_tensor([[0, -0.5, 0], [0, 0.5, 0], [0, 0, 0]])
+    for jacobian in (torch.func.jacfwd, torch.func.jacrev):
+        actual = jacobian(normalize_composition)(amounts)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     ("value", "message"),
     [

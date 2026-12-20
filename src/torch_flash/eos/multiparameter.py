@@ -2214,7 +2214,10 @@ class MultiparameterEOS(nn.Module):
         # u-derivative. With the slope held fixed, each pass recovers one
         # more derivative. Three passes preserve the third derivatives of
         # two Newton steps without building a graph for the pressure slope.
-        slope, (_, value) = torch.func.grad_and_value(sum_with_values, has_aux=True)(log_density)
+        gradient_and_values: tuple[Tensor, tuple[Tensor, Tensor]] = torch.func.grad_and_value(
+            sum_with_values, has_aux=True
+        )(log_density)
+        slope, (_, value) = gradient_and_values
         slope = slope.detach()
         log_density = log_density - value / slope
         for _ in range(2):
