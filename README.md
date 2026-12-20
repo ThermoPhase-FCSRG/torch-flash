@@ -38,8 +38,9 @@ The default package is also available from PyPI:
 python -m pip install torch-flash
 ```
 
-Platform wheels built from this source include the cubic and Helmholtz
-CPU kernels. The library selects the compatible implementation at runtime.
+PyPI provides wheels for CPython 3.11–3.15 on Linux x86-64, macOS arm64
+and Windows x64. Each wheel includes the cubic and Helmholtz CPU kernels.
+The library selects the compatible implementation at runtime.
 Ordinary use requires no compiler or extra installation. See the
 [build notes](src/native/README.md) for source installs and the
 [performance guide](docs/performance.md) for measured coverage.

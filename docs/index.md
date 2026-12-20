@@ -73,7 +73,9 @@ Install the default package capability from Conda-Forge:
 conda install -c conda-forge torch-flash
 ```
 
-The default package is also available from PyPI:
+PyPI provides wheels for CPython 3.11–3.15 on Linux x86-64, macOS arm64
+and Windows x64. Install the wheel for your Python interpreter and platform
+with pip.
 
 ```bash
 python -m pip install torch-flash

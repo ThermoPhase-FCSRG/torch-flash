@@ -15,6 +15,7 @@ import torch_flash
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check_distribution.py"
 check = SimpleNamespace(**run_path(str(_SCRIPT)))
 _PREFIX = "torch_flash-0.2.0"
+_PYTHON_VERSIONS = ("3.11", "3.12", "3.13", "3.14", "3.15")
 
 
 def test_package_metadata_and_public_surface():
@@ -22,9 +23,13 @@ def test_package_metadata_and_public_surface():
     assert "two_phase_flash" in torch_flash.__all__
 
 
-def _wheel(path, *members):
+def _wheel(path, *members, versions=_PYTHON_VERSIONS):
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("torch_flash/__init__.py", "")
+        archive.writestr(
+            f"{_PREFIX}.dist-info/METADATA",
+            "".join(f"Classifier: Programming Language :: Python :: {v}\n" for v in versions),
+        )
         for name in check.REQUIRED_LEGAL_FILES:
             archive.writestr(f"{_PREFIX}.dist-info/licenses/{name}", "")
         for name in members:
@@ -38,17 +43,25 @@ def test_release_requires_exactly_one_wheel_per_supported_target(tmp_path):
         suffix = ".pyd" if platform.startswith("win") else ".so"
         members = [name + suffix for name in check.PORTABLE_MODULES]
         members.extend((check.BRIDGE + suffix, str(check.GUARD)))
-        for tag in ("cp311", "cp312", "cp313"):
+        for tag in ("cp311", "cp312", "cp313", "cp314", "cp315"):
             wheel = _wheel(tmp_path / f"{_PREFIX}-{tag}-{tag}-{platform}.whl", *members)
             assert check.audit_distribution(wheel, release=True) == ()
             paths.append(wheel)
     assert check.audit_release(paths, "0.2.0") == ()
-    assert check.audit_release(paths[:-1], "0.2.0")
+    for wheel in paths[1:]:
+        assert check.audit_release([path for path in paths if path != wheel], "0.2.0")
     assert check.audit_release([*paths, paths[-1]], "0.2.0")
     assert check.audit_release(paths, "0.2.1")
     assert check.audit_release(
-        [*paths[:-1], Path(f"{_PREFIX}-cp313-cp313t-win_amd64.whl")], "0.2.0"
+        [*paths[:-1], Path(f"{_PREFIX}-cp315-cp315t-win_amd64.whl")], "0.2.0"
     )
+
+
+def test_release_requires_python_classifiers_in_wheel_metadata(tmp_path):
+    wheel = _wheel(tmp_path / "local.whl", versions=("3.11", "3.12", "3.13"))
+    issues = check.audit_distribution(wheel, release=True)
+    for python_version in ("3.14", "3.15"):
+        assert f"{wheel}: missing Python {python_version} classifier" in issues
 
 
 def test_wheel_rejects_bundled_dependencies(tmp_path):

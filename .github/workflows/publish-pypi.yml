@@ -68,13 +68,14 @@ jobs:
           if-no-files-found: error
 
   wheels:
-    name: Build and test wheels (${{ matrix.os }})
+    name: Build and test wheel (${{ matrix.os }}, ${{ matrix.python }})
     needs: sdist
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15, windows-latest]
+        python: [cp311, cp312, cp313, cp314, cp315]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -88,7 +89,7 @@ jobs:
       - name: Build from the audited source and test every installed wheel
         shell: bash
         env:
-          CIBW_BUILD: "cp3{11,12,13}-{manylinux_x86_64,macosx_arm64,win_amd64}"
+          CIBW_BUILD: "${{ matrix.python }}-{manylinux_x86_64,macosx_arm64,win_amd64}"
           CIBW_ARCHS_LINUX: x86_64
           CIBW_ARCHS_MACOS: arm64
           CIBW_ARCHS_WINDOWS: AMD64
@@ -102,15 +103,17 @@ jobs:
             python -c "import subprocess, sys, tomllib;
             deps = tomllib.load(open('{package}/pyproject.toml', 'rb'))['build-system']['requires'];
             subprocess.check_call([sys.executable, '-m', 'pip', 'install', *deps])" &&
-            python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.12.1+cpu
+            python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0+cpu
           CIBW_BEFORE_BUILD: >-
             python -c "import subprocess, sys, tomllib;
             deps = tomllib.load(open(r'{package}/pyproject.toml', 'rb'))['build-system']['requires'];
-            subprocess.check_call([sys.executable, '-m', 'pip', 'install', *deps, 'torch==2.12.1'])"
+            subprocess.check_call([sys.executable, '-m', 'pip', 'install', *deps, 'torch==2.15.0'])"
           CIBW_REPAIR_WHEEL_COMMAND_LINUX: >-
             auditwheel repair --plat manylinux_2_28_x86_64
             --exclude libtorch_cpu.so --exclude libtorch_python.so --exclude libc10.so
             -w {dest_dir} {wheel}
+          # PyTorch supplies its own DLLs. Do not bundle them with delvewheel.
+          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: ""
           # Resolve @rpath while inspecting the wheel. The installed PyTorch
           # supplies these libraries at runtime, outside the wheel.
           CIBW_REPAIR_WHEEL_COMMAND_MACOS: >-
@@ -119,17 +122,17 @@ jobs:
             --exclude libtorch_cpu.dylib --exclude libtorch_python.dylib --exclude libc10.dylib
             -w {dest_dir} -v {wheel}
           CIBW_BEFORE_TEST_LINUX: >-
-            python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.12.1+cpu
-          CIBW_BEFORE_TEST: python -m pip install torch==2.12.1
+            python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0+cpu
+          CIBW_BEFORE_TEST: python -m pip install torch==2.15.0
           CIBW_TEST_COMMAND: 'python "{project}/scripts/check_installed_wheel.py" --require-bridge'
         run: |
-          python -m pip install cibuildwheel==3.3.1
+          python -m pip install cibuildwheel==4.4.0
           python -m tarfile -e dist/*.tar.gz source --filter data
           python -m cibuildwheel source/torch_flash-* --output-dir wheelhouse
 
       - uses: actions/upload-artifact@v7
         with:
-          name: release-${{ matrix.os }}
+          name: release-${{ matrix.os }}-${{ matrix.python }}
           path: wheelhouse/*.whl
           if-no-files-found: error
 
