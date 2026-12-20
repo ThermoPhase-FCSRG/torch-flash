@@ -58,8 +58,9 @@ def normalize_composition(
     Notes
     -----
     The last axis is interpreted as the component axis. Tiny negative values
-    caused by roundoff are clipped; materially negative or zero-sum
-    compositions are rejected.
+    caused by roundoff are clipped. Materially negative or zero-sum
+    compositions are rejected. For an absent component, autodiff uses
+    the derivative from the positive side at zero mole amount.
     """
     if not torch.is_floating_point(composition):
         composition = composition.to(torch.get_default_dtype())
@@ -71,7 +72,9 @@ def normalize_composition(
     eager = not torch.compiler.is_compiling()
     if eager and composition.ndim < 1:
         raise ValueError("composition must have at least one dimension")
-    clipped = torch.clamp_min(composition, 0.0)
+    # Select the physical side explicitly at zero, independent of the
+    # subgradient that a PyTorch release assigns to clamp_min at the bound.
+    clipped = torch.where(composition < 0.0, 0.0, composition)
     total = clipped.sum(dim=-1, keepdim=True)
     if eager:
         # The lower bound rejects NaN and -inf. A positive infinity or a

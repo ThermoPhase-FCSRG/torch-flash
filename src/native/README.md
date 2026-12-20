@@ -1,6 +1,6 @@
 # CPU kernels in torch-flash
 
-The Python implementation in [torch_flash](../torch_flash) and the C++17
+The Python implementation in [torch_flash](../torch_flash) and the C++
 implementation here are part of one distribution under LGPL-2.1-only.
 The source archive includes the compiler driver, wheel hook and kernel
 sources. Platform wheels carry the compiled modules. Both formats carry
@@ -103,6 +103,9 @@ rebuild the portable modules and check the installed kernels with
 pixi reinstall --locked -e test torch-flash
 pixi run --locked -e test python -I scripts/check_installed_wheel.py
 ```
+
+The Helmholtz bridge links against LibTorch and requires a C++20
+compiler. The cubic module uses C++17 even when the bridge is enabled.
 
 If you build directly into `src`, those extensions take precedence. Rebuild
 them against the active PyTorch installation after changing the native

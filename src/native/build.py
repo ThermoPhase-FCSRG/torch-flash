@@ -14,11 +14,11 @@ if "--helmholtz-only" in sys.argv:
 eigen = distribution("cmeel-eigen").locate_file("cmeel.prefix/include/eigen3")
 
 
-def _helmholtz_options():
+def _extension_options(kernel: str):
     # The portable build stays independent of PyTorch. The linked build
     # uses the installed headers and autograd ABI.
-    if "--with-torch" not in sys.argv:
-        return {"include_dirs": [str(eigen)]}
+    if kernel == "cubic" or "--with-torch" not in sys.argv:
+        return {"include_dirs": [str(eigen)], "cxx_std": 17}
     sys.argv.remove("--with-torch")
     import torch
     from torch.utils.cpp_extension import include_paths, library_paths
@@ -30,6 +30,7 @@ def _helmholtz_options():
     if sys.platform == "win32":
         prefix /= "Library"
     return dict(
+        cxx_std=20,  # Required by the PyTorch 2.15 headers.
         include_dirs=[str(eigen), *include_paths()],
         library_dirs=[*library_paths(), str(prefix / "lib")],
         libraries=["torch_python", "torch_cpu", "c10"],
@@ -53,11 +54,10 @@ def main() -> None:
         Pybind11Extension(
             f"_torch_flash_{kernel}_v1",
             ["cubic.cpp"] if kernel == "cubic" else ["helmholtz.cpp", "helmholtz_equilibrium.cpp"],
-            cxx_std=17,
             depends=sorted(p.name for p in Path(".").glob("*.hpp"))
             if kernel == "helmholtz"
             else ["cubic_grid.hpp", "cubic_saturation.hpp", "equilibrium.hpp", "rachford_rice.hpp"],
-            **(dict(include_dirs=[str(eigen)]) if kernel == "cubic" else _helmholtz_options()),
+            **_extension_options(kernel),
             extra_compile_args=flags.copy(),
         )
         for kernel in kernels

@@ -409,7 +409,12 @@ def test_batch_generic_fourth_order(case, external, high_precision_cases):
     assert not weights.is_contiguous()
 
     def objective(q):
-        return (_batch_reference(model, t, volume, q) * weights).sum()
+        # Differentiate A^r = V Psi^r(T, n/V) in concentration coordinates.
+        # This also checks the change of variables in the extensive kernel.
+        concentration = q if volume is None else q / volume[..., None]
+        energy_density = _batch_reference(model, t, None, concentration)
+        energy = energy_density if volume is None else volume * energy_density
+        return (energy * weights).sum()
 
     # Use directions with units of the active coordinate and comparable
     # magnitude at every state. All directions are independent of point.
@@ -437,8 +442,9 @@ def test_batch_generic_fourth_order(case, external, high_precision_cases):
         if order == 2:
             torch.testing.assert_close(product, target, **_LIMITS)
         else:
-            target = exact["third" if order == 3 else "fourth"]
-            torch.testing.assert_close(result, point.new_tensor(target), **_LIMITS)
+            reference = point.new_tensor(exact["third" if order == 3 else "fourth"])
+            torch.testing.assert_close(result, reference, **_LIMITS)
+            torch.testing.assert_close(target, reference, **_LIMITS)
 
 
 @pytest.fixture

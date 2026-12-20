@@ -12,3 +12,7 @@ ignore = ["D105", "D107", "D203", "D213", "N802", "N803", "N806"]
 
 [lint.pydocstyle]
 convention = "numpy"
+
+[format]
+# MkDocs include directives inside Python fences must stay verbatim.
+exclude = ["*.md"]

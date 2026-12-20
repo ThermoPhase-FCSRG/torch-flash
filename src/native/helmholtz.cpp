@@ -31,7 +31,7 @@ struct PropertyResults {
 #ifdef TORCH_FLASH_AUTOGRAD
     bool tensors = false;
     int64_t matrix_size = 0;
-    std::shared_ptr<PropertyPullback> node;
+    NodeHandle node;
 #endif
 
     template <class Value> py::object operator()(const Value& value) const {
@@ -344,9 +344,8 @@ struct Kernel : Views, HelmholtzTables, std::enable_shared_from_this<Kernel> {
                     return py::none();
             }
         }
-        std::shared_ptr<BatchEnergyPullback> node(
-            new BatchEnergyPullback(t, y, x, weak_from_this(), std::move(state.replay), rows),
-            torch::autograd::deleteNode);
+        auto node = make_pullback<BatchEnergyPullback>(t, y, x, weak_from_this(),
+                                                        std::move(state.replay), rows);
         torch::autograd::set_history(values, node);
         return py::cast(values);
     }
@@ -370,9 +369,8 @@ struct Kernel : Views, HelmholtzTables, std::enable_shared_from_this<Kernel> {
         if (task == "alpha_hessian" || task == "pressure_hessian")
             output.matrix_size = 2;
         if (!replay.is_none())
-            output.node = std::shared_ptr<PropertyPullback>(
-                new PropertyPullback(task, t, y, x, weak_from_this(), std::move(replay)),
-                torch::autograd::deleteNode);
+            output.node = make_pullback<PropertyPullback>(task, t, y, x, weak_from_this(),
+                                                          std::move(replay));
         const double temperature = read_scalar(t);
         if (product) {
             const auto direction = y._is_zerotensor() ? Vector(count) : read_amounts(y);
